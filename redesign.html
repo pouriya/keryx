@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keryx Android — locked colours</title>
+<style>
+  :root { --page:#f3f1ec; --card:#fff; --text:#121212; --muted:#5c5c5c; --line:#e4e0d8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.45 "Segoe UI", system-ui, sans-serif; color:var(--text); background:var(--page); }
+  main { max-width:920px; margin:0 auto; padding:28px 20px 80px; }
+  h1 { font-size:28px; font-weight:650; margin:0 0 8px; letter-spacing:-0.02em; }
+  p { margin:0 0 10px; max-width:68ch; }
+  .note { color:var(--muted); font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; margin:16px 0; }
+  h2 { margin:0 0 8px; font-size:18px; }
+  .icons { display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  .launcher { width:140px; height:140px; border-radius:16px; display:grid; place-items:center; }
+  .launcher.light { background:#e7e2d8; }
+  .launcher.dark { background:#0e1216; }
+  .mark { width:96px; height:96px; border-radius:50%; background:#2A436B; display:grid; place-items:center; overflow:hidden; }
+  .mark.small { width:40px; height:40px; }
+  .mark svg { width:58%; height:58%; }
+  .swatches { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .swatch { width:104px; font-size:11px; }
+  .swatch i { display:block; height:28px; border-radius:6px; border:1px solid rgba(0,0,0,.08); margin-bottom:3px; }
+  .phones { display:flex; gap:18px; flex-wrap:wrap; }
+  .phone { width:250px; border-radius:22px; overflow:hidden; border:1px solid rgba(0,0,0,.12); }
+  .bar { display:flex; align-items:center; gap:8px; padding:12px 12px 8px; font-weight:700; }
+  .bar span { flex:1; font-size:18px; }
+  .search { width:18px; height:18px; border:2px solid currentColor; border-radius:50%; position:relative; opacity:.7; }
+  .search:after { content:""; position:absolute; width:6px; height:2px; background:currentColor; right:-5px; bottom:-1px; transform:rotate(40deg); }
+  .row { display:flex; gap:10px; padding:8px 12px; align-items:center; }
+  .ava { width:42px; height:42px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:650; flex:none; }
+  .meta { flex:1; min-width:0; }
+  .meta b, .meta em { display:block; font-style:normal; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .meta em { font-size:12.5px; margin-top:1px; }
+  .side { text-align:end; font-size:11px; }
+  .badge { display:inline-grid; place-items:center; min-width:18px; height:18px; padding:0 5px; border-radius:9px; background:#4576C4; color:#fff; font-size:11px; font-weight:650; margin-top:4px; }
+  .dock { height:46px; display:flex; justify-content:flex-end; padding:4px 12px 0; }
+  .fab, .send { border-radius:50%; background:#4576C4; color:#fff; display:grid; place-items:center; }
+  .fab { width:36px; height:36px; font-size:22px; }
+  .bubbles { padding:8px 10px 10px; display:flex; flex-direction:column; gap:4px; }
+  .b { max-width:78%; padding:6px 8px 4px; border-radius:12px; font-size:13px; }
+  .b small { display:block; text-align:end; font-size:10px; margin-top:2px; }
+  .b.them { align-self:flex-start; border-bottom-left-radius:4px; }
+  .b.me { align-self:flex-end; border-bottom-right-radius:4px; }
+  .composer { margin:0 10px 12px; border-radius:18px; min-height:32px; display:flex; align-items:center; padding:0 4px 0 12px; font-size:12px; }
+  .send { margin-left:auto; width:26px; height:26px; font-size:14px; }
+  .cap { font-size:11px; letter-spacing:.04em; text-transform:uppercase; padding:8px 12px 0; font-weight:650; }
+  code { font-family:ui-monospace, monospace; font-size:.92em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Locked: Clear</h1>
+  <p>The Android home icon and the light and dark colours. This page matches <code>REDESIGN.md</code>. It stays as it is until the Android client has been built from it.</p>
+  <p class="note">The phones show the colours. They do not decide the layout.</p>
+
+  <section class="card">
+    <h2>Home icon</h2>
+    <p class="note">White wing <code>#FFFFFF</code> on <code>#2A436B</code>, at 58% of the tile.</p>
+    <div class="icons">
+      <div class="launcher light"><div class="mark" id="big"></div></div>
+      <div class="launcher dark"><div class="mark" id="big-dark"></div></div>
+      <div class="mark small" id="small"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Clear</h2>
+    <div class="swatches" id="swatches"></div>
+    <div class="phones" id="phones"></div>
+  </section>
+</main>
+
+<svg width="0" height="0" aria-hidden="true">
+  <defs>
+    <g id="wing">
+      <path d="M323.74 71.10 A192.39 192.39 0 0 0 116.41 387.89 L106.02 492.00 L209.96 436.73 A192.39 192.39 0 0 0 382.46 386.70 A211.33 211.33 0 0 1 203.11 399.70 L148.42 428.78 L154.01 372.79 A156.48 156.48 0 0 1 279.17 94.80Z"/>
+      <path d="M229.29 140.69 L455.78 20.26 C416.45 99.28 392.54 111.81 257.03 182.81 L455.18 106.75 C406.51 180.39 383.09 187.22 250.39 225.97 L438.97 191.70 C377.48 255.02 356.65 255.80 238.62 260.22 L407.70 272.34 C332.39 318.38 316.02 314.01 223.30 289.25 L362.38 346.00 C276.49 366.36 265.96 358.34 206.31 312.86 L281.85 385.80 C228.48 377.06 222.81 372.11 190.67 344.07 L163.01 358.13 A139.38 139.38 0 0 1 117.85 295.97 C139.37 282.51 165.02 262.84 165.02 228.64 C165.02 190.16 187.25 166.22 229.29 140.69Z"/>
+    </g>
+  </defs>
+</svg>
+<script>
+const wing = `<svg viewBox="0 0 512 512" fill="#fff"><use href="#wing"/></svg>`;
+for (const id of ["big", "big-dark", "small"]) document.getElementById(id).innerHTML = wing;
+
+const light = { bg:"#FFFFFF", text:"#121212", muted:"#5E6A78", accent:"#4576C4", line:"#E4E8F0", them:"#FFFFFF", mine:"#D6E2F4", canvas:"#EEEFF2", field:"#FFFFFF", check:"#4576C4" };
+const dark = { bg:"#141B24", text:"#F4F6F8", muted:"#93A0B0", accent:"#4576C4", line:"#243041", them:"#1E2833", mine:"#2A436B", canvas:"#10161D", field:"#1E2833", check:"#C5D4E8" };
+const samples = [
+  ["Page", light.bg, dark.bg],
+  ["Text", light.text, dark.text],
+  ["Muted", light.muted, dark.muted],
+  ["Accent", light.accent, dark.accent],
+  ["Night checks", dark.check, dark.check],
+  ["Your bubble", light.mine, dark.mine],
+  ["Incoming", light.them, dark.them],
+  ["Canvas", light.canvas, dark.canvas],
+];
+document.getElementById("swatches").innerHTML = samples.map(([name, day, night]) =>
+  `<div class="swatch"><i style="background:linear-gradient(90deg,${day} 50%,${night} 50%)"></i>${name}<br><code>${day}</code><br><code>${night}</code></div>`
+).join("");
+
+const people = [
+  ["S", "#7a5b3a", "Saved messages", "The words, written down", "09:41", ""],
+  ["A", "#6e5a45", "Sara", "On my way", "09:40", "2"],
+  ["N", "#8a6232", "Nima", "Photo", "Yesterday", ""],
+  ["R", "#3e6b56", "Reza", "Voice call", "Mon", ""],
+];
+function phone(mode, c) {
+  const rows = people.map(([letter, ava, title, preview, time, badge]) => {
+    const timeColor = badge ? c.check : c.muted;
+    return `<div class="row">
+      <div class="ava" style="background:${ava}">${letter}</div>
+      <div class="meta"><b style="color:${c.text}">${title}</b><em style="color:${c.muted}">${preview}</em></div>
+      <div class="side" style="color:${timeColor}">${time}${badge ? `<div class="badge">${badge}</div>` : ""}</div>
+    </div>`;
+  }).join("");
+  return `<div class="phone" style="background:${c.bg};color:${c.text}">
+    <div class="cap" style="color:${c.muted}">${mode}</div>
+    <div class="bar"><span>Keryx</span><i class="search"></i></div>
+    ${rows}
+    <div class="dock"><div class="fab">+</div></div>
+    <div class="bubbles" style="background:${c.canvas}">
+      <div class="b them" style="background:${c.them}">On my way<small style="color:${c.muted}">09:40</small></div>
+      <div class="b me" style="background:${c.mine}">See you there<small style="color:${c.check}">09:41 ✓✓</small></div>
+    </div>
+    <div class="composer" style="background:${c.field};color:${c.muted};border:1px solid ${c.line}">Message<div class="send">➤</div></div>
+  </div>`;
+}
+document.getElementById("phones").innerHTML = phone("Light", light) + phone("Dark", dark);
+</script>
+</body>
+</html>
