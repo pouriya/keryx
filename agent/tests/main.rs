@@ -95,13 +95,38 @@ fn the_template_with_every_commented_part_on_is_fine() {
 fn settings_left_out_take_their_defaults() {
     let output = check(
         "url = \"https://keryx.example\"\ntoken = \"t\"\nwords = \"w\"\ndirectory = \"/agent\"\n\
-         [llm]\nurl = \"https://llm.example\"\nkey = \"k\"\nmodel = \"m\"\n\
-         [prompt]\nsystem = \"You help.\"\n",
+         [llm]\nurl = \"https://llm.example\"\nkey = \"k\"\nmodel = \"m\"\n",
     );
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
         "agent.toml is fine: 0 wake rules, 0 skills\n"
+    );
+}
+
+#[test]
+fn every_system_template_is_compiled_and_tested_before_startup() {
+    let (before, rest) = TEMPLATE.split_once("\nsystem = \"\"\"\n").unwrap();
+    let (_, after) = rest.split_once("\n\"\"\"\n").unwrap();
+    let body = format!(
+        "{before}\nsystem = '{{{{ not_a_template_variable }}}}'\n{after}\
+         \n[wake.prompt]\nsystem = '{{{{ owner.missing_field }}}}'\n\
+         [[wake]]\naction = \"ignore\"\n[wake.prompt]\nsystem = '{{% if nickname_list %}}'\n"
+    );
+    let output = check(&body);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("prompt.system: unknown template variables: not_a_template_variable"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wake #1 prompt.system: undefined value"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("wake #2 prompt.system: syntax error"),
+        "{stderr}"
     );
 }
 

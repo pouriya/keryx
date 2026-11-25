@@ -500,7 +500,7 @@ pub fn configuration(
     format!(
         "url = \"{}\"\ntoken = \"{token}\"\nwords = \"{words}\"\ndirectory = {:?}\n\
          [llm]\nurl = \"{}\"\nkey = \"k\"\nmodel = \"m\"\nbackoff_max = \"1s\"\n\
-         [prompt]\nsystem = \"You are a test agent.\"\n{sections}\n{wake}",
+         [prompt]\n{sections}\n{wake}",
         server.origin,
         home.join("agent"),
         llm.url,

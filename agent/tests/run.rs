@@ -45,8 +45,11 @@ fn a_message_wakes_the_agent_which_answers_through_a_script() {
         "owner"
     );
     let system = system_of(&requests[0]);
-    assert!(system.starts_with("You are a test agent."), "{system}");
+    assert!(system.starts_with("You are "), "{system}");
     assert!(system.contains("helper_agent"), "{system}");
+    assert!(!system.contains("People may also call you"), "{system}");
+    assert!(!system.contains("Available secret names:"), "{system}");
+    assert!(system.ends_with("# Skills\n\n(none)\n"), "{system}");
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "starlark");
     let output = tool_output(&requests[1]);
     assert!(output.contains("\"action\":\"keryx.send\""), "{output}");
@@ -150,11 +153,11 @@ fn a_rule_overrides_the_prompt_and_the_context() {
     let rules = TempDir::new().unwrap();
     let mut world = World::start(
         scripted(vec![None]),
-        "[context]\naround = 20\n",
+        "system = 'Global prompt.'\n[context]\naround = 20\n",
         &wake_on(
             rules.path(),
             "go",
-            "[wake.prompt]\nsystem = \"Override prompt.\"\n[wake.context]\naround = 1\n",
+            "[wake.prompt]\nsystem = 'Override prompt for {{ me.username }}. {% for m in memory_list %}{{ m.note_count }} {% endfor %}'\n[wake.context]\naround = 1\n",
         ),
     );
     for said in ["one", "two", "three", "go"] {
@@ -163,10 +166,198 @@ fn a_rule_overrides_the_prompt_and_the_context() {
     }
     let requests = world.llm.wait_for(1);
     let system = system_of(&requests[0]);
-    assert!(system.starts_with("Override prompt."), "{system}");
-    assert!(!system.contains("You are a test agent."), "{system}");
+    assert!(
+        system.starts_with("Override prompt for helper_agent. 0 0"),
+        "{system}"
+    );
+    assert!(!system.contains("Global prompt."), "{system}");
+    assert!(!system.contains("## Clarify when it matters"), "{system}");
+    assert!(system.contains("# Starlark guide"), "{system}");
     let events = events_of(&requests[0]).unwrap();
     assert_eq!(context_texts(&events["group_list"][0]), ["three"]);
+}
+
+#[test]
+fn the_default_prompt_shows_configured_nicknames() {
+    let mut world = World::start(scripted(vec![None]), "", "");
+    world.agent.kill();
+    let path = world.home.path().join("agent.toml");
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        format!("nickname_list = [\"Abbasi\", \"دستیار\"]\n{body}"),
+    )
+    .unwrap();
+    world.agent.restart();
+    world.agent.wait_log("\"message\":\"connected\"", 2);
+    world.owner.send("say hello again");
+    world.owner.expect("sent");
+    let system = system_of(&world.llm.wait_for(1)[0]);
+    assert!(
+        system.contains("People may also call you Abbasi, دستیار."),
+        "{system}"
+    );
+}
+
+#[test]
+fn a_system_template_error_with_live_data_stops_the_process() {
+    let mut world = World::start(
+        scripted(vec![None]),
+        "system = '{% for m in memory_list %}{% if m.chat and m.chat != \"01JC0000000000000000000000\" %}{{ m.missing_field }}{% endif %}{% endfor %}'\n",
+        "",
+    );
+    world.owner.send("say wake up");
+    world.owner.expect("sent");
+    world.agent.wait_log("\"reason\":\"the loop ended\"", 1);
+    world.agent.wait_log(
+        "Could not render prompt.system at line 1: undefined value",
+        1,
+    );
+    assert!(world.llm.requests().is_empty());
+}
+
+#[test]
+fn the_starlark_guide_examples_run_as_written() {
+    let mut world = World::start(
+        |number, request| {
+            let system = system_of(request);
+            if number == 0 {
+                let example = system
+                    .split_once("```json\n")
+                    .unwrap()
+                    .1
+                    .split_once("\n```")
+                    .unwrap()
+                    .0;
+                let args: Value = serde_json::from_str(example).unwrap();
+                return tool_call(
+                    args["script"].as_str().unwrap(),
+                    args["intention_list"].clone(),
+                );
+            }
+            let mut examples = system.split("```starlark\n").skip(1);
+            let Some(code) = examples.nth(number - 1) else {
+                return text("done");
+            };
+            let code = code.split_once("\n```").unwrap().0;
+            let events = events_of(request).unwrap();
+            let group = &events["group_list"][0];
+            let chat = group["chat"].as_str().unwrap();
+            let seq = group["event_list"][0]["message"]["seq"].as_u64().unwrap();
+            let mut input = format!("chat = {chat:?}\nseq = {seq}\ntopic = None\nthread = None\n");
+            if code.starts_with("form_message, err") {
+                let step = step_of(&tool_output(request));
+                let question = step.actions_of("keryx.question")[0]["seq"]
+                    .as_u64()
+                    .unwrap();
+                let answer = json!({
+                    "question": question,
+                    "answers": [{"node": "format", "picked": ["in_person"]}, {"node": "count", "number": 4}],
+                });
+                input.push_str(&format!("answer = {answer}\n"));
+            }
+            input.push_str(code);
+            tool_call(
+                &input,
+                json!([{"intention": "Testing the guide", "chat_list": []}]),
+            )
+        },
+        "",
+        "",
+    );
+    world.owner.send("say release notes");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(10);
+    let system = system_of(&requests[0]);
+    let (first_section, guide) = system.split_once("# Starlark guide").unwrap();
+    assert!(first_section.contains("## Clarify when it matters"));
+    assert!(first_section.contains("final step that delivers a message"));
+    assert!(!guide.contains("## Clarify when it matters"));
+    assert!(!guide.contains("final step that delivers a message"));
+    assert!(
+        guide.contains("keryx.react(chat, seq, emoji, timeout=\"10s\", enqueue=True)"),
+        "{guide}"
+    );
+    let tool = &requests[0]["tools"][0]["function"]["description"];
+    assert!(!tool.as_str().unwrap().contains("keryx.react"), "{tool}");
+    for request in &requests[1..] {
+        let output = tool_output(request);
+        assert!(
+            !output.contains("error:") && !output.contains("\"err\":"),
+            "{output}"
+        );
+    }
+    for (at, name) in [
+        (3, "keryx.send"),
+        (6, "keryx.question"),
+        (8, "keryx.activity"),
+        (9, "keryx.send_files"),
+    ] {
+        let step = step_of(&tool_output(&requests[at]));
+        assert_eq!(step.actions_of(name).len(), 1, "{}", step.text);
+    }
+    let resolved = tool_output(&requests[7]);
+    assert!(resolved.contains("In person"), "{resolved}");
+    assert!(resolved.contains("How many seats? [] None 4"), "{resolved}");
+}
+
+#[test]
+fn a_referenced_message_and_useful_history_take_priority_over_activities() {
+    let mut world = World::start(
+        |number, request| match number {
+            0 => {
+                let chat = chat_of(request);
+                tool_call(
+                    &format!(
+                        r#"
+chat = {chat:?}
+nodes = [{{"id": "when", "text": "When?", "choice": {{"options": [
+    {{"id": "am", "text": "Morning"}}, {{"id": "pm", "text": "Afternoon"}},
+]}}}}]
+print(keryx.question(chat, "when", nodes, text="Earlier question"))
+print(keryx.send(chat, "Latest useful message"))
+for _ in range(3):
+    print(keryx.activity("A progress activity", [chat]))
+"#
+                    ),
+                    json!([{"intention": "Setting up the question", "chat_list": []}]),
+                )
+            }
+            2 => {
+                let chat = chat_of(request);
+                tool_call(
+                    &format!(
+                        "value, err = keryx.message_list({chat:?}, limit=8)\nprint(value, err)"
+                    ),
+                    json!([{"intention": "Reading activity history", "chat_list": []}]),
+                )
+            }
+            _ => text("done"),
+        },
+        "[context]\naround = 2\n",
+        "",
+    );
+    world.owner.send("say ask a question");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(2);
+    let sent = step_of(&tool_output(&requests[1]));
+    let question = sent.actions_of("keryx.question")[0]["seq"]
+        .as_u64()
+        .unwrap();
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+    world.owner.send(&format!("react {question} 👍"));
+    world.owner.expect("reacted ");
+    let requests = world.llm.wait_for(4);
+    let events = events_of(&requests[2]).unwrap();
+    let group = &events["group_list"][0];
+    assert_eq!(group["event_list"][0]["event"], "reaction");
+    assert_eq!(group["context"][0]["seq"], question);
+    assert_eq!(group["context"][0]["question"]["first"], "when");
+    assert_eq!(
+        context_texts(group),
+        ["Earlier question", "Latest useful message"]
+    );
+    assert!(tool_output(&requests[3]).contains("A progress activity"));
 }
 
 #[test]
@@ -706,13 +897,13 @@ fn a_long_wake_is_compacted_when_its_input_grows_too_large() {
             }
             match counted.fetch_add(1, Ordering::SeqCst) {
                 0..=3 => tool_call(
-                    "print(\"y\" * 1500)",
+                    "print(\"y\" * 6000)",
                     json!([{"intention": "Filling", "chat_list": []}]),
                 ),
                 _ => text("done"),
             }
         },
-        "compact = \"COMPACT TEST PROMPT\"\n[context]\nmax = \"4KiB\"\n",
+        "compact = \"COMPACT TEST PROMPT\"\n[context]\nmax = \"24KiB\"\n",
         "",
     );
     world.owner.send("say fill it");
@@ -727,9 +918,9 @@ fn a_long_wake_is_compacted_when_its_input_grows_too_large() {
     let text = common::request_text(after);
     assert!(text.contains("SUMMARY-OF-EARLIER-STEPS"), "{text}");
     assert!(
-        text.matches(&"y".repeat(1500)).count()
+        text.matches(&"y".repeat(6000)).count()
             < common::request_text(&requests[at])
-                .matches(&"y".repeat(1500))
+                .matches(&"y".repeat(6000))
                 .count(),
         "the compacted input still holds the old outputs"
     );

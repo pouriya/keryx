@@ -2,7 +2,7 @@
 //! Starlark.
 //!
 //! Every built-in is one row of [`BUILTIN_LIST`], its signature written as the model reads it. The
-//! same rows check each call's arguments and build the `starlark` tool's description, so the two never
+//! same rows check each call's arguments and build the Starlark guide's API reference, so the two never
 //! drift. A call goes through [`call`] as JSON both ways and returns `(value, err)`.
 
 use std::cell::{Cell, RefCell};
@@ -46,43 +46,190 @@ const READ_TIME: Duration = Duration::from_secs(20);
 /// The most one page of a list may hold.
 const PAGE_MAX: u64 = 500;
 
-/// The draft of the `starlark` tool's description, for the author's approval before it is kept: the
-/// rules, then every built-in's signature from [`BUILTIN_LIST`].
-const TOOL_RULES: &str = "\
-Runs a Starlark script: the one way to act. Nothing you write as text reaches anyone; a script does.
+const GUIDE: &str = r#"# Starlark guide
 
-Rules:
-- Every built-in returns (value, err), as Go does: (value, None) on success, (None, err) on failure,
-  bad arguments included. err is a dict {code, message}, plus keys where they help, such as seconds
-  for slow_mode. Always check err.
-- Error codes are the server's, such as no_permission, slow_mode or not_member, and keryx-agent's own:
-  bad_argument, offline, timeout, not_found, host_not_allowed, secret_not_allowed, too_large,
-  memory_full, storage_full and path_not_allowed.
-- A function returning a list ends in _list and returns a page {<name>_list: [...], more}. One
-  returning a dict keyed by id or username is plural.
-- Required arguments are positional; every filter or option is a keyword argument.
-- Times are UTC ISO-8601 strings, such as \"2026-11-15T09:12:00Z\"; durations are strings such as
-  \"30s\", \"5m\" or \"7d\"; sizes such as \"64KiB\".
-- Chats, files, schedules, runs, notes and events are named by id; wherever a person is meant, a
-  username or an account id works.
-- A topic of None means any topic, and \"general\" the General topic.
-- Every keryx write also takes timeout=\"10s\", enqueue=True and returns {seq}: it waits up to timeout
-  for the server. Offline or past timeout, with enqueue=True it returns {queued: id} and still goes
-  later, its seq arriving as an event; with enqueue=False it returns err offline or timeout.
-- print() what you need to see: printed text and the list of actions the script took come back as the
-  step's output. Each script starts empty: keep anything you need in memory, files or schedules.
-- secret(name) is a handle printed as <secret name>. It works only inside http header values and the
-  URL, and only for the hosts it is bound to.
-- Files: write and remove only under tmp/; read under tmp/ and chats/<chat id>/.
-- json.encode and json.decode are there.
-- intention_list says what this step is for, one text per audience: [{\"intention\": \"...\",
-  \"chat_list\": [chat id or {chat, topic?, thread?}]}]. At least one entry, each at most 140
-  characters, a chat in at most one entry; an empty chat_list is kept in the log only.
+Use `keryx.send` to deliver chat text. Use `print` to read results yourself in the next tool response.
+In a normal wake step, a model response with no tool call ends the wake. If `send_final` is enabled
+and there is a trigger chat, Keryx sends that final text to the trigger.
 
-Globals: CONNECTED, ME {id, username, display_name}, OWNER {id, username, display_name}.
+## Make a tool call
 
-Built-ins:
-";
+Keryx runs the first tool call in a model response, so group related operations into one `starlark`
+call. Put all Starlark source in `script` and supply
+`intention_list` as a separate JSON argument. For example, this checks the time and records the
+intention in the run log only:
+
+```json
+{"script":"value, err = time.now()\nprint(err if err != None else value)","intention_list":[{"intention":"Checking the current time","chat_list":[]}]}
+```
+
+Each intention must contain 1 to 140 characters after trimming. An empty `chat_list` keeps it in the
+run log. A listed chat gets an attempt to send the intention as an activity before the script runs.
+Use a chat ID or an object with `chat` plus `topic` and `thread` when applicable. A chat can appear
+once per call. Keep the wording appropriate to who can read that chat.
+
+## Find the chat and message to act on
+
+Read the JSON user input, including any new events since your last tool call. Find the relevant
+entry in `group_list`, then its event in `event_list`. Read nearby messages in `context` when present.
+For a reply, copy `chat` from the group and `seq` from the event's `message`. Set `topic` and `thread`
+from the group when present, or to `None` when absent. Pass all four values into the script as
+literals. `reply=seq` quotes the selected message. `thread` is the root message's sequence number and
+chooses where the reply appears. Some events, including schedules, can arrive without a chat or message.
+
+`keryx.message(chat, seq)` reads one message by sequence number. `keryx.message_list` returns a page
+in ascending sequence order. When `more` is true, pass the first message's `seq` as `before` for the
+next older page.
+
+Use IDs from input or earlier results. A person can be named by username or account ID.
+`inbox.defer(["g1"])` puts the events of group `g1` back in the inbox. `log.run_list` and `log.run`
+can recover steps of earlier runs.
+
+## Read output and handle results
+
+The code examples assume you have set `chat`, `seq`, `topic` and `thread` as described above. Every
+script starts with fresh variables. Wake JSON is available to you in the model input. In the script,
+the Keryx globals are `ME`, `OWNER` and `CONNECTED`. `ME` and `OWNER` can be `None` until known.
+`print` and the action list return to you as tool output. Use memory, files or schedules to carry work
+between wakes. Use `json.encode` and `json.decode` for JSON.
+
+Unpack module calls as `value, err = module.function(...)`. If `err != None`, read `err["code"]` and
+`err["message"]` and handle the failure before using `value`. A successful call has `err == None` and
+can return `None` as its value. `print`, `secret` and standard Starlark functions return directly.
+List results have a named list and a `more` boolean. Pass options by name, like `limit=5`. Times use
+UTC ISO-8601, durations use strings like `"30s"`, and sizes use strings like `"64KiB"`.
+
+```starlark
+value, err = keryx.message_list(chat, before=seq, topic=topic, thread=thread, limit=10)
+if err != None:
+    print(err)
+else:
+    for message in value["message_list"]:
+        print(message["seq"], message["kind"], message["text"])
+    print("More older messages:", value["more"])
+```
+
+For `keryx.send`, a returned `seq` confirms the server stored the message. Use `queued` as an outgoing
+ID for a pending send, which can later succeed or be refused.
+A `sent` event can arrive alongside other events in a later step or wake. Match its `outgoing` ID
+and read its `seq` and `code`. Keep the ID and wait for the result. With `enqueue=False`, a call
+can return `timeout` when the answer fails to arrive in time. Verify the result before retrying.
+Other writes may return a chat or topic ID, or a result per chat. See the API reference.
+
+```starlark
+value, err = keryx.send(chat, "The report is ready.", reply=seq, topic=topic, thread=thread)
+if err != None:
+    print(err)
+elif value.get("queued"):
+    print("Reply queued", value["queued"])
+else:
+    print("Reply accepted", value["seq"])
+```
+
+## Search messages and memory
+
+Search chat messages with `search.message_list`. Pass `chat`, `folder`, `topic`, `thread`, `sender`,
+`since` and `until` as keyword filters. `chat` takes precedence over `folder`. For indexed chat search,
+use a topic ID to narrow results to that topic. Use `keryx.message_list(chat, topic="general")` to
+read General specifically. Chat search uses the Tantivy syntax below when `[search] plain = true`.
+With that option off, use plain text.
+
+```starlark
+value, err = search.message_list("release notes", chat=chat, limit=5)
+if err != None:
+    print(err)
+else:
+    print(value["message_list"])
+```
+
+Search the global memory with `memory.note_list(query=...)` and a chat's memory with `chat=chat`.
+Omit `query` to browse the newest notes in that scope. Notes always support Tantivy queries: bare
+words are alternatives, `(release rollout)` groups spellings of one idea, `+` requires a term or
+group, `-` excludes it, and double quotes look for a phrase. `surface:` selects the surface spelling
+and `lemma:` selects the normalized form. Chat search takes dates and people as keyword filters.
+Memory notes can be filtered by their chat scope. Indexed search
+returns snippets, `unknown_list` for terms missing from the index, and `hint_list` with related terms.
+
+```starlark
+value, err = memory.note_list(query='+(release rollout) +"check list" -draft', chat=chat, limit=5)
+if err != None:
+    print(err)
+else:
+    print(value["note_list"], value["unknown_list"], value["hint_list"])
+```
+
+## Questions, activities and files
+
+`first` is a node ID. Each node has an ID, text and either `choice` or `number`. People may also
+write in an answer or skip a node. `next` is a list of transition dicts. The first matching rule
+wins. `{"to": "count"}` always advances, and `{"picked": ["in_person"], "to": "count"}` advances only
+for that choice. An empty list, no matching rule, or `{"to": None}` ends the form.
+
+```starlark
+nodes = [
+    {"id": "format", "text": "How should we meet?", "choice": {"options": [
+        {"id": "online", "text": "Online"}, {"id": "in_person", "text": "In person"},
+    ]}, "next": [{"picked": ["in_person"], "to": "count"}]},
+    {"id": "count", "text": "How many seats?", "number": {"min": 1, "max": 20}, "next": []},
+]
+value, err = keryx.question(chat, "format", nodes, topic=topic, thread=thread, reply=seq)
+print(err if err != None else value)
+```
+
+An `answer` event carries the form sequence at `message.answer.question` and the answered nodes
+at `message.answer.answers`. A form or node can be skipped. Each item has a node ID with picked
+option IDs, written-in text in `own`, or a `number`. Read the form already in `context` to resolve
+the option labels. If it is missing there, pass the event's `message.answer` as `answer` and read it:
+
+```starlark
+form_message, err = keryx.message(chat, answer["question"])
+if err != None:
+    print(err)
+elif form_message.get("question") == None or form_message["deleted"]:
+    print("The question is unavailable.")
+else:
+    nodes = {node["id"]: node for node in form_message["question"]["nodes"]}
+    for item in answer.get("answers", []):
+        node = nodes.get(item["node"])
+        if node != None and not item.get("skipped", False):
+            options = (node.get("choice") or {}).get("options", [])
+            labels = [option["text"] for option in options if option["id"] in item.get("picked", [])]
+            print(node["text"], labels, item.get("own"), item.get("number"))
+```
+
+For a progress update during a script, `keryx.activity` takes the same audience shape as an intention.
+When sending to multiple chats, check the tool's action list before retrying after an error.
+
+```starlark
+value, err = keryx.activity("Checking available times", [{"chat": chat, "topic": topic, "thread": thread}])
+print(err if err != None else value)
+```
+
+Read files in `tmp/` and `chats/<chat id>/`. Write and remove files under `tmp/`. Download an attachment
+with `keryx.download(chat, seq, file=...)`, using its ID when the message contains several. The result
+contains its local `path`. Use `llm.attach(path)` to see an image on the next model turn. Use
+`keryx.send_files` to send files to a chat.
+
+```starlark
+saved, err = file.write("tmp/report.txt", "The checks passed.\n")
+if err != None:
+    print(err)
+else:
+    value, err = keryx.send_files(chat, [saved["path"]], topic=topic, thread=thread)
+    print(err if err != None else value)
+```
+
+Use `secret(name)` with a configured name from the system prompt when the secret fits the task.
+It gives an opaque handle for an HTTP URL or header value on the secret's allowed hosts. A missing
+name stops the script with an evaluation error. If a skill name in the final section fits the task,
+read it with `skills.read(name)`. With writable skills, use `skills.write` or `skills.remove`
+only when a person in the chat asks or agrees.
+
+## API reference
+
+"#;
+
+const WRITE_TIMEOUT: &str = "10s";
 
 /// Who may call a built-in: anything, or only a step's script, not a wake rule's, which only reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,7 +348,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     ),
     write(
         "keryx.activity(text, chat_list)",
-        "{seqs: {chat: seq}}; one activity message to each chat, as a step's intention_list sends",
+        "{seqs: {chat: seq or {queued: id}}}; sends to each audience in order. Earlier sends can succeed if a later one fails",
     ),
     write(
         "keryx.question(chat, first, nodes, text=None, topic=None, thread=None, reply=None)",
@@ -271,7 +418,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     ),
     read(
         "log.run(id)",
-        "{id, started_at, ended_at, outcome, event_list, step_list: [{n, intention_list, script, output, at}]}",
+        "{id, started_at, ended_at, outcome, event_list, step_list: [{n, intention_list, script, output, action_list, cut, at}]}",
     ),
     change(
         "memory.add(text, chat=None)",
@@ -279,7 +426,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     ),
     read(
         "memory.note_list(query=None, chat=None, limit=20)",
-        "{note_list: [{id, chat, text, source: {chat, sender, run}, at}], more}; query None: the newest",
+        "{note_list: [{id, chat, chat_name, text, source: {chat, sender, seq, run}, at}], more}; query adds snippet on each hit plus unknown_list and hint_list",
     ),
     read("memory.note(id)", "{id, chat, text, source, at}"),
     change("memory.replace(id, text)", "{id}"),
@@ -346,20 +493,35 @@ const BUILTIN_LIST: &[Builtin] = &[
     read("time.diff(a, b)", "a duration, b minus a"),
 ];
 
+/// The fixed system-prompt guide, including the signatures the script runtime uses.
+pub fn guide() -> String {
+    let mut text = GUIDE.to_string();
+    text.push_str("```text\n");
+    for builtin in BUILTIN_LIST {
+        if builtin.reach == Reach::Write
+            && let Some(signature) = builtin.signature.strip_suffix(')')
+        {
+            text.push_str(&format!(
+                "{signature}, timeout={WRITE_TIMEOUT:?}, enqueue=True)"
+            ));
+        } else {
+            text.push_str(builtin.signature);
+        }
+        text.push_str(" -> ");
+        text.push_str(builtin.returns);
+        text.push('\n');
+    }
+    text.push_str("secret(name) -> a secret handle\n```\n");
+    text
+}
+
 /// The `starlark` tool, as Chat Completions takes it.
 pub fn tool() -> Value {
-    let mut description = TOOL_RULES.to_string();
-    for builtin in BUILTIN_LIST {
-        description.push_str(builtin.signature);
-        description.push_str(" -> ");
-        description.push_str(builtin.returns);
-        description.push('\n');
-    }
     json!({
         "type": "function",
         "function": {
             "name": "starlark",
-            "description": description,
+            "description": "Run one Starlark script. Supply script and intention_list. Printed values come back in the tool result. See the system message for examples and function signatures.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -415,7 +577,9 @@ fn params_of(builtin: &Builtin) -> Params {
         }
     }
     if builtin.reach == Reach::Write {
-        params.named.push(("timeout".to_string(), json!("10s")));
+        params
+            .named
+            .push(("timeout".to_string(), json!(WRITE_TIMEOUT)));
         params.named.push(("enqueue".to_string(), json!(true)));
     }
     params
@@ -2439,13 +2603,15 @@ fn fold_messages(context: &Context, events: &[Event]) -> BTreeMap<(Ulid, u64), V
 }
 
 /// Background before a chat event, or the latest messages for a schedule. The thread's starter
-/// gets priority, and the remaining budget goes to the nearest earlier messages.
+/// gets priority. For the model, referenced messages take the next slots and activity rows are
+/// skipped. A wake script passes `None` and reads the full history within its budget.
 pub fn background(
     context_env: &Arc<Env>,
     (chat, topic, thread): (Ulid, Option<Option<Ulid>>, Option<u64>),
     mut before: Option<u64>,
     budget: ContextBudget,
     shown: &HashSet<(Ulid, u64)>,
+    model_targets: Option<&[u64]>,
 ) -> Vec<Value> {
     let context = Context {
         env: context_env.clone(),
@@ -2459,40 +2625,48 @@ pub fn background(
         next_n: Cell::new(0),
         attach_list: RefCell::new(Vec::new()),
     };
-    let mut root = None;
+    let mut kept = Vec::new();
+    let mut included = HashSet::new();
     let mut left = budget.count;
     // Count the brackets, separators and serialized messages of the background array.
     let mut bytes = 2_u64;
     if let Some(seq) = thread
         && !shown.contains(&(chat, seq))
-        && let Ok((list, _, _)) = page(
-            &context,
-            chat,
-            Some(seq.saturating_sub(1)),
-            Some(seq.saturating_add(1)),
-            1,
-            None,
-            None,
-        )
-        && let Some(message) = list.into_iter().next()
-        && message["seq"].as_u64() == Some(seq)
+        && let Some(message) = background_message(&context, chat, seq)
     {
         left = left.saturating_sub(1);
         bytes = bytes.saturating_add(message.to_string().len() as u64);
-        root = Some(message);
+        included.insert(seq);
+        kept.push(message);
     }
-    let mut kept = Vec::new();
+    for &seq in model_targets.unwrap_or_default() {
+        if left == 0 || bytes >= budget.bytes {
+            break;
+        }
+        if shown.contains(&(chat, seq)) || included.contains(&seq) {
+            continue;
+        }
+        let Some(message) = background_message(&context, chat, seq) else {
+            continue;
+        };
+        let cost = message.to_string().len() as u64 + u64::from(!kept.is_empty());
+        if bytes.saturating_add(cost) <= budget.bytes {
+            left -= 1;
+            bytes += cost;
+            included.insert(seq);
+            kept.push(message);
+        }
+    }
     let filter = if thread.is_some() { None } else { topic };
     let main_list = before.is_some() && thread.is_none();
     'pages: while left > 0 && bytes < budget.bytes {
         let Ok((list, more, oldest)) = page(
             &context,
-            chat,
+            (chat, filter, thread),
             None,
             before,
             left.min(PAGE_MAX),
-            filter,
-            thread,
+            model_targets.is_none(),
         ) else {
             break;
         };
@@ -2502,11 +2676,12 @@ pub fn background(
             };
             if thread == Some(seq)
                 || shown.contains(&(chat, seq))
+                || included.contains(&seq)
                 || (main_list && !message["thread"].is_null())
             {
                 continue;
             }
-            let separator = u64::from(root.is_some() || !kept.is_empty());
+            let separator = u64::from(!kept.is_empty());
             bytes = bytes.saturating_add(message.to_string().len() as u64 + separator);
             if bytes > budget.bytes {
                 break 'pages;
@@ -2522,25 +2697,36 @@ pub fn background(
         }
         before = oldest;
     }
-    if let Some(root) = root {
-        kept.push(root);
-    }
-    kept.reverse();
+    kept.sort_by_key(|message| message["seq"].as_u64());
     kept
+}
+
+fn background_message(context: &Context, chat: Ulid, seq: u64) -> Option<Value> {
+    let (list, _, _) = page(
+        context,
+        (chat, None, None),
+        Some(seq.checked_sub(1)?),
+        Some(seq.checked_add(1)?),
+        1,
+        true,
+    )
+    .ok()?;
+    list.into_iter()
+        .find(|message| message["seq"].as_u64() == Some(seq))
 }
 
 fn page(
     context: &Context,
-    chat: Ulid,
+    scope: (Ulid, Option<Option<Ulid>>, Option<u64>),
     after: Option<u64>,
     before: Option<u64>,
     limit: u64,
-    topic: Option<Option<Ulid>>,
-    thread: Option<u64>,
+    include_activity: bool,
 ) -> Result<(Vec<Value>, bool, Option<u64>), Fail> {
+    let (chat, _, _) = scope;
     let fetch = u32::try_from(limit.saturating_add(1)).unwrap_or(u32::MAX);
     let rows =
-        lock(&context.env.shared.store).read_range(chat, after, before, fetch, topic, thread);
+        lock(&context.env.shared.store).read_range(scope, after, before, fetch, include_activity);
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => return Err(fail("internal", error.to_string())),
@@ -2592,12 +2778,11 @@ fn message_list(context: &Context, args: &Args) -> Result<Value, Fail> {
     let chat = args.ulid("chat")?;
     let (list, more, _) = page(
         context,
-        chat,
+        (chat, args.topic("topic")?, args.opt_u64("thread")?),
         args.opt_u64("after")?,
         args.opt_u64("before")?,
         args.limit()?,
-        args.topic("topic")?,
-        args.opt_u64("thread")?,
+        true,
     )?;
     Ok(json!({"message_list": list, "more": more}))
 }

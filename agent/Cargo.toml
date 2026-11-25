@@ -96,6 +96,9 @@ webpki-roots = "1.0.11"
 # facebook's Starlark, the one tool. Chosen by the author.
 starlark = "=0.14.2"
 
+# The configurable first section of the LLM's system prompt, chosen by the author.
+minijinja = { version = "3.0.5", default-features = false, features = ["builtins", "json", "serde", "std_collections"] }
+
 # Messages and memory, searched as borhan searches. Pinned as borhan pins it, since the normalizer and
 # scoring are copied from borhan; mmap and the compressors as borhan has them.
 tantivy = { version = "=0.26.1", default-features = false, features = [

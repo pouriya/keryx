@@ -55,6 +55,7 @@ it says so.
 | `reqwest` | 0.13 | The LLM API and scripts' `http`, on hyper 1.12, already in the lock, with rustls and the ring provider as the server uses |
 | `webpki-roots` | 1.0, in the lock | Mozilla's roots compiled in, so a bare alpine image needs no CA files. `insecure=True` skips the check per call |
 | `starlark` | 0.14.2 | facebook's Starlark, the newest |
+| `minijinja` | 3.x | The configurable first section of the system message |
 | `tantivy` | 0.26.1 | As borhan pins it, since the normalizer and scoring are copied from borhan and proven against it |
 | `rusqlite` | 0.40.2, in the lock | `agent.db` |
 | `futures` | 0.3, in the lock | The Stream and Sink traits of tokio-tungstenite's socket, as moq takes them; chosen by the author while building |
@@ -84,7 +85,7 @@ agent/AGENTS.md
 agent/Dockerfile
 agent/src/main.rs       CLI, agent.toml, logging, startup
 agent/src/lib.rs        the modules, as a library only so that tests/ can reach them
-agent/src/agent.toml    the commented template, include_str!'d
+agent/src/agent.toml    the commented config with the embedded default system template
 agent/src/agent.sql     agent.db's schema, include_str!'d by store.rs
 agent/src/connect.rs    the socket, driving core, both queues, presence, snapshot and archive saves
 agent/src/store.rs      agent.db: schema and every query
@@ -245,9 +246,17 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   the one loop.
 - **Each wake starts fresh, chosen by the author.** The model gets the system message, the waiting
   events and their chat background. It can reach past runs, memory and skills through Starlark.
-- **The system message is `agent.toml`'s prompt as written, then a fixed preamble, with no templating,
-  chosen by the author:** who it is (`ME`, `OWNER`), the time, that it acts only through `starlark`, the
-  tool's rules, and the skills' names and descriptions. Events go in the user message as grouped JSON.
+- **The system message has three sections, chosen by the author.** The first is a MiniJinja template
+  with the wake's identity, time, nicknames, configured secret names and memory hints. `[wake.prompt] system`
+  replaces `[prompt] system` for a matching wake. The default comes from the embedded `agent.toml`. The fixed
+  Starlark guide and its generated API reference come next. The last section lists skill names in
+  alphabetical order, with `(none)` when no skills are available. Events go in the user message as
+  grouped JSON.
+- **The template is compiled once and tested at startup, chosen by the author.** Both `check` and
+  `run` compile and test-render the built-in, configured and wake-specific templates using sample data.
+  Any failure stops startup and names the setting. If live data causes an error after startup, the
+  process stops before it takes the wake's events. The rendered system message is saved with the
+  wake and reused through its later steps, compaction and restarts.
 - **Waiting events go in all at once, grouped by chat, then topic, then thread, chosen by the author**,
   each group with its context. **Within each group, events appear in the order they were received,
   chosen by the author**, so a deferred event keeps its place. The fresh event that wakes the run
@@ -256,10 +265,12 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   latest without asking.
 - **One background budget per chat, topic and thread group, chosen by the author.** `[context]`
   `around` and `around_bytes` default to 10 messages and 16 KiB of serialized JSON. Both can be
-  overridden by `[wake.context]`. The agent takes the nearest earlier messages and stops when
-  the next one exceeds the remaining budget, so the model sees the closest exchange in order.
-  A thread's starter is included in full when available, even when it exceeds the limit. It gives
-  the replies their context and gets the first slot before any other background messages.
+  overridden by `[wake.context]`. A thread's starter gets the first slot and is included in full when
+  available, even when it exceeds the limit. With the remaining budget, the model gets messages
+  directly referenced by replies, answers, acknowledgments and reactions ahead of nearby history,
+  chosen by the author after the phone test. The selected messages appear in sequence order.
+  Nearby model history skips activity rows so progress updates leave room for the conversation.
+  Explicit references, archive reads and wake scripts can still read those rows.
 - **Messages shown as events or background are tracked through restarts and excluded from later
   background in the same wake until compaction, chosen by the author.**
 - **What is shown is taken, chosen by the author.** `inbox.defer(ids, after?)` puts events back, per
@@ -328,8 +339,8 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   `[context_limits.schedule]` independently sets the per-chat background limits. The defaults are
   `count = 10` and `bytes = "16KiB"`.
 - **`agent.toml`'s top-level `timezone`, an IANA name, `"UTC"` by default, chosen by the author**, is
-  `schedule.cron`'s zone when it names none, and the preamble shows the time in it beside UTC, so the
-  model knows its owner's day. Built-ins still take and return UTC.
+  `schedule.cron`'s zone when it names none. The default system prompt shows that time beside UTC
+  so the model knows its owner's day. Built-ins still take and return UTC.
 - **A fire that is late still fires, chosen by the author**, and the loop is told how late and why: the
   agent was down, or the schedule waited for the loop to end.
 
@@ -342,19 +353,30 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 ## Skills
 
 - **An optional skills folder, chosen by the author:** `[skills] directory`, unset by default. Every
-  `.md` file in it has frontmatter with `name` and `description`; their names and descriptions go into
-  the preamble, and `skills.read(name, ...)` prints whole skills into the loop. A file without valid
-  frontmatter is skipped and logged by `run`, so valid skills remain available. As the author chose,
+  `.md` file in it has frontmatter with `name` and `description`. The system message lists the names.
+  `skills.skill_list()` returns descriptions and `skills.read(name, ...)` prints whole skills into
+  the loop. `run` skips and logs a file whose frontmatter is invalid. As the author chose,
   `check` reports the invalid file and exits 1 so it can be caught before deploying.
 - **With `writable = true`, the model can create, replace and remove skills, chosen by the author**, and
-  the preamble tells it to do so only when a person in the chat asks or agrees.
+  the fixed guide tells it to do so only when a person in the chat asks or agrees.
 
 ## Starlark
 
 - **facebook's Starlark as the one tool, chosen by the author.** The LLM sees one tool, `starlark`, with
-  two arguments, `script` and `intention_list`. Its description holds the `value, err` rule, the naming rules, every built-in's
-  signature, the globals and the error codes, built from the code so it never drifts. External MCP
-  servers come later.
+  two arguments, `script` and `intention_list`. The short tool description points to the system
+  message's guide. The guide shows how to make a call, read the event's location, check results,
+  search chats and memory, send replies and questions, and work with files. Its API reference uses
+  the same signatures as the runtime. External MCP servers come later.
+- **Agent behavior belongs in the configurable first section, chosen by the author.** The default
+  template asks the model to check referenced messages, then page or search until it can identify the
+  requested action and target. Ordinary replies lead with the outcome and stay brief. Routine reads,
+  retries, and the final delivery step keep their intention in the run log. Visible activities are
+  for meaningful progress. The fixed Starlark guide explains the APIs and data formats.
+- **Structured clarification, chosen by the author after the phone test.** Use `keryx.question`
+  when asked to ask or when a remaining uncertainty changes the action. Ask the smallest useful
+  set in one form, branch when the follow-up matters, and wait for the answer. This policy is in the
+  default template. The guide shows a valid branch and how an answer's node and option IDs resolve
+  against the original question.
 - **Every step says what it is for, in an `intention_list`, chosen by the author:** `[{"intention":
   "Posting the new meeting time", "chat_list": [team]}, {"intention": "Telling Sara it is done",
   "chat_list": [sara]}]`. At least one entry; each intention at most 140 characters; a `chat_list` item is
@@ -371,7 +393,7 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   author:** each keryx write with its result (seq, queued or err), each HTTP call as method, host, path
   and status with no bodies or secrets, and each schedule, memory, skill, storage and file change, defer
   and attach.
-- **Every built-in returns `value, err` as Go does, chosen by the author:** `(value, None)` on success
+- **Module functions return `value, err`, chosen by the author:** `(value, None)` on success
   and `(None, err)` on failure, bad arguments included. **`err` is a dict, chosen by the author:**
   `{"code", "message"}`, plus keys where they help, such as `seconds` for `slow_mode`.
 - **Error codes are the server's and a fixed list of keryx-agent's own, chosen by the author.** A
@@ -394,11 +416,12 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 - **The `keryx` module covers reading and messaging, questions and folder suggestions, and groups and
   channels, chosen by the author.** It has no calls, no sign-up, words, devices or logout, and does not
   manage its own profile, folders or settings.
-- **Writes wait for the server, or queue, chosen by the author.** Every write takes `timeout="10s"` and
-  `enqueue=True`. It waits up to `timeout` for the server's answer: `{"seq"}`, or `err` with the server's
-  code. Offline or past `timeout`, with `enqueue=True` it returns `{"queued": id}` and still goes later,
-  its seq arriving as an event; with `enqueue=False` it returns `err` `offline` or `timeout` and nothing
-  is kept. Scripts read the global `CONNECTED` first if they care.
+- **Writes wait for the server, or queue, chosen by the author.** Keryx writes take `timeout="10s"`
+  and `enqueue=True`. The result depends on the operation. For example, `keryx.send` returns a `seq`
+  when stored and `{"queued": id}` when pending. The later `sent` event can report either acceptance
+  or refusal. `keryx.direct`, `keryx.create` and `keryx.seen` have no durable queue. With
+  `enqueue=False`, a timeout reports that the response did not arrive in time. Check state before
+  retrying a timed-out write.
 - **`seen` is sent when events are shown to the loop, chosen by the author**, up to their seq, since
   shown means taken, so a person's seen mark means the agent got it. Messages no wake rule matched stay
   unseen. `keryx.seen` exists beside it.
@@ -414,8 +437,8 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   as its own kind. Each note records its source, the chat, sender and run, and shows it when read back.
   Nothing is put into a wake on its own, since a note planted through a chat would then steer every
   wake. **Besides the global memory, each chat has its own, chosen by the author**, through the same
-  functions with `chat=`, and searched only as well. **The preamble hints what is there, chosen by the
-  author:** for the global memory and each chat whose events are shown, its note count and its
+  functions with `chat=`, and searched only as well. **The system template receives memory hints,
+  chosen by the author:** for the global memory and each chat whose events are shown, its note count and its
   `[memory] hint_words = 10` most common words from the index's lexicon, 0 turning the words off, so the
   model knows when to search. **`memory_notes` counts every note together, chosen by the author**, the
   global memory's and every chat's, so the disk use stays bounded; past it `memory.add` returns
@@ -432,8 +455,9 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 
 ### The built-ins, approved by the author
 
-Each returns `value, err`. Every keryx write also takes `timeout="10s", enqueue=True` and returns
-`{seq}` or `{queued}`.
+Module functions return `value, err`. Keryx writes also take `timeout="10s", enqueue=True`. A write
+with no result shape below returns `{seq}` on success, where the sequence may be null for operations
+that store no message. Writes waiting in the outgoing queue return `{queued: id}`.
 
 ```
 # keryx: reading
@@ -564,7 +588,8 @@ url = "http://127.0.0.1:7777"
 token = "..."
 words = "..."
 directory = "/var/lib/keryx-agent"   # agent.db, index/, tmp/, chats/<chat id>/
-timezone = "UTC"                     # IANA name: schedules' default tz, and the preamble's local time
+timezone = "UTC"                     # IANA name for schedules and the system prompt's local time
+# nickname_list = ["Helper"]         # aliases for the system template
 
 [llm]
 protocol = "chat_completions"        # later: "responses"
@@ -574,7 +599,7 @@ model = "..."
 backoff_max = "5m"
 
 [prompt]
-system = """..."""
+# system = """You are {{ me.display_name or me.username }}."""  # unset uses the built-in template
 # compact = """..."""                # unset: the built-in default
 # limit = """..."""                  # unset: the built-in default
 send_final = false
@@ -596,7 +621,7 @@ bytes = "16KiB"
 plain = false
 
 [memory]
-hint_words = 10                      # most common words per memory in the preamble. 0: counts only
+hint_words = 10                      # common words per memory in the system template. 0: counts only
 
 # [skills]
 # directory = "/var/lib/keryx-agent/skills"
@@ -635,6 +660,25 @@ action = "wake"
 # action = "wake"
 ```
 
+### System template variables
+
+| Variable | Value |
+|----------|-------|
+| `me`, `owner` | Objects with `id`, `username`, and `display_name`. Values can be null when unavailable |
+| `nickname_list` | The top-level configured list, empty by default. Aliases inform the prompt |
+| `secret_name_list` | Configured `[secrets]` keys in alphabetical order. Values and allowed hosts stay inside the HTTP helper |
+| `now_utc`, `now_local`, `timezone` | The wake's UTC timestamp, formatted local time, and IANA zone |
+| `memory_list` | Global memory followed by scopes for the wake's chats. Each entry has `chat` (id or null), `chat_name`, `note_count`, and `word_list` |
+
+For example, a multiline `[prompt] system` can show aliases only when the list has entries.
+
+~~~jinja
+You are {{ me.display_name or me.username }}.
+{% if nickname_list %}
+People may also call you {% for name in nickname_list %}{{ name }}{% if not loop.last %}, {% endif %}{% endfor %}.
+{% endif %}
+~~~
+
 ## Testing
 
 - **The real server and a fake LLM, chosen by the author:** integration tests in `agent/tests` start
@@ -645,6 +689,5 @@ action = "wake"
 
 ## Open: do not decide these, ask
 
-- The built-in default texts of the compaction prompt, the limit prompt and the preamble, and the
-  `starlark` tool's description: written with the code, for the author's approval before they are kept
+- The built-in default texts of the compaction prompt and the limit prompt
 - The Responses API, and calling external MCP servers from scripts, when they come

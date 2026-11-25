@@ -129,6 +129,7 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
         .required_any("words")
         .required_any("directory")
         .optional_any("timezone")
+        .optional("nickname_list", List::new())
         .required(
             "llm",
             StaticMap::new()
@@ -138,7 +139,7 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
                 .required_any("model")
                 .optional("backoff_max", duration()),
         )
-        .required("prompt", prompt().required_any("system"))
+        .optional("prompt", prompt())
         .optional("context", context())
         .optional(
             "context_limits",
@@ -179,7 +180,7 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
             ),
         )
         .optional("wake", List::new().items(wake));
-    let settings: Settings = match tanzim::Config::default()
+    let mut settings: Settings = match tanzim::Config::default()
         .with_source(tanzim::source::file(path.to_string_lossy()))
         .with_schema(schema)
         .try_deserialize()
@@ -188,7 +189,7 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
         Err(error) => anyhow::bail!("Could not read the configuration: {error:#}"),
     };
 
-    let mut problem_list = Vec::new();
+    let mut problem_list = settings.prepare_system_prompts();
     for (key, url) in [("url", &settings.url), ("llm.url", &settings.llm.url)] {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             problem_list.push(format!("{key} must start with http:// or https://"));
@@ -421,7 +422,7 @@ fn run(settings: Settings) -> anyhow::Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "keryx-agent starts");
     runtime.spawn(driver.run(inbox, ask_inbox));
     let looping = runtime.spawn_blocking(move || keryx_agent::run::run(env));
-    let stopped = runtime.block_on(async {
+    let (stopped, result) = runtime.block_on(async {
         let terminate = async {
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 Ok(mut signal) => {
@@ -431,12 +432,12 @@ fn run(settings: Settings) -> anyhow::Result<()> {
             }
         };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            _ = terminate => "SIGTERM",
-            _ = looping => "the loop ended",
+            _ = tokio::signal::ctrl_c() => ("SIGINT", Ok(())),
+            _ = terminate => ("SIGTERM", Ok(())),
+            result = looping => ("the loop ended", result.context("The agent loop stopped").and_then(|result| result)),
         }
     });
     tracing::info!(reason = stopped, "keryx-agent stops");
     runtime.shutdown_timeout(Duration::ZERO);
-    Ok(())
+    result
 }

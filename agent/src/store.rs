@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use keryx_core::client::ScanAt;
-use keryx_core::protocol::{CallEvent, ChatEvent, Kind, MessageFrame};
+use keryx_core::protocol::{CallEvent, ChatEvent, ContentKind, Kind, MessageFrame};
 use keryx_core::ulid::Ulid;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -683,14 +683,14 @@ impl Store {
     /// below `before`, the newest `limit` of them unless only `after` is given, then the oldest.
     /// Edits and deletes of what it holds come with it, so core shows each message's newest text.
     /// `topic` keeps one topic's, `Some(None)` being General's, and `thread` one thread's.
+    /// The model's automatic background skips activity rows before applying the page limit.
     pub fn read_range(
         &self,
-        chat: Ulid,
+        (chat, topic, thread): (Ulid, Option<Option<Ulid>>, Option<u64>),
         after: Option<u64>,
         before: Option<u64>,
         limit: u32,
-        topic: Option<Option<Ulid>>,
-        thread: Option<u64>,
+        include_activity: bool,
     ) -> Result<Rows> {
         let from_oldest = after.is_some() && before.is_none();
         let order = if from_oldest { "ASC" } else { "DESC" };
@@ -703,6 +703,7 @@ impl Store {
                 "SELECT frame FROM message WHERE chat = ?1 AND seq > ?2 AND seq < ?3 \
                  AND (kind IS NULL OR kind NOT IN (1, 2, 3)) \
                  AND (?5 = 0 OR topic IS ?6) AND (?7 IS NULL OR thread_seq = ?7) \
+                 AND (?8 OR content_kind IS NOT ?9) \
                  ORDER BY seq {order} LIMIT ?4"
             ))?;
             let rows = statement.query_map(
@@ -713,7 +714,9 @@ impl Store {
                     limit,
                     by_topic,
                     topic,
-                    opt_int(thread)
+                    opt_int(thread),
+                    include_activity,
+                    u8::from(ContentKind::Activity),
                 ],
                 |row| row.get(0),
             )?;

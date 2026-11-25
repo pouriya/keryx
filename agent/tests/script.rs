@@ -366,7 +366,7 @@ show(memory.note_list(query="tea", chat=c))
     assert_eq!(step.actions_of("memory.replace").len(), 1);
     assert_eq!(step.actions_of("memory.delete").len(), 1);
 
-    // The next wake's preamble counts what each memory holds, and never shows a note.
+    // The next wake's system template counts what each memory holds.
     world.owner.send("say again");
     world.owner.expect("sent");
     let requests = world.llm.wait_for(5);
@@ -378,7 +378,7 @@ show(memory.note_list(query="tea", chat=c))
     );
     assert!(
         !system.contains("rotates every Monday"),
-        "a note's text reached the preamble: {system}"
+        "a note's text reached the system prompt: {system}"
     );
 
     // Notes are found by search, each in its own memory.
@@ -621,6 +621,17 @@ show(http.get("not a url"))
         "",
     );
     let step = &world.steps("fetch", 1)[0];
+    let request = &world.llm.requests()[0];
+    let system = system_of(request);
+    let names = system
+        .lines()
+        .find_map(|line| line.strip_prefix("Available secret names: "))
+        .unwrap()
+        .trim_end_matches('.');
+    let names: Value = serde_json::from_str(names).unwrap();
+    assert_eq!(names, json!(["elsewhere", "key"]));
+    let request = request.to_string();
+    assert!(!request.contains("s3cret-value") && !request.contains("other-value"));
     let ok = step.value(0);
     assert_eq!(ok["status"], 200);
     assert_eq!(ok["json"], json!({"fine": true}));
@@ -725,7 +736,7 @@ fn skills_directory() -> TempDir {
 }
 
 #[test]
-fn skills_are_listed_in_the_preamble_and_read() {
+fn skills_are_listed_by_name_in_the_system_prompt_and_read() {
     let skills = skills_directory();
     let mut world = World::start(
         scripted(some(&[r#"
@@ -740,8 +751,8 @@ show(skills.remove("deploy"))
     );
     let step = &world.steps("skills", 1)[0];
     let system = system_of(&world.llm.requests()[0]);
-    assert!(system.contains("deploy"), "{system}");
-    assert!(system.contains("How to deploy the app"), "{system}");
+    assert!(system.ends_with("# Skills\n\n- deploy\n"), "{system}");
+    assert!(!system.contains("How to deploy the app"), "{system}");
     assert!(
         !system.contains("Run make deploy"),
         "a skill's body is read, not shown: {system}"

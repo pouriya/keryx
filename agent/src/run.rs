@@ -10,8 +10,11 @@ use std::time::Duration;
 use base64ct::{Base64, Encoding};
 use keryx_core::client::{Command, Event, Pointer, Secret as Hidden, ShownProfile, fold_name};
 use keryx_core::ulid::Ulid;
-use serde::Deserialize;
+use minijinja::value::Serde;
+use minijinja::{Environment, UndefinedBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tanzim::parser::{Parse, toml::Toml};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::connect::{Ask, lock, new_id, now, time_text};
@@ -33,11 +36,17 @@ pub struct Settings {
     pub words: String,
     /// Where `agent.db`, `index/`, `tmp/` and `chats/` live.
     pub directory: PathBuf,
-    /// An IANA name: schedules' zone when they name none, and the preamble's local time.
+    /// An IANA name: schedules' zone when they name none, and the system prompt's local time.
     #[serde(default = "utc")]
     pub timezone: String,
+    /// Other names people use for this agent, available to its system prompt.
+    #[serde(default)]
+    pub nickname_list: Vec<String>,
     pub llm: LlmSettings,
+    #[serde(default)]
     pub prompt: PromptSettings,
+    #[serde(skip)]
+    system_templates: Environment<'static>,
     #[serde(default)]
     pub context: ContextSettings,
     #[serde(default)]
@@ -84,10 +93,10 @@ fn five_minutes() -> Duration {
     Duration::from_secs(5 * 60)
 }
 
-/// `[prompt]`. `compact` and `limit` unset mean the built-in defaults.
-#[derive(Deserialize)]
+/// `[prompt]`. Unset texts use the built-in defaults.
+#[derive(Default, Deserialize)]
 pub struct PromptSettings {
-    pub system: String,
+    pub system: Option<String>,
     pub compact: Option<String>,
     pub limit: Option<String>,
     #[serde(default)]
@@ -153,7 +162,7 @@ pub struct SearchSettings {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
-    /// The most common words per memory shown in the preamble. 0 shows counts only.
+    /// The most common words per memory in the system template. 0 gives counts only.
     pub hint_words: u64,
 }
 
@@ -292,19 +301,153 @@ You have used every tool call this wake allows. You have one last starlark call:
 clear state. Tell the people waiting on you where you stopped and that they can tell you to continue, \
 and keep in memory or a schedule what the next wake needs. The wake ends after that call.";
 
-/// The draft of the fixed preamble after `[prompt] system`, for the author's approval before it is
-/// kept. Who it is, the time, its memory and its skills follow it.
-const PREAMBLE: &str = "\
-You live in keryx, a messenger, as your own account. You act only through the starlark tool: text you \
-write outside it reaches nobody. Its description holds its rules and every built-in.
+const DEFAULT_SYSTEM_KEY: &str = "built-in system prompt";
+const SYSTEM_KEY: &str = "prompt.system";
 
-Each wake starts fresh. The events that woke you come in the user message as JSON, grouped by chat, \
-then topic, then thread, each group with nearby messages of its chat as context. Events are taken once \
-you see them; inbox.defer puts events or whole groups back for later. New events arrive before each of \
-your calls. What you did before is reachable only through log.run_list, memory and skills.
+/// The data a system template may see. Identity fields can be null until the server supplies them.
+#[derive(Serialize)]
+struct PromptContext<'a> {
+    me: Value,
+    owner: Value,
+    nickname_list: &'a [String],
+    secret_name_list: Vec<&'a str>,
+    now_utc: String,
+    now_local: String,
+    timezone: &'a str,
+    memory_list: Vec<PromptMemory>,
+}
 
-Memory is searched, never shown: when the words below touch what you are doing, search it with \
-memory.note_list(query=...).";
+#[derive(Serialize)]
+struct PromptMemory {
+    chat: Option<String>,
+    chat_name: Option<String>,
+    note_count: usize,
+    word_list: Vec<String>,
+}
+
+fn wake_system_key(index: usize) -> String {
+    format!("wake #{} prompt.system", index + 1)
+}
+
+fn prompt_person(person: Value) -> Value {
+    if person.is_null() {
+        return json!({"id": null, "username": null, "display_name": null});
+    }
+    person
+}
+
+impl Settings {
+    /// Compiles every source and exercises it with empty and populated optional fields at startup.
+    pub fn prepare_system_prompts(&mut self) -> Vec<String> {
+        let mut templates = Environment::new();
+        templates.set_undefined_behavior(UndefinedBehavior::Strict);
+        let source = tanzim::source::file("built-in agent.toml").into();
+        let defaults = match Toml::new().parse(&source, include_bytes!("agent.toml"), &[]) {
+            Ok(defaults) => defaults,
+            Err(error) => return vec![format!("{DEFAULT_SYSTEM_KEY}: {error}")],
+        };
+        let Some(default_system) = defaults
+            .get_path(SYSTEM_KEY)
+            .and_then(|system| system.value().as_string())
+        else {
+            return vec![format!(
+                "{DEFAULT_SYSTEM_KEY}: missing {SYSTEM_KEY} in built-in agent.toml"
+            )];
+        };
+        let mut sources = vec![(DEFAULT_SYSTEM_KEY.to_string(), default_system.as_str())];
+        if let Some(source) = &self.prompt.system {
+            sources.push((SYSTEM_KEY.to_string(), source));
+        }
+        for (index, rule) in self.wake.iter().enumerate() {
+            if let Some(source) = rule
+                .prompt
+                .as_ref()
+                .and_then(|prompt| prompt.system.as_deref())
+            {
+                sources.push((wake_system_key(index), source));
+            }
+        }
+        let chat = "01JC0000000000000000000000";
+        let stamp = now();
+        let now_utc = time_text(stamp);
+        let now_local = local_text(stamp, &self.timezone);
+        let mut samples = Vec::new();
+        for populated in [false, true] {
+            let mut memory_list = vec![PromptMemory {
+                chat: None,
+                chat_name: None,
+                note_count: if populated { 1 } else { 0 },
+                word_list: Vec::new(),
+            }];
+            if populated {
+                let mut word_list = vec!["release".to_string(), "plan".to_string()];
+                word_list.truncate(usize::try_from(self.memory.hint_words).unwrap_or(usize::MAX));
+                memory_list.push(PromptMemory {
+                    chat: Some(chat.to_string()),
+                    chat_name: Some("Team".to_string()),
+                    note_count: 2,
+                    word_list,
+                });
+            }
+            let owner = match populated {
+                true => {
+                    json!({"id": "01JC0000000000000000000001", "username": "owner", "display_name": "Owner"})
+                }
+                false => Value::Null,
+            };
+            samples.push(minijinja::Value::from(Serde(PromptContext {
+                me: json!({"id": "01JC0000000000000000000002", "username": "helper_agent", "display_name": populated.then_some("Helper Agent")}),
+                owner: prompt_person(owner),
+                nickname_list: &self.nickname_list,
+                secret_name_list: self.secrets.keys().map(String::as_str).collect(),
+                now_utc: now_utc.clone(),
+                now_local: now_local.clone(),
+                timezone: &self.timezone,
+                memory_list,
+            })));
+        }
+        let mut problems = Vec::new();
+        for (name, source) in sources {
+            if let Err(error) = templates.add_template_owned(name.clone(), source.to_string()) {
+                problems.push(format!("{name}: {error}"));
+                continue;
+            }
+            let template = match templates.get_template(&name) {
+                Ok(template) => template,
+                Err(error) => {
+                    problems.push(format!("{name}: {error}"));
+                    continue;
+                }
+            };
+            let mut unknown = Vec::new();
+            for variable in template.undeclared_variables(false) {
+                let known = samples[0]
+                    .get_attr(&variable)
+                    .is_ok_and(|value| !value.is_undefined())
+                    || templates.globals().any(|(global, _)| global == variable);
+                if !known {
+                    unknown.push(variable);
+                }
+            }
+            if !unknown.is_empty() {
+                unknown.sort();
+                problems.push(format!(
+                    "{name}: unknown template variables: {}",
+                    unknown.join(", ")
+                ));
+                continue;
+            }
+            for sample in &samples {
+                if let Err(error) = template.render(sample.clone()) {
+                    problems.push(format!("{name}: {error}"));
+                    break;
+                }
+            }
+        }
+        self.system_templates = templates;
+        problems
+    }
+}
 
 /// What a compaction's summary is introduced with.
 const COMPACTED: &str = "This wake so far, compacted:\n\n";
@@ -443,8 +586,8 @@ struct Agent {
     full: bool,
 }
 
-/// Runs the loop on the calling thread, which may block, for as long as the process lives.
-pub fn run(env: Arc<Env>) {
+/// Runs the loop on the calling thread until the process stops or a system prompt fails to render.
+pub fn run(env: Arc<Env>) -> anyhow::Result<()> {
     let settings = env.settings.clone();
     let llm = Llm::new(
         &settings.llm.url,
@@ -482,7 +625,7 @@ pub fn run(env: Arc<Env>) {
         if sorted.woken.is_empty() {
             agent.sleep();
         } else {
-            agent.wake(sorted);
+            agent.wake(sorted)?;
         }
     }
 }
@@ -507,7 +650,7 @@ fn size_text(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
-/// The time in a zone, for the preamble.
+/// The time in a zone, for the system template.
 fn local_text(stamp: i64, zone: &str) -> String {
     let Ok(tz) = jiff::tz::TimeZone::get(zone) else {
         return String::new();
@@ -837,7 +980,7 @@ impl Agent {
         None
     }
 
-    /// Looks up the agent's owner once it is ready, for `OWNER` and the preamble.
+    /// Looks up the agent's owner once it is ready, for `OWNER` and the system template.
     fn learn_owner(&self) {
         if !lock(&self.env.owner).is_null() {
             return;
@@ -1072,6 +1215,7 @@ impl Agent {
                 Some(seq),
                 self.env.settings.context_limits.wake_script,
                 &HashSet::new(),
+                None,
             );
             event["context"] = json!(context);
         }
@@ -1163,22 +1307,25 @@ impl Agent {
     // A wake
     // ---------------------------------------------------------------------------------------------
 
-    fn wake(&mut self, sorted: Sorted) {
+    fn wake(&mut self, sorted: Sorted) -> anyhow::Result<()> {
         self.set_trouble(STUCK, None);
+        let system = self.system_message(sorted.rule, sorted.woken.iter().chain(&sorted.riding))?;
         let run = match lock(&self.env.shared.store).start_run(now()) {
             Ok(run) => run,
             Err(error) => {
                 tracing::error!(error = %error, "could not start a run");
                 std::thread::sleep(Duration::from_secs(1));
-                return;
+                return Ok(());
             }
         };
         tracing::info!(run = %run, events = sorted.woken.len(), "a wake starts");
         let mut wake = Wake::new(run, sorted.rule);
+        wake.system = system;
         wake.trigger = trigger_of(&sorted.woken);
         wake.first = sorted.woken;
         wake.first.extend(sorted.riding);
         self.steps(&mut wake, None);
+        Ok(())
     }
 
     /// Continues a run a restart cut short, from the phase its last step reached.
@@ -1320,7 +1467,6 @@ impl Agent {
         let mut new = Vec::new();
         let mut context = json!({});
         if wake.messages.is_empty() {
-            wake.system = self.system_message(wake);
             new.push(wake.system.clone());
             context["reset"] = json!(true);
             context["rule"] = json!(wake.rule);
@@ -1805,26 +1951,32 @@ impl Agent {
     // The input
     // ---------------------------------------------------------------------------------------------
 
-    /// The system message: `[prompt] system` as written, then the preamble, who the agent is, the
-    /// time, its memory and its skills.
-    fn system_message(&self, wake: &Wake) -> Value {
+    /// Renders the selected first section, then adds the fixed guide and the skill names.
+    fn system_message<'a>(
+        &self,
+        rule: Option<usize>,
+        events: impl Iterator<Item = &'a EventRow>,
+    ) -> anyhow::Result<Value> {
         let settings = &self.env.settings;
-        let system = self
-            .prompt_of(wake)
-            .and_then(|over| over.system.clone())
-            .unwrap_or_else(|| settings.prompt.system.clone());
-        let me = self.env.me();
-        let owner = lock(&self.env.owner).clone();
-        let stamp = now();
-        let mut text = format!(
-            "{system}\n\n---\n{PREAMBLE}\n\nYou are ME: {me}\nYour owner is OWNER: {owner}\nNow: {}, \
-             which is {} in {}.\n",
-            time_text(stamp),
-            local_text(stamp, &settings.timezone),
-            settings.timezone
-        );
+        let override_key = rule
+            .filter(|index| {
+                settings
+                    .wake
+                    .get(*index)
+                    .and_then(|rule| rule.prompt.as_ref())
+                    .is_some_and(|prompt| prompt.system.is_some())
+            })
+            .map(wake_system_key);
+        let mut name = DEFAULT_SYSTEM_KEY;
+        if settings.prompt.system.is_some() {
+            name = SYSTEM_KEY;
+        }
+        if let Some(key) = &override_key {
+            name = key;
+        }
+        let template = settings.system_templates.get_template(name)?;
         let mut chats = Vec::new();
-        for row in &wake.first {
+        for row in events {
             if let Some(chat) = row.chat
                 && !chats.contains(&chat)
                 && lock(&self.env.shared.view).chats.contains_key(&chat)
@@ -1832,55 +1984,73 @@ impl Agent {
                 chats.push(chat);
             }
         }
-        text.push_str(&self.memory_hints(&chats));
+        let stamp = now();
+        let context = PromptContext {
+            me: prompt_person(self.env.me()),
+            owner: prompt_person(lock(&self.env.owner).clone()),
+            nickname_list: &settings.nickname_list,
+            secret_name_list: settings.secrets.keys().map(String::as_str).collect(),
+            now_utc: time_text(stamp),
+            now_local: local_text(stamp, &settings.timezone),
+            timezone: &settings.timezone,
+            memory_list: self.memory_hints(&chats),
+        };
+        let mut text = template.render(Serde(context)).map_err(|error| {
+            anyhow::anyhow!(
+                "Could not render {} at line {}: {}",
+                template.name(),
+                error.line().unwrap_or(1),
+                error.kind()
+            )
+        })?;
+        text.truncate(text.trim_end().len());
+        if !text.is_empty() {
+            text.push_str("\n\n---\n\n");
+        }
+        text.push_str(&script::guide());
+        text.push_str("\n---\n\n# Skills\n\n");
+        let mut name_list = Vec::new();
         if let Some(skills) = &settings.skills {
-            text.push_str("\nSkills, each read whole with skills.read(name):\n");
-            let list = script::skills_in(&skills.directory);
-            if list.is_empty() {
-                text.push_str("(none yet)\n");
-            }
-            for skill in list {
-                text.push_str(&format!("- {}: {}\n", skill.name, skill.description));
-            }
-            if skills.writable {
-                text.push_str(
-                    "Write or remove a skill with skills.write and skills.remove only when a person \
-                     in the chat asks for it or agrees.\n",
-                );
+            for skill in script::skills_in(&skills.directory) {
+                name_list.push(skill.name);
             }
         }
-        json!({"role": "system", "content": text})
+        name_list.sort_unstable();
+        name_list.dedup();
+        if name_list.is_empty() {
+            text.push_str("(none)\n");
+        }
+        for name in name_list {
+            text.push_str(&format!("- {name}\n"));
+        }
+        Ok(json!({"role": "system", "content": text}))
     }
 
-    /// For the global memory and each chat shown, its note count and most common words.
-    fn memory_hints(&self, chats: &[Ulid]) -> String {
+    /// The global memory and each chat shown, with counts and common words for the template.
+    fn memory_hints(&self, chats: &[Ulid]) -> Vec<PromptMemory> {
         let words = usize::try_from(self.env.settings.memory.hint_words).unwrap_or(0);
         let every = u32::try_from(self.env.settings.limits.memory_notes).unwrap_or(u32::MAX);
-        let mut text = String::from("\nMemory:\n");
-        let mut list = vec![(None, "the global memory".to_string())];
-        for chat in chats {
-            let name = lock(&self.env.shared.view)
-                .chat_name(*chat)
-                .unwrap_or_default();
-            list.push((Some(*chat), format!("chat {chat} ({name})")));
-        }
-        for (chat, label) in list {
+        let mut memory_list = Vec::new();
+        for chat in std::iter::once(None).chain(chats.iter().copied().map(Some)) {
+            let chat_name = chat.and_then(|chat| lock(&self.env.shared.view).chat_name(chat));
             let notes = lock(&self.env.shared.store)
                 .notes(chat, every, 0)
                 .unwrap_or_default();
-            let count = notes.len();
-            if words == 0 || count == 0 {
-                text.push_str(&format!("- {label}: {count} notes\n"));
-                continue;
-            }
-            let texts: Vec<String> = notes.into_iter().map(|note| note.text).collect();
-            let common = Index::common_words(&texts, words);
-            text.push_str(&format!(
-                "- {label}: {count} notes, most often: {}\n",
-                common.join(", ")
-            ));
+            let note_count = notes.len();
+            let word_list = if words == 0 || notes.is_empty() {
+                Vec::new()
+            } else {
+                let texts: Vec<String> = notes.into_iter().map(|note| note.text).collect();
+                Index::common_words(&texts, words)
+            };
+            memory_list.push(PromptMemory {
+                chat: chat.map(|chat| chat.to_string()),
+                chat_name,
+                note_count,
+                word_list,
+            });
         }
-        text
+        memory_list
     }
 
     /// Events as the model reads them, grouped by chat, then topic, then thread, each group with
@@ -1936,11 +2106,22 @@ impl Agent {
             let name = format!("g{}", wake.next_group);
             let mut group = json!({"group": name});
             let mut newest = None;
+            let mut targets = Vec::new();
             for row in &rows {
                 if about_message(row.kind)
                     && let Some(seq) = row.seq
                 {
                     newest = newest.max(Some(seq));
+                    let message = &row.body["message"];
+                    let reference = match row.kind {
+                        EventKind::Answer => &message["answer"]["question"],
+                        EventKind::Ack => &message["ack"]["suggestion"],
+                        EventKind::Reaction => &message["on"],
+                        _ => &message["reply"],
+                    };
+                    if let Some(seq) = reference.as_u64() {
+                        targets.push(seq);
+                    }
                 }
             }
             if let (Some(chat), topic, thread) = key {
@@ -1948,11 +2129,12 @@ impl Agent {
                 group["chat"] = json!(chat.to_string());
                 group["chat_type"] = first["chat_type"].clone();
                 group["chat_name"] = first["chat_name"].clone();
-                let (in_chat, topics_on, topic_name) = {
+                let (in_chat, starting, topics_on, topic_name) = {
                     let view = lock(&self.env.shared.view);
                     match view.chats.get(&chat) {
                         Some(known) => (
                             true,
+                            false,
                             known.topics_on,
                             topic.and_then(|topic| {
                                 known
@@ -1962,7 +2144,7 @@ impl Agent {
                                     .map(|item| item.name.clone())
                             }),
                         ),
-                        None => (false, false, None),
+                        None => (false, !view.ready, topic.is_some(), None),
                     }
                 };
                 if let Some(topic) = topic {
@@ -1972,7 +2154,10 @@ impl Agent {
                 if let Some(thread) = thread {
                     group["thread"] = json!(thread);
                 }
-                if in_chat && let Some(newest) = newest {
+                targets.reverse();
+                if (in_chat || (starting && !targets.is_empty()))
+                    && let Some(newest) = newest
+                {
                     let filter = if topics_on { Some(topic) } else { None };
                     let kept = script::background(
                         &self.env,
@@ -1980,6 +2165,7 @@ impl Agent {
                         Some(newest),
                         budget,
                         &wake.shown,
+                        Some(&targets),
                     );
                     for message in &kept {
                         if let Some(seq) = message["seq"].as_u64()
@@ -1989,6 +2175,8 @@ impl Agent {
                         }
                     }
                     group["context"] = json!(kept);
+                }
+                if in_chat && let Some(newest) = newest {
                     let seen = Command::Seen {
                         chat,
                         up_to_seq: newest,
@@ -2024,6 +2212,7 @@ impl Agent {
                             None,
                             self.env.settings.context_limits.schedule,
                             &wake.shown,
+                            Some(&[]),
                         );
                         for message in &kept {
                             if let Some(seq) = message["seq"].as_u64()
