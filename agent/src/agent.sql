@@ -169,8 +169,33 @@ CREATE TABLE run (
     started_at          INTEGER NOT NULL,
     ended_at            INTEGER,
     -- [Run log] 0 running | 1 done | 2 limit | 3 failed.
-    state               INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3)
+    state               INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
+    -- [Reuse] the conversation that may resume this loop. NULL chat means it stands alone.
+    chat                BLOB,
+    topic               BLOB,
+    thread_seq          INTEGER,
+    -- [Reuse] a change to a message the loop saw, or trimmed history, makes it ineligible.
+    prompt_inputs       TEXT,
+    stale               INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1)),
+    -- [Reuse] successful provider calls, including compaction, and the last answer's local time.
+    model_calls         INTEGER NOT NULL DEFAULT 0,
+    answered_at         INTEGER,
+    -- [Run log] total tokens reported by the provider across this run.
+    tokens_in           INTEGER,
+    tokens_out          INTEGER
 ) WITHOUT ROWID;
+
+CREATE INDEX run_scope ON run (chat, topic, thread_seq, started_at, id) WHERE chat IS NOT NULL;
+
+-- [Reuse] archive messages that can be present in a saved loop's input.
+CREATE TABLE run_message (
+    run                 BLOB NOT NULL,
+    chat                BLOB NOT NULL,
+    seq                 INTEGER NOT NULL,
+    PRIMARY KEY (run, chat, seq)
+) WITHOUT ROWID;
+
+CREATE INDEX run_message_archive ON run_message (chat, seq);
 
 -- [Run log, Restart] one tool call of a run, saved after every phase so a restart goes on from it.
 CREATE TABLE step (

@@ -22,7 +22,8 @@ use crate::index::Index;
 use crate::llm::{self, Llm, Reply, ToolCall};
 use crate::script::{self, Env, Mode, WakeFailure, duration_text};
 use crate::store::{
-    EventKind, EventRow, NewEvent, OutgoingRow, OutgoingState, OutputRow, RunState, StepRow,
+    EventKind, EventRow, LoopScope, NewEvent, OutgoingRow, OutgoingState, OutputRow, RunRow,
+    RunState, StepRow,
 };
 
 /// `agent.toml`, as `main.rs` read and checked it.
@@ -116,6 +117,7 @@ pub struct ContextSettings {
     pub around: u64,
     /// Total JSON bytes of those messages.
     pub around_bytes: u64,
+    pub reuse_on_wake: ReuseOnWake,
 }
 
 impl Default for ContextSettings {
@@ -125,7 +127,30 @@ impl Default for ContextSettings {
             max: 256 * 1024,
             around: background.count,
             around_bytes: background.bytes,
+            reuse_on_wake: ReuseOnWake::default(),
         }
+    }
+}
+
+/// `[context.reuse_on_wake]`. Either missing or zero value keeps a fresh loop per wake.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ReuseOnWake {
+    pub calls: u64,
+    pub within: Duration,
+}
+
+impl ReuseOnWake {
+    pub(crate) fn enabled(&self) -> bool {
+        self.calls > 0 && !self.within.is_zero()
+    }
+
+    fn oldest(&self, stamp: i64) -> i64 {
+        if !self.enabled() {
+            return i64::MAX;
+        }
+        let within = i64::try_from(self.within.as_millis()).unwrap_or(i64::MAX);
+        stamp.saturating_sub(within)
     }
 }
 
@@ -319,6 +344,7 @@ struct PromptContext<'a> {
     now_local: String,
     timezone: &'a str,
     memory_list: Vec<PromptMemory>,
+    reuse_on_wake: bool,
     hints: &'a [String],
     safety: &'a [String],
 }
@@ -427,6 +453,7 @@ impl Settings {
                 now_local: now_local.clone(),
                 timezone: &self.timezone,
                 memory_list,
+                reuse_on_wake: self.context.reuse_on_wake.enabled(),
                 hints: &self.prompt.hints,
                 safety: self.prompt.safety.as_deref().unwrap_or_default(),
             })));
@@ -445,7 +472,15 @@ impl Settings {
                 }
             };
             let mut unknown = Vec::new();
+            let mut dynamic = Vec::new();
             for variable in template.undeclared_variables(false) {
+                if source != default_system
+                    && self.context.reuse_on_wake.enabled()
+                    && matches!(variable.as_str(), "now_utc" | "now_local" | "memory_list")
+                {
+                    dynamic.push(variable);
+                    continue;
+                }
                 let known = samples[0]
                     .get_attr(&variable)
                     .is_ok_and(|value| !value.is_undefined())
@@ -453,6 +488,14 @@ impl Settings {
                 if !known {
                     unknown.push(variable);
                 }
+            }
+            if !dynamic.is_empty() {
+                dynamic.sort();
+                problems.push(format!(
+                    "{name}: with context.reuse_on_wake enabled, these variables are in the wake events: {}",
+                    dynamic.join(", ")
+                ));
+                continue;
             }
             if !unknown.is_empty() {
                 unknown.sort();
@@ -534,11 +577,14 @@ struct Sorted {
     /// Those shown with the next wake but waking nothing: writes' results and events deferred
     /// with no time.
     riding: Vec<EventRow>,
+    /// The conversation whose loop gets this wake, when reuse is enabled.
+    scope: Option<LoopScope>,
 }
 
 /// One run as it goes.
 struct Wake {
     run: Ulid,
+    scope: Option<LoopScope>,
     rule: Option<usize>,
     system: Value,
     messages: Vec<Value>,
@@ -560,15 +606,16 @@ struct Wake {
     limit_at: Option<u64>,
     /// Compaction failed once already, so the wake is ending through the limit prompt.
     squeezed: bool,
-    /// The events step 1 shows.
-    first: Vec<EventRow>,
+    /// The events the next step shows when opening or reopening the loop.
+    first: Option<Vec<EventRow>>,
 }
 
 impl Wake {
-    fn new(run: Ulid, rule: Option<usize>) -> Self {
+    fn new(run: Ulid, scope: Option<LoopScope>) -> Self {
         Self {
             run,
-            rule,
+            scope,
+            rule: None,
             system: Value::Null,
             messages: Vec::new(),
             tool_steps: VecDeque::new(),
@@ -581,7 +628,7 @@ impl Wake {
             attach: Vec::new(),
             limit_at: None,
             squeezed: false,
-            first: Vec::new(),
+            first: None,
         }
     }
 
@@ -639,14 +686,14 @@ pub fn run(env: Arc<Env>) -> anyhow::Result<()> {
     agent.remove_old_runs(now());
     let running = lock(&agent.env.shared.store).running();
     match running {
-        Ok(Some(run)) => agent.resume(run.id),
+        Ok(Some(run)) => agent.resume(run),
         Ok(None) => {}
         Err(error) => tracing::error!(error = %error, "could not read the run log"),
     }
     loop {
         agent.housekeeping();
-        agent.fire_due(true);
-        let sorted = agent.sort_waiting(true);
+        agent.fire_due(None);
+        let sorted = agent.sort_waiting(None);
         if sorted.woken.is_empty() {
             agent.sleep();
         } else {
@@ -688,6 +735,16 @@ fn local_text(stamp: i64, zone: &str) -> String {
 
 fn listed(list: &[String], value: Option<&str>) -> bool {
     list.is_empty() || value.is_some_and(|value| list.iter().any(|item| item == value))
+}
+
+fn event_scope(row: &EventRow) -> Option<LoopScope> {
+    let chat = row.chat?;
+    let main = matches!(row.kind, EventKind::Invitation | EventKind::JoinRequest);
+    Some(LoopScope {
+        chat,
+        topic: if main { None } else { row.topic },
+        thread: if main { None } else { row.thread_seq },
+    })
 }
 
 /// Who an event is from, by username.
@@ -801,7 +858,7 @@ struct Input {
     text: String,
     ids: Vec<Ulid>,
     /// Messages newly shown, by chat and seq.
-    shown: Vec<(String, u64)>,
+    shown: Vec<(Ulid, u64)>,
     groups: Map<String, Value>,
 }
 
@@ -860,28 +917,29 @@ impl Agent {
             .and_then(|index| self.env.settings.wake.get(index))
     }
 
-    fn prompt_of(&self, wake: &Wake) -> Option<&PromptOverride> {
-        self.rule(wake).and_then(|rule| rule.prompt.as_ref())
+    fn prompt_of(&self, rule: Option<usize>) -> Option<&PromptOverride> {
+        rule.and_then(|index| self.env.settings.wake.get(index))
+            .and_then(|rule| rule.prompt.as_ref())
     }
 
-    fn compact_prompt(&self, wake: &Wake) -> String {
+    fn compact_prompt(&self, rule: Option<usize>) -> String {
         let prompt = &self.env.settings.prompt;
-        self.prompt_of(wake)
+        self.prompt_of(rule)
             .and_then(|over| over.compact.clone())
             .or_else(|| prompt.compact.clone())
             .unwrap_or_else(|| COMPACT_PROMPT.to_string())
     }
 
-    fn limit_prompt(&self, wake: &Wake) -> String {
+    fn limit_prompt(&self, rule: Option<usize>) -> String {
         let prompt = &self.env.settings.prompt;
-        self.prompt_of(wake)
+        self.prompt_of(rule)
             .and_then(|over| over.limit.clone())
             .or_else(|| prompt.limit.clone())
             .unwrap_or_else(|| LIMIT_PROMPT.to_string())
     }
 
     fn send_final(&self, wake: &Wake) -> bool {
-        self.prompt_of(wake)
+        self.prompt_of(wake.rule)
             .and_then(|over| over.send_final)
             .unwrap_or(self.env.settings.prompt.send_final)
     }
@@ -921,9 +979,19 @@ impl Agent {
         }
         if stamp - self.storage_at >= EVERY_MINUTE {
             self.storage_at = stamp;
+            self.prune_reuse(stamp);
             self.storage();
         }
         self.learn_owner();
+    }
+
+    fn prune_reuse(&self, stamp: i64) {
+        let reuse = &self.env.settings.context.reuse_on_wake;
+        if let Err(error) =
+            lock(&self.env.shared.store).prune_reuse(reuse.oldest(stamp), reuse.calls)
+        {
+            tracing::error!(error = %error, "could not remove expired loop reuse data");
+        }
     }
 
     /// Measures storage: past `storage_warn` a `storage` event wakes the loop once, and at the cap
@@ -1030,7 +1098,7 @@ impl Agent {
 
     /// Fires every schedule that is due: all of them while idle, and only those that may join while
     /// a run goes on.
-    fn fire_due(&mut self, idle: bool) {
+    fn fire_due(&mut self, active: Option<&Wake>) {
         let stamp = now();
         let rows = match lock(&self.env.shared.store).schedules() {
             Ok(rows) => rows,
@@ -1043,7 +1111,17 @@ impl Agent {
             if row.next_at > stamp {
                 break;
             }
-            if !idle && !row.join {
+            if let Some(wake) = active
+                && (!row.join
+                    || (self.env.settings.context.reuse_on_wake.enabled()
+                        && !row.chat_list.iter().all(|chat| {
+                            wake.scope.is_some_and(|scope| {
+                                scope.chat == *chat
+                                    && scope.topic.is_none()
+                                    && scope.thread.is_none()
+                            })
+                        })))
+            {
                 self.waited.insert(row.id);
                 continue;
             }
@@ -1089,7 +1167,9 @@ impl Agent {
 
     /// Sorts what waits by the `[[wake]]` rules, marking what they ignore. While a run goes on,
     /// events deferred with no time stay for the next wake.
-    fn sort_waiting(&mut self, idle: bool) -> Sorted {
+    fn sort_waiting(&mut self, active: Option<&Wake>) -> Sorted {
+        let idle = active.is_none();
+        let scoped = self.env.settings.context.reuse_on_wake.enabled();
         let rows = match lock(&self.env.shared.store).waiting_events(now()) {
             Ok(rows) => rows,
             Err(error) => {
@@ -1100,6 +1180,33 @@ impl Agent {
         let mut sorted = Sorted::default();
         let mut ignored = Vec::new();
         for row in rows {
+            let scope = event_scope(&row);
+            if scoped {
+                if let Some(wake) = active {
+                    let matches = match row.kind {
+                        EventKind::Storage => false,
+                        EventKind::Schedule => {
+                            row.body["join"].as_bool() == Some(true)
+                                && row.body["chat_list"].as_array().is_some_and(|chats| {
+                                    chats.iter().all(|chat| {
+                                        wake.scope.is_some_and(|scope| {
+                                            scope.topic.is_none()
+                                                && scope.thread.is_none()
+                                                && chat.as_str() == Some(&scope.chat.to_string())
+                                        })
+                                    })
+                                })
+                        }
+                        EventKind::Sent if scope.is_none() => true,
+                        _ => scope == wake.scope,
+                    };
+                    if !matches {
+                        continue;
+                    }
+                } else if !sorted.woken.is_empty() && scope != sorted.scope {
+                    continue;
+                }
+            }
             let wakes = match row.kind {
                 EventKind::Schedule | EventKind::Storage => Some(None),
                 EventKind::Sent => {
@@ -1119,11 +1226,20 @@ impl Agent {
                 Some(rule) => {
                     if sorted.woken.is_empty() {
                         sorted.rule = rule;
+                        if scoped {
+                            sorted.scope = scope;
+                        }
                     }
                     sorted.woken.push(row);
                 }
                 None => ignored.push(row.id),
             }
+        }
+        if scoped && idle {
+            sorted.riding.retain(|row| {
+                let scope = event_scope(row);
+                scope == sorted.scope || (row.kind == EventKind::Sent && scope.is_none())
+            });
         }
         if !ignored.is_empty() {
             tracing::debug!(count = ignored.len(), "events ignored by the wake rules");
@@ -1335,49 +1451,123 @@ impl Agent {
     fn wake(&mut self, sorted: Sorted) -> anyhow::Result<()> {
         self.set_trouble(STUCK, None);
         let system = self.system_message(sorted.rule, sorted.woken.iter().chain(&sorted.riding))?;
-        let run = match lock(&self.env.shared.store).start_run(now()) {
-            Ok(run) => run,
-            Err(error) => {
-                tracing::error!(error = %error, "could not start a run");
-                std::thread::sleep(Duration::from_secs(1));
-                return Ok(());
+        let prompt_inputs = if sorted.scope.is_some() {
+            Some(
+                json!({
+                    "hints": self.env.settings.prompt.hints,
+                    "safety": self.env.settings.prompt.safety,
+                    "compact": self.compact_prompt(sorted.rule),
+                    "limit": self.limit_prompt(sorted.rule),
+                })
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        let stamp = now();
+        let saved = match sorted.scope {
+            Some(scope) => lock(&self.env.shared.store).latest_loop(scope)?,
+            None => None,
+        };
+        let mut parked = None;
+        if let Some(saved) = saved {
+            let reuse = &self.env.settings.context.reuse_on_wake;
+            if saved.state == RunState::Done
+                && !saved.stale
+                && saved.model_calls <= reuse.calls
+                && saved
+                    .answered_at
+                    .is_some_and(|at| at >= reuse.oldest(stamp))
+                && saved.prompt_inputs == prompt_inputs
+                && let Some((wake, _)) = self.restore(&saved)?
+                && wake.system == system
+            {
+                parked = Some(wake);
+            }
+        }
+        let mut wake = match parked {
+            Some(wake) => {
+                tracing::info!(run = %wake.run, events = sorted.woken.len(), "a saved loop wakes");
+                wake
+            }
+            None => {
+                let run = lock(&self.env.shared.store).start_run(
+                    stamp,
+                    sorted.scope,
+                    prompt_inputs.as_deref(),
+                );
+                match run {
+                    Ok(run) => {
+                        tracing::info!(run = %run, events = sorted.woken.len(), "a wake starts");
+                        Wake::new(run, sorted.scope)
+                    }
+                    Err(error) => {
+                        tracing::error!(error = %error, "could not start a run");
+                        std::thread::sleep(Duration::from_secs(1));
+                        return Ok(());
+                    }
+                }
             }
         };
-        tracing::info!(run = %run, events = sorted.woken.len(), "a wake starts");
-        let mut wake = Wake::new(run, sorted.rule);
+        wake.rule = sorted.rule;
         wake.system = system;
+        wake.calls = 0;
+        wake.limit_at = None;
+        wake.squeezed = false;
         wake.trigger = trigger_of(&sorted.woken);
-        wake.first = sorted.woken;
-        wake.first.extend(sorted.riding);
+        let mut events = sorted.woken;
+        events.extend(sorted.riding);
+        wake.first = Some(events);
         self.steps(&mut wake, None);
         Ok(())
     }
 
     /// Continues a run a restart cut short, from the phase its last step reached.
-    fn resume(&mut self, run: Ulid) {
-        let steps = match lock(&self.env.shared.store).steps(run) {
-            Ok(steps) => steps,
+    fn resume(&mut self, run: RunRow) {
+        match self.restore(&run) {
+            Ok(Some((mut wake, last))) => {
+                tracing::info!(run = %wake.run, step = last.n, phase = last.phase, "a wake continues after a restart");
+                let current = if last.phase < 6 { Some(last) } else { None };
+                self.steps(&mut wake, current);
+            }
+            Ok(None) => {
+                // Its first step was never saved, so its events still wait in the queue.
+                if let Err(error) =
+                    lock(&self.env.shared.store).end_run(run.id, RunState::Failed, now())
+                {
+                    tracing::error!(run = %run.id, error = %error, "could not end a cut run");
+                }
+            }
             Err(error) => {
-                tracing::error!(run = %run, error = %error, "could not read a cut run");
-                return;
+                tracing::error!(run = %run.id, error = %error, "could not read a cut run");
             }
-        };
+        }
+    }
+
+    /// Rebuilds the provider input from the existing log for restart or a new wake.
+    fn restore(&self, row: &RunRow) -> Result<Option<(Wake, StepRow)>, crate::store::Error> {
+        let run = row.id;
+        let steps = lock(&self.env.shared.store).steps(run)?;
         let Some(last) = steps.last().cloned() else {
-            // Cut before its first step was saved: its events were never taken, so they wake the
-            // loop again.
-            if let Err(error) = lock(&self.env.shared.store).end_run(run, RunState::Failed, now()) {
-                tracing::error!(run = %run, error = %error, "could not end a cut run");
-            }
-            return;
+            return Ok(None);
         };
-        tracing::info!(run = %run, step = last.n, phase = last.phase, "a wake continues after a restart");
-        let mut wake = Wake::new(run, None);
+        let mut wake = Wake::new(run, row.scope);
         for step in &steps {
             let context: Value = serde_json::from_str(&step.context).unwrap_or(Value::Null);
             if context["reset"].as_bool() == Some(true) {
                 wake.messages.clear();
                 wake.tool_steps.clear();
                 wake.shown.clear();
+                if let Some(tool_steps) = context.get("tool_steps") {
+                    wake.tool_steps =
+                        serde_json::from_value(tool_steps.clone()).unwrap_or_default();
+                }
+            }
+            if context["wake"].as_bool() == Some(true) {
+                wake.calls = 0;
+                wake.limit_at = None;
+                wake.squeezed = false;
+                wake.trigger = None;
             }
             if let Some(rule) = context.get("rule") {
                 wake.rule = rule.as_u64().and_then(|rule| usize::try_from(rule).ok());
@@ -1415,6 +1605,9 @@ impl Agent {
             if context["limit"].as_bool() == Some(true) {
                 wake.limit_at = Some(wake.calls);
             }
+            if context["squeezed"].as_bool() == Some(true) {
+                wake.squeezed = true;
+            }
             wake.step = step.n;
             let answer = step
                 .answer
@@ -1431,8 +1624,7 @@ impl Agent {
                 }
             }
         }
-        let current = if last.phase < 6 { Some(last) } else { None };
-        self.steps(&mut wake, current);
+        Ok(Some((wake, last)))
     }
 
     /// Steps until the wake ends: each an LLM call, then its script.
@@ -1491,35 +1683,45 @@ impl Agent {
         wake.step += 1;
         let mut new = Vec::new();
         let mut context = json!({});
+        let first = wake.first.take();
         if wake.messages.is_empty() {
             new.push(wake.system.clone());
             context["reset"] = json!(true);
+        }
+        if first.is_some() {
+            context["wake"] = json!(true);
             context["rule"] = json!(wake.rule);
             context["trigger"] = wake.trigger.clone().unwrap_or(Value::Null);
         }
-        let events = if wake.step == 1 {
-            std::mem::take(&mut wake.first)
-        } else {
-            self.fire_due(false);
-            let sorted = self.sort_waiting(false);
-            let mut list = sorted.woken;
-            list.extend(sorted.riding);
-            list
+        let (events, first) = match first {
+            Some(events) => (events, true),
+            None => {
+                self.fire_due(Some(wake));
+                let sorted = self.sort_waiting(Some(wake));
+                let mut list = sorted.woken;
+                list.extend(sorted.riding);
+                (list, false)
+            }
         };
+        let mut event_ids = Vec::new();
+        let mut shown_messages = Vec::new();
         if !events.is_empty() {
             let Input {
                 text,
                 ids,
                 shown,
                 groups,
-            } = self.build_input(wake, &events);
+            } = self.build_input(wake, &events, first);
             new.push(user(text));
-            if let Err(error) = lock(&self.env.shared.store).take_events(&ids, wake.run, wake.step)
-            {
-                tracing::error!(run = %wake.run, error = %error, "could not mark events taken");
-            }
-            context["shown"] = json!(shown);
+            context["shown"] = json!(
+                shown
+                    .iter()
+                    .map(|(chat, seq)| (chat.to_string(), seq))
+                    .collect::<Vec<_>>()
+            );
             context["groups"] = Value::Object(groups);
+            event_ids = ids;
+            shown_messages = shown;
         }
         if !wake.attach.is_empty() {
             let mut parts = vec![json!({"type": "text", "text": "Images llm.attach added:"})];
@@ -1531,7 +1733,7 @@ impl Agent {
         let limit = self.env.settings.limits.tool_calls;
         if wake.limit_at.is_none() && wake.calls >= limit {
             wake.limit_at = Some(wake.calls);
-            new.push(user(self.limit_prompt(wake)));
+            new.push(user(self.limit_prompt(wake.rule)));
             context["limit"] = json!(true);
         }
         wake.messages.extend(new.iter().cloned());
@@ -1542,7 +1744,17 @@ impl Agent {
             context: context.to_string(),
             ..StepRow::default()
         };
-        self.put(wake, &row);
+        let checkpoint =
+            lock(&self.env.shared.store).save_input(wake.run, &row, &event_ids, &shown_messages);
+        match checkpoint {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                tracing::error!(run = %wake.run, step = row.n, error = %error, "could not save the input and its events");
+                self.end(wake, RunState::Failed, None);
+                return None;
+            }
+        }
         if size(&wake.messages) > self.max(wake) && !self.compact(wake, &mut row) {
             self.end(wake, RunState::Limit, Some("could not compact".to_string()));
             return None;
@@ -1636,7 +1848,9 @@ impl Agent {
                             row.intention_list = Some(arguments["intention_list"].to_string());
                         }
                     }
-                    self.put(wake, row);
+                    if !self.save_model_answer(wake, row, &reply) {
+                        return false;
+                    }
                     tracing::info!(
                         run = %wake.run,
                         step = row.n,
@@ -1659,6 +1873,21 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Accounts for a successful reply, whether it was for a step or for compaction.
+    fn save_model_answer(&self, wake: &Wake, row: &StepRow, reply: &Reply) -> bool {
+        let result = lock(&self.env.shared.store).save_model_answer(
+            wake.run,
+            row,
+            now(),
+            (reply.tokens_in, reply.tokens_out),
+        );
+        if let Err(error) = result {
+            tracing::error!(run = %wake.run, step = row.n, error = %error, "could not save the model answer");
+            return false;
+        }
+        true
     }
 
     /// Phases 4 to 6: the step's intentions go out as activity messages, then its script runs.
@@ -1867,10 +2096,15 @@ impl Agent {
         tracing::info!(run = %wake.run, step = row.n, bytes = size(&wake.messages), "compacting");
         let mut input = wake.messages.clone();
         let mut pending = wake.tool_steps.clone();
-        input.push(user(self.compact_prompt(wake)));
+        input.push(user(self.compact_prompt(wake.rule)));
         let summary = loop {
             match self.ask_llm(&input, &[]) {
-                Ok(reply) => break reply.content.unwrap_or_default(),
+                Ok(reply) => {
+                    if !self.save_model_answer(wake, row, &reply) {
+                        return false;
+                    }
+                    break reply.content.unwrap_or_default();
+                }
                 Err(llm::Error::ContextLength) => {
                     if !self.trim_one(wake.run, &mut input, &mut pending) {
                         break String::new();
@@ -1919,7 +2153,7 @@ impl Agent {
         let squeezed = vec![
             wake.system.clone(),
             user(format!("{COMPACTED}{note}")),
-            user(self.limit_prompt(wake)),
+            user(self.limit_prompt(wake.rule)),
         ];
         self.reset(wake, row, squeezed, VecDeque::new(), true);
         true
@@ -1962,11 +2196,16 @@ impl Agent {
         let mut context: Value = serde_json::from_str(&row.context).unwrap_or(json!({}));
         context["reset"] = json!(true);
         context["messages"] = json!(wake.messages);
-        if !kept_context {
-            context["shown"] = json!([]);
-        }
+        context["tool_steps"] = json!(wake.tool_steps);
+        context["shown"] = json!(
+            wake.shown
+                .iter()
+                .map(|(chat, seq)| (chat.to_string(), seq))
+                .collect::<Vec<_>>()
+        );
         if limit {
             context["limit"] = json!(true);
+            context["squeezed"] = json!(true);
         }
         row.context = context.to_string();
         self.put(wake, row);
@@ -2010,6 +2249,7 @@ impl Agent {
             }
         }
         let stamp = now();
+        let reuse_on_wake = settings.context.reuse_on_wake.enabled();
         let context = PromptContext {
             me: prompt_person(self.env.me()),
             owner: prompt_person(lock(&self.env.owner).clone()),
@@ -2018,7 +2258,12 @@ impl Agent {
             now_utc: time_text(stamp),
             now_local: local_text(stamp, &settings.timezone),
             timezone: &settings.timezone,
-            memory_list: self.memory_hints(&chats),
+            memory_list: if reuse_on_wake {
+                Vec::new()
+            } else {
+                self.memory_hints(&chats)
+            },
+            reuse_on_wake,
             hints: &settings.prompt.hints,
             safety: settings.prompt.safety.as_deref().unwrap_or_default(),
         };
@@ -2081,7 +2326,7 @@ impl Agent {
     /// Events as the model reads them, grouped by chat, then topic, then thread, each group with
     /// its chat's nearby messages not yet shown. Answers the text, the events' ids, the messages
     /// newly shown and the groups, and sends `seen` up to each group's newest message.
-    fn build_input(&self, wake: &mut Wake, events: &[EventRow]) -> Input {
+    fn build_input(&self, wake: &mut Wake, events: &[EventRow], first: bool) -> Input {
         type Key = (Option<Ulid>, Option<Ulid>, Option<u64>);
         let context = &self.env.settings.context;
         let mut budget = ContextBudget {
@@ -2111,13 +2356,13 @@ impl Agent {
                 && let (Some(chat), Some(seq)) = (row.chat, row.seq)
             {
                 if wake.shown.insert((chat, seq)) {
-                    shown.push((chat.to_string(), seq));
+                    shown.push((chat, seq));
                 }
                 if row.kind == EventKind::Edit
                     && let Some(target) = row.body["target"].as_u64()
                     && wake.shown.insert((chat, target))
                 {
-                    shown.push((chat.to_string(), target));
+                    shown.push((chat, target));
                 }
             }
         }
@@ -2150,10 +2395,10 @@ impl Agent {
                 }
             }
             if let (Some(chat), topic, thread) = key {
-                let first = &rows[0].body;
+                let first_body = &rows[0].body;
                 group["chat"] = json!(chat.to_string());
-                group["chat_type"] = first["chat_type"].clone();
-                group["chat_name"] = first["chat_name"].clone();
+                group["chat_type"] = first_body["chat_type"].clone();
+                group["chat_name"] = first_body["chat_name"].clone();
                 let (in_chat, starting, topics_on, topic_name) = {
                     let view = lock(&self.env.shared.view);
                     match view.chats.get(&chat) {
@@ -2196,10 +2441,32 @@ impl Agent {
                         if let Some(seq) = message["seq"].as_u64()
                             && wake.shown.insert((chat, seq))
                         {
-                            shown.push((chat.to_string(), seq));
+                            shown.push((chat, seq));
                         }
                     }
                     group["context"] = json!(kept);
+                    if first
+                        && wake.step > 1
+                        && in_chat
+                        && let Some(scope) = wake.scope
+                        && (Some(scope.chat), scope.topic, scope.thread) == key
+                    {
+                        let gap = lock(&self.env.shared.store)
+                            .history_gap(wake.run, scope, newest, &shown);
+                        match gap {
+                            Ok(Some((after, count))) => {
+                                group["history_gap"] = json!({
+                                    "missing_messages": format!("~{count}"),
+                                    "after": after,
+                                    "before": newest,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(run = %wake.run, error = %error, "could not estimate the history gap")
+                            }
+                        }
+                    }
                 }
                 if in_chat && let Some(newest) = newest {
                     let seen = Command::Seen {
@@ -2243,7 +2510,7 @@ impl Agent {
                             if let Some(seq) = message["seq"].as_u64()
                                 && wake.shown.insert((chat, seq))
                             {
-                                shown.push((chat.to_string(), seq));
+                                shown.push((chat, seq));
                             }
                         }
                         let name = lock(&self.env.shared.view).chat_name(chat);
@@ -2268,7 +2535,25 @@ impl Agent {
             wake.groups.insert(name, group_ids);
             group_list.push(group);
         }
-        let body = serde_json::to_string(&json!({"group_list": group_list})).unwrap_or_default();
+        let mut body = json!({"group_list": group_list});
+        if first && context.reuse_on_wake.enabled() {
+            let stamp = now();
+            let settings = &self.env.settings;
+            let mut chats = Vec::new();
+            for event in events {
+                if let Some(chat) = event.chat
+                    && !chats.contains(&chat)
+                {
+                    chats.push(chat);
+                }
+            }
+            body["wake"] = json!({
+                "now_local": local_text(stamp, &settings.timezone),
+                "now_utc": time_text(stamp),
+                "timezone": settings.timezone,
+                "memory_list": self.memory_hints(&chats),
+            });
+        }
         Input {
             text: format!("Events:\n{body}"),
             ids,

@@ -19,7 +19,7 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error("agent.db holds a row it cannot read: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("agent.db is version {0}, and this keryx-agent reads version 1")]
+    #[error("agent.db is version {0}, and this keryx-agent reads version 2")]
     Version(i64),
 }
 
@@ -175,6 +175,14 @@ impl RunState {
     }
 }
 
+/// A saved loop's chat, topic and thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopScope {
+    pub chat: Ulid,
+    pub topic: Option<Ulid>,
+    pub thread: Option<u64>,
+}
+
 /// One run of the loop.
 #[derive(Debug, Clone)]
 pub struct RunRow {
@@ -182,6 +190,13 @@ pub struct RunRow {
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub state: RunState,
+    pub scope: Option<LoopScope>,
+    pub stale: bool,
+    pub model_calls: u64,
+    pub answered_at: Option<i64>,
+    pub prompt_inputs: Option<String>,
+    pub tokens_in: Option<u64>,
+    pub tokens_out: Option<u64>,
 }
 
 /// One step of a run, as far as its phases went.
@@ -411,14 +426,86 @@ fn step_row(row: &Row<'_>) -> rusqlite::Result<StepRow> {
     })
 }
 
-const RUN_COLUMNS: &str = "id, started_at, ended_at, state";
+fn write_step(connection: &Connection, run: Ulid, step: &StepRow) -> Result<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO step (run, n, phase, context, intention_list, answer, script, \
+         sent_at, started_at, ended_at, cut, tokens_in, tokens_out) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            blob(run),
+            int(step.n),
+            step.phase,
+            step.context,
+            step.intention_list,
+            step.answer,
+            step.script,
+            step.sent_at,
+            step.started_at,
+            step.ended_at,
+            i64::from(step.cut),
+            opt_int(step.tokens_in),
+            opt_int(step.tokens_out)
+        ],
+    )?;
+    Ok(())
+}
+
+fn remember_messages(connection: &Connection, run: Ulid, messages: &[(Ulid, u64)]) -> Result<()> {
+    let mut statement = connection.prepare(
+        "INSERT OR IGNORE INTO run_message (run, chat, seq) \
+         SELECT id, ?2, ?3 FROM run WHERE id = ?1 AND chat IS NOT NULL AND stale = 0",
+    )?;
+    let run = blob(run);
+    for &(chat, seq) in messages {
+        statement.execute(params![run, blob(chat), int(seq)])?;
+    }
+    Ok(())
+}
+
+fn stale_loops(connection: &Connection, chat: Ulid, seq: u64) -> Result<()> {
+    connection.execute(
+        "UPDATE run SET stale = 1 WHERE stale = 0 AND id IN \
+         (SELECT run FROM run_message WHERE chat = ?1 AND seq = ?2)",
+        params![blob(chat), int(seq)],
+    )?;
+    Ok(())
+}
+
+fn retire_reuse(connection: &Connection, run: Ulid) -> Result<()> {
+    let run = blob(run);
+    connection.execute("DELETE FROM run_message WHERE run = ?1", params![run])?;
+    connection.execute(
+        "UPDATE run SET chat = NULL, topic = NULL, thread_seq = NULL, prompt_inputs = NULL, \
+         stale = 0, model_calls = 0, answered_at = NULL WHERE id = ?1",
+        params![run],
+    )?;
+    Ok(())
+}
+
+const RUN_COLUMNS: &str = "id, started_at, ended_at, state, chat, topic, thread_seq, stale, \
+    model_calls, answered_at, prompt_inputs, tokens_in, tokens_out";
 
 fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
+    let scope = match opt_ulid_at(row, 4)? {
+        Some(chat) => Some(LoopScope {
+            chat,
+            topic: opt_ulid_at(row, 5)?,
+            thread: opt_u64_at(row, 6)?,
+        }),
+        None => None,
+    };
     Ok(RunRow {
         id: ulid_at(row, 0)?,
         started_at: row.get(1)?,
         ended_at: row.get(2)?,
         state: RunState::of(row.get(3)?)?,
+        scope,
+        stale: row.get::<_, i64>(7)? != 0,
+        model_calls: u64_at(row, 8)?,
+        answered_at: row.get(9)?,
+        prompt_inputs: row.get(10)?,
+        tokens_in: opt_u64_at(row, 11)?,
+        tokens_out: opt_u64_at(row, 12)?,
     })
 }
 
@@ -483,9 +570,9 @@ impl Store {
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => connection.execute_batch(&format!(
-                "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version = 1;\nCOMMIT;"
+                "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version = 2;\nCOMMIT;"
             ))?,
-            1 => {}
+            2 => {}
             other => return Err(Error::Version(other)),
         }
         Ok(Self { connection })
@@ -564,6 +651,15 @@ impl Store {
             let chat = blob(message.chat);
             let removed = message.kind.is_none();
             if removed {
+                let was_removed: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM message WHERE chat = ?1 AND seq = ?2 \
+                     AND kind IS NULL)",
+                    params![chat, int(message.seq)],
+                    |row| row.get(0),
+                )?;
+                if !was_removed {
+                    stale_loops(&transaction, message.chat, message.seq)?;
+                }
                 transaction.execute(
                     "DELETE FROM call_row WHERE chat = ?1 AND call_seq = ?2",
                     params![chat, int(message.seq)],
@@ -611,7 +707,7 @@ impl Store {
             } else {
                 "INSERT OR IGNORE"
             };
-            transaction.execute(
+            let changed = transaction.execute(
                 &format!(
                     "{verb} INTO message (chat, seq, kind, content_kind, device, pointer, topic, \
                      thread_seq, saved_at, frame) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
@@ -629,6 +725,12 @@ impl Store {
                     serde_json::to_string(message)?
                 ],
             )?;
+            if changed > 0
+                && matches!(message.kind, Some(Kind::Edit | Kind::Delete))
+                && let Some(seq) = message.pointer_seq
+            {
+                stale_loops(&transaction, message.chat, seq)?;
+            }
         }
         for event in call_list {
             transaction.execute(
@@ -1084,17 +1186,76 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Shown to the loop, so taken, by this run's step.
-    pub fn take_events(&mut self, id_list: &[Ulid], run: Ulid, step: u64) -> Result<()> {
+    /// Estimates the unseen archive content since the run's last message event in this scope.
+    pub fn history_gap(
+        &self,
+        run: Ulid,
+        scope: LoopScope,
+        before: u64,
+        shown: &[(Ulid, u64)],
+    ) -> Result<Option<(u64, u64)>> {
+        let shown: Vec<u64> = shown
+            .iter()
+            .filter_map(|&(chat, seq)| (chat == scope.chat).then_some(seq))
+            .collect();
+        Ok(self
+            .connection
+            .query_row(
+                "WITH last_event AS ( \
+                 SELECT MAX(seq) AS seq FROM event WHERE run = ?1 AND chat = ?2 \
+                 AND topic IS ?3 AND thread_seq IS ?4 AND kind IN (0, 1, 2, 3, 4, 5, 8, 9) \
+             ) \
+             SELECT last_event.seq, COUNT(*) FROM last_event JOIN message AS m \
+             ON m.chat = ?2 AND m.seq > last_event.seq AND m.seq < ?5 \
+             WHERE m.topic IS ?3 AND m.thread_seq IS ?4 AND m.kind = ?6 \
+             AND m.content_kind IS NOT ?7 \
+             AND NOT EXISTS (SELECT 1 FROM run_message \
+                             WHERE run = ?1 AND chat = m.chat AND seq = m.seq) \
+             AND m.seq NOT IN (SELECT value FROM json_each(?8)) \
+             GROUP BY last_event.seq",
+                params![
+                    blob(run),
+                    blob(scope.chat),
+                    opt_blob(scope.topic),
+                    opt_int(scope.thread),
+                    int(before),
+                    u8::from(Kind::Content),
+                    u8::from(ContentKind::Activity),
+                    serde_json::to_string(&shown)?,
+                ],
+                |row| Ok((u64_at(row, 0)?, u64_at(row, 1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Checkpoints a step and its events together, reopening a parked loop if needed.
+    pub fn save_input(
+        &mut self,
+        run: Ulid,
+        step: &StepRow,
+        id_list: &[Ulid],
+        shown: &[(Ulid, u64)],
+    ) -> Result<bool> {
         let transaction = self.connection.transaction()?;
+        let run_blob = blob(run);
+        let changed = transaction.execute(
+            "UPDATE run SET state = 0, ended_at = NULL WHERE id = ?1 \
+             AND (state = 0 OR (state = 1 AND stale = 0 AND chat IS NOT NULL))",
+            params![run_blob],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        write_step(&transaction, run, step)?;
+        remember_messages(&transaction, run, shown)?;
         for id in id_list {
             transaction.execute(
                 "UPDATE event SET state = 1, until = NULL, run = ?2, step = ?3 WHERE id = ?1",
-                params![blob(*id), blob(run), int(step)],
+                params![blob(*id), run_blob, int(step.n)],
             )?;
         }
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Put back by `inbox.defer`, for the next wake or a later time.
@@ -1163,7 +1324,29 @@ impl Store {
              WHERE id = ?1",
             params![blob(id), state as u8, opt_int(seq), code, now],
         )?;
+        if state == OutgoingState::Done
+            && let Some(seq) = seq
+        {
+            self.connection.execute(
+                "INSERT OR IGNORE INTO run_message (run, chat, seq) \
+                 SELECT run.id, outgoing.chat, ?2 FROM outgoing JOIN run ON run.id = outgoing.run \
+                 WHERE outgoing.id = ?1 AND run.chat IS NOT NULL AND run.stale = 0",
+                params![blob(id), int(seq)],
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn outgoing_run(&self, id: Ulid) -> Result<Option<Ulid>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT run FROM outgoing WHERE id = ?1",
+                params![blob(id)],
+                |row| opt_ulid_at(row, 0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// What is still to go or to be answered, oldest first.
@@ -1179,13 +1362,100 @@ impl Store {
     // The run log
     // ---------------------------------------------------------------------------------------------
 
-    pub fn start_run(&self, now: i64) -> Result<Ulid> {
+    pub fn start_run(
+        &mut self,
+        now: i64,
+        scope: Option<LoopScope>,
+        prompt_inputs: Option<&str>,
+    ) -> Result<Ulid> {
         let id = new_id();
-        self.connection.execute(
-            "INSERT INTO run (id, started_at, state) VALUES (?1, ?2, 0)",
-            params![blob(id), now],
+        let previous = match scope {
+            Some(scope) => self.latest_loop(scope)?,
+            None => None,
+        };
+        let transaction = self.connection.transaction()?;
+        if let Some(previous) = previous {
+            retire_reuse(&transaction, previous.id)?;
+        }
+        transaction.execute(
+            "INSERT INTO run (id, started_at, chat, topic, thread_seq, prompt_inputs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                blob(id),
+                now,
+                opt_blob(scope.map(|scope| scope.chat)),
+                opt_blob(scope.and_then(|scope| scope.topic)),
+                opt_int(scope.and_then(|scope| scope.thread)),
+                prompt_inputs
+            ],
         )?;
+        transaction.commit()?;
         Ok(id)
+    }
+
+    pub fn latest_loop(&self, scope: LoopScope) -> Result<Option<RunRow>> {
+        Ok(self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT {RUN_COLUMNS} FROM run WHERE chat = ?1 AND topic IS ?2 \
+                      AND thread_seq IS ?3 ORDER BY started_at DESC, id DESC LIMIT 1"
+                ),
+                params![
+                    blob(scope.chat),
+                    opt_blob(scope.topic),
+                    opt_int(scope.thread)
+                ],
+                run_row,
+            )
+            .optional()?)
+    }
+
+    /// A tool read can put these archive messages in a loop's input.
+    pub fn remember_messages(&mut self, run: Ulid, messages: &[(Ulid, u64)]) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        remember_messages(&transaction, run, messages)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn save_model_answer(
+        &mut self,
+        run: Ulid,
+        step: &StepRow,
+        at: i64,
+        tokens: (Option<u64>, Option<u64>),
+    ) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "UPDATE run SET model_calls = model_calls + (chat IS NOT NULL), \
+                answered_at = CASE WHEN chat IS NOT NULL THEN ?2 END, \
+                tokens_in = COALESCE(COALESCE(tokens_in, 0) + ?3, tokens_in), \
+                tokens_out = COALESCE(COALESCE(tokens_out, 0) + ?4, tokens_out) WHERE id = ?1",
+            params![blob(run), at, opt_int(tokens.0), opt_int(tokens.1)],
+        )?;
+        write_step(&transaction, run, step)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Drops the data used only for reuse. The ordinary run log stays until its own retention date.
+    pub fn prune_reuse(&mut self, before: i64, call_limit: u64) -> Result<()> {
+        let transaction = self.connection.transaction()?;
+        let run_list = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM run WHERE chat IS NOT NULL AND state != 0 AND \
+                 (state != 1 OR stale = 1 OR answered_at IS NULL OR answered_at < ?1 OR model_calls > ?2)",
+            )?;
+            let rows =
+                statement.query_map(params![before, int(call_limit)], |row| ulid_at(row, 0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for run in run_list {
+            retire_reuse(&transaction, run)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn end_run(&self, run: Ulid, state: RunState, now: i64) -> Result<()> {
@@ -1253,27 +1523,7 @@ impl Store {
 
     /// Writes a step as far as its phases went, replacing what was there.
     pub fn put_step(&self, run: Ulid, step: &StepRow) -> Result<()> {
-        self.connection.execute(
-            "INSERT OR REPLACE INTO step (run, n, phase, context, intention_list, answer, script, \
-             sent_at, started_at, ended_at, cut, tokens_in, tokens_out) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                blob(run),
-                int(step.n),
-                step.phase,
-                step.context,
-                step.intention_list,
-                step.answer,
-                step.script,
-                step.sent_at,
-                step.started_at,
-                step.ended_at,
-                i64::from(step.cut),
-                opt_int(step.tokens_in),
-                opt_int(step.tokens_out)
-            ],
-        )?;
-        Ok(())
+        write_step(&self.connection, run, step)
     }
 
     pub fn steps(&self, run: Ulid) -> Result<Vec<StepRow>> {
@@ -1327,6 +1577,7 @@ impl Store {
             rows.collect::<rusqlite::Result<_>>()?
         };
         for run in &run_list {
+            transaction.execute("DELETE FROM run_message WHERE run = ?1", params![run])?;
             transaction.execute("DELETE FROM step_output WHERE run = ?1", params![run])?;
             transaction.execute("DELETE FROM step WHERE run = ?1", params![run])?;
             transaction.execute(
@@ -1347,6 +1598,11 @@ impl Store {
     /// each step saw are dropped from finished runs.
     pub fn trim_runs(&mut self) -> Result<()> {
         let transaction = self.connection.transaction()?;
+        transaction.execute("UPDATE run SET stale = 1 WHERE state != 0", [])?;
+        transaction.execute(
+            "DELETE FROM run_message WHERE run IN (SELECT id FROM run WHERE state != 0)",
+            [],
+        )?;
         transaction.execute(
             "DELETE FROM step_output WHERE kind = 0 AND run IN (SELECT id FROM run WHERE state != 0)",
             [],

@@ -1434,6 +1434,13 @@ impl Driver {
         // Nobody waited any more, as a write past its timeout returned queued: its result reaches
         // the loop as a `sent` event.
         if !told && let Some(outgoing) = waiter.outgoing {
+            let scope = {
+                let store = lock(&self.shared.store);
+                match store.outgoing_run(outgoing) {
+                    Ok(Some(run)) => store.run(run).ok().flatten().and_then(|run| run.scope),
+                    _ => None,
+                }
+            };
             let body = json!({
                 "outgoing": outgoing.to_string(),
                 "seq": seq,
@@ -1442,9 +1449,9 @@ impl Driver {
             });
             self.keep(NewEvent {
                 kind: EventKind::Sent,
-                chat: None,
-                topic: None,
-                thread_seq: None,
+                chat: scope.map(|scope| scope.chat),
+                topic: scope.and_then(|scope| scope.topic),
+                thread_seq: scope.and_then(|scope| scope.thread),
                 seq: None,
                 body,
                 until: None,

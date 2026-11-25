@@ -168,10 +168,13 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
               index (state, received_at)
   outgoing    (id PK, run?, step?, n?, chat, command JSON, client_at,
                state 0 queued | 1 sent | 2 done | 3 refused, seq?, code?, at)
-  run         (id PK, started_at, ended_at?, state 0 running | 1 done | 2 limit | 3 failed)
+  run         (id PK, started_at, ended_at?, state 0 running | 1 done | 2 limit | 3 failed,
+               chat?, topic?, thread_seq?, prompt_inputs?, stale, model_calls, answered_at?,
+               tokens_in?, tokens_out?)
   step        (run, n, phase 1..6, context JSON, intention_list JSON?, answer JSON?, script?,
                sent_at?, started_at?, ended_at?, cut, tokens_in?, tokens_out?)  PK (run, n)
   step_output (run, step, n, kind 0 print | 1 action, body, at)  PK (run, step, n)
+  run_message (run, chat, seq)  PK (run, chat, seq), used to invalidate saved input on edits and deletes
   schedule    (id PK, kind 0 at | 1 every | 2 cron, spec, tz, start?, note, chats BLOB(16 each),
                join, next_at, fired_at?, run?, made_at)  index next_at
   memory      (id PK, chat?, text, run, step, source_chat?, seq?, made_at, updated_at)
@@ -244,8 +247,32 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 
 - **One main loop, chosen by the author.** No runs in parallel: events from every chat and schedule feed
   the one loop.
-- **Each wake starts fresh, chosen by the author.** The model gets the system message, the waiting
-  events and their chat background. It can reach past runs, memory and skills through Starlark.
+- **`[context.reuse_on_wake]`, chosen by the author,** can reopen the saved observation loop for the
+  same chat, topic and thread. Both `calls` and `within` must be positive. Omitting either or setting
+  it to zero keeps a fresh loop per wake. The shipped config sets `calls = 25` and `within = "24h"`.
+  At wake, the prior loop must have gone idle normally, have at most that many successful model calls
+  including compaction, and have received its last successful answer within that time. The same run id
+  and ordered model history continue with new steps, including after restart. Per-wake tool-call
+  limits apply to each wake. Provider prompt caching can reuse the shared prefix.
+- **A resumed wake reports gaps in the chat history, chosen by the author.** The usual background
+  budget applies. If archived messages between the last event shown in the conversation and the
+  newest event of this wake are still missing, the appended group's `history_gap` carries an
+  approximate count such as `~490` and exclusive `after` and `before` sequence bounds for
+  `keryx.message_list`. The estimate counts archived content in that chat, topic and thread,
+  excluding activity and messages already tracked by the loop or included in this wake.
+- **Reuse separates queued conversations, chosen by the author.** The one agent instance processes
+  them sequentially. A schedule that would bring another conversation's context into the active loop
+  waits its turn. With reuse disabled, the model gets a fresh system message, the waiting events and
+  their chat background as before. It can reach past runs, memory and skills through Starlark.
+- **Reuse keeps the system prompt stable, chosen by the author.** It appends the current time and
+  memory hints alongside each wake's events. With reuse enabled, startup reports custom system
+  templates that still reference `now_local`, `now_utc` or `memory_list`. Prompt or skill-description
+  changes, and edits or deletions affecting previously shown messages, require a new loop.
+  `context.max` still compacts inside the same loop, and later wakes reuse that compacted history.
+- **Reuse data is removed when it can no longer be used, chosen by the author.** The scope, prompt
+  inputs, call eligibility and tracked message references go. The ordinary run log and its aggregate
+  `tokens_in` and `tokens_out` stay under the current retention rules. Totals add the usage reported
+  by the provider for each successful call, including compaction.
 - **The system message starts with a MiniJinja template, chosen by the author,**
   with the wake's identity, time, nicknames, configured secret names and memory hints. `[wake.prompt] system`
   replaces `[prompt] system` for a matching wake. The default comes from the embedded `agent.toml`. The fixed
@@ -629,6 +656,10 @@ max = "256KiB"                       # input bytes before compaction
 around = 10                          # earlier messages per chat/topic/thread group
 around_bytes = "16KiB"               # total JSON bytes of that background
 
+[context.reuse_on_wake]
+calls = 25                           # successful model calls already made when the loop wakes
+within = "24h"                       # time since the last successful call; either zero disables reuse
+
 [context_limits.schedule]
 count = 10
 bytes = "16KiB"
@@ -723,6 +754,17 @@ events, routine reads and search to keep the agent's context small. Wake rules c
 `content_kind = ["graph"]`. **`keryx.graph(chat, seq)` opens
 the full graph on demand, chosen by the author.** It returns the same dict that `keryx.send_graph`
 accepts, so a script can inspect or reuse the CSV and chart options.
+
+## Future: agent usage
+
+- **Show Usage under Your profile → Agents → [agent], agreed with the author.** Show input and
+  output token totals and recent runs. A resumed run's row accumulates usage across its wakes.
+- **Proposed delivery for review.** After a wake finishes, the agent reads the recorded totals and
+  recent runs from `agent.db` and seals a snapshot with its update time to the owner's verified
+  account invite key, following the [invitation encryption design](../AGENTS.md#groups-and-channels).
+  The server accepts the upload from the agent's authenticated device, keeps the latest sealed
+  snapshot and serves it to the owner's registered devices. The owner's app opens it when the Usage
+  page is opened and shows when it was last updated, including while the agent is offline.
 
 ## Testing
 

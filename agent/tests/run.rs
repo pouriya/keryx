@@ -123,6 +123,65 @@ fn context_texts(group: &Value) -> Vec<String> {
 }
 
 #[test]
+fn a_saved_loop_reports_the_history_missing_from_its_next_wake() {
+    let rules = TempDir::new().unwrap();
+    let mut world = World::start(
+        scripted(vec![]),
+        "[context]\naround = 2\n[context.reuse_on_wake]\ncalls = 25\nwithin = \"24h\"\n",
+        &wake_on(rules.path(), "go", ""),
+    );
+    world.owner.send("say go");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(1);
+    let first = events_of(&requests[0]).unwrap();
+    let first_group = &first["group_list"][0];
+    assert!(first_group.get("history_gap").is_none());
+    let after = &first_group["event_list"][0]["message"]["seq"];
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+
+    for message in ["one", "two", "three", "four", "five"] {
+        world.owner.send(&format!("say {message}"));
+        world.owner.expect("sent");
+    }
+    world.agent.kill();
+    world.agent.restart();
+    world.agent.wait_log("\"message\":\"connected\"", 2);
+    world.owner.send("say go");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(2);
+    let prefix = requests[0]["messages"].as_array().unwrap();
+    let resumed = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(&resumed[..prefix.len()], prefix);
+    let events = events_of(&requests[1]).unwrap();
+    let group = &events["group_list"][0];
+    assert_eq!(event_texts(&events), ["go"]);
+    assert_eq!(context_texts(group), ["four", "five"]);
+    assert_eq!(
+        group["history_gap"],
+        json!({
+            "missing_messages": "~3",
+            "after": after,
+            "before": group["event_list"][0]["message"]["seq"],
+        })
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 2);
+    assert_eq!(
+        world
+            .agent
+            .log()
+            .matches("\"message\":\"a wake starts\"")
+            .count(),
+        1
+    );
+
+    world.owner.send("say go");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(3);
+    let events = events_of(&requests[2]).unwrap();
+    assert!(events["group_list"][0].get("history_gap").is_none());
+}
+
+#[test]
 fn only_what_a_rule_wakes_on_reaches_the_loop_with_its_context_and_seen() {
     let rules = TempDir::new().unwrap();
     let mut world = World::start(scripted(vec![None]), "", &wake_on(rules.path(), "go", ""));

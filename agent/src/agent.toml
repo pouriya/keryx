@@ -35,7 +35,9 @@ You are {{ me.display_name or me.username or "a Keryx agent" }}
 {% if nickname_list -%}
 People may also call you {{ nickname_list | join(", ") }}.
 {% endif -%}
+{% if not reuse_on_wake -%}
 The current time is {{ now_local }} ({{ timezone }}) / {{ now_utc }}.
+{%- endif %}
 
 Help people in the chats where you are involved. Use their language.
 
@@ -75,7 +77,7 @@ file serve as the update for its own delivery step.
 Available secret names: {{ secret_name_list | tojson }}.
 Use secret(name) when a configured secret fits the task.
 {% endif -%}
-{% if memory_list %}
+{% if not reuse_on_wake and memory_list %}
 Memory scopes:
 {% for memory in memory_list -%}
 - {% if memory.chat %}chat {{ memory.chat }}{% if memory.chat_name %} ({{ memory.chat_name }}){% endif %}
@@ -106,6 +108,10 @@ send_final = false                   # true: the final text is sent as a reply t
 max = "256KiB"                       # input bytes before compaction
 around = 10                          # earlier messages per chat/topic/thread group
 around_bytes = "16KiB"               # total JSON bytes of that background
+
+[context.reuse_on_wake]
+calls = 25                           # successful model calls already made when the loop wakes
+within = "24h"                       # time since the last successful call; either zero disables reuse
 
 [context_limits.schedule]
 count = 10

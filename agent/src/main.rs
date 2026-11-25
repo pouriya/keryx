@@ -146,7 +146,15 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
                 .optional("hints", List::new())
                 .optional("safety", List::new()),
         )
-        .optional("context", context())
+        .optional(
+            "context",
+            context().optional(
+                "reuse_on_wake",
+                StaticMap::new()
+                    .optional_any("calls")
+                    .optional("within", duration()),
+            ),
+        )
         .optional(
             "context_limits",
             StaticMap::new()

@@ -81,7 +81,9 @@ chooses where the reply appears. Some events, including schedules, can arrive wi
 
 `keryx.message(chat, seq)` reads one message by sequence number. `keryx.message_list` returns a page
 in ascending sequence order. When `more` is true, pass the first message's `seq` as `before` for the
-next older page.
+next older page. On a resumed wake, `history_gap` in a group estimates how many earlier messages
+are missing from your input. If you need them, pass its exclusive `after` and `before` bounds to
+`keryx.message_list` with the group's chat and topic or thread, when applicable.
 
 Use IDs from input or earlier results. A person can be named by username or account ID.
 `inbox.defer(["g1"])` puts the events of group `g1` back in the inbox. `log.run_list` and `log.run`
@@ -1353,6 +1355,20 @@ impl Context {
 
     /// Opens rows of the archive through core, answering with what it showed.
     fn open(&self, chat: Ulid, rows: Rows) -> Result<Vec<Event>, Fail> {
+        if self.env.settings.context.reuse_on_wake.enabled()
+            && let Mode::Step { run, .. } = &self.mode
+        {
+            let mut shown = Vec::new();
+            for message in &rows.message_list {
+                shown.push((message.chat, message.seq));
+                if let Some(seq) = message.pointer_seq {
+                    shown.push((message.chat, seq));
+                }
+            }
+            lock(&self.env.shared.store)
+                .remember_messages(*run, &shown)
+                .map_err(|error| fail("internal", error.to_string()))?;
+        }
         let (reply, events) = oneshot::channel();
         let sent = self.env.shared.asks.send(Ask::Open { chat, rows, reply });
         if sent.is_err() {
@@ -3877,6 +3893,8 @@ fn log(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> {
                     "started_at": time_text(run.started_at),
                     "ended_at": run.ended_at.map(time_text),
                     "outcome": run.state.name(),
+                    "tokens_in": run.tokens_in,
+                    "tokens_out": run.tokens_out,
                     "snippet": snippet,
                 }));
             }
@@ -3921,6 +3939,8 @@ fn log(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> {
                 "started_at": time_text(run.started_at),
                 "ended_at": run.ended_at.map(time_text),
                 "outcome": run.state.name(),
+                "tokens_in": run.tokens_in,
+                "tokens_out": run.tokens_out,
                 "event_list": event_list,
                 "step_list": step_list,
             }))
