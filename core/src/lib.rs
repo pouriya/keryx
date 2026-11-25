@@ -3,6 +3,7 @@
 pub mod call;
 pub mod client;
 pub mod file;
+pub mod graph;
 pub mod mls;
 pub mod protocol;
 pub mod queue;

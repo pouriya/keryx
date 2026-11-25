@@ -8,6 +8,7 @@
 !server/src
 !core/Cargo.toml
 !core/src
+!core/fonts/graph
 !moq/Cargo.toml
 !web/wasm/Cargo.toml
 !android/ffi/Cargo.toml

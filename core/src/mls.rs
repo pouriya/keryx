@@ -10,6 +10,7 @@
 //! commit is never sent.
 
 use crate::call::{self, CallIndex, CallKey};
+use crate::graph::{Graph, GraphImage, GraphImageError, RENDERER_VERSION, Theme};
 use crate::protocol::{Bytes, CommitData, Header, InviteStatement};
 use crate::seed::AccountKeys;
 use crate::ulid::Ulid;
@@ -1972,6 +1973,44 @@ impl Device {
             return Err(MlsError::NoProfileKey { account });
         };
         open_under(profile_key, &kv_data(account, key), sealed)
+    }
+
+    /// Gets one graph's themed PNG for display. The platform owns the local cache's disk I/O.
+    pub fn graph_image(
+        &self,
+        chat: Ulid,
+        seq: u64,
+        graph: &Graph,
+        theme: Theme,
+        cached: Option<&[u8]>,
+    ) -> Result<GraphImage, GraphImageError> {
+        let account = self.record.account;
+        let Some(profile_key) = self.profile_keys.get(&account) else {
+            return Err(MlsError::NoProfileKey { account }.into());
+        };
+        let mut data = b"keryx v1 graph image".to_vec();
+        data.extend_from_slice(account.bytes());
+        data.extend_from_slice(chat.bytes());
+        data.extend_from_slice(&seq.to_be_bytes());
+        data.push(match theme {
+            Theme::Light => 0,
+            Theme::Dark => 1,
+        });
+        data.extend_from_slice(&RENDERER_VERSION.to_be_bytes());
+        if let Some(cached) = cached
+            && let Ok(mut png) = open_under(profile_key, &data, cached)
+        {
+            return Ok(GraphImage {
+                png: std::mem::take(&mut *png),
+                sealed: None,
+            });
+        }
+        let png = graph.render(theme)?;
+        let sealed = seal_under(profile_key, &data, &png)?;
+        Ok(GraphImage {
+            png,
+            sealed: Some(sealed),
+        })
     }
 
     /// This account's presence text, sealed under its profile key, so only those holding it read it.

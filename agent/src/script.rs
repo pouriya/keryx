@@ -12,13 +12,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keryx_core::client::{
-    Command, Event, FileSpec, PhotoInput, Pointer, Secret, Shown, Thumbnail, fold_name,
+    Command, Event, FileSpec, PhotoInput, Pointer, Problem, Secret, Shown, Thumbnail, fold_name,
 };
+use keryx_core::graph::Graph;
 use keryx_core::protocol::{
     ChatOptions, ChatRole, ChatType, ContentKind, FolderSuggestion, ProfileLink, Question,
     Suggestion, TopicName, TopicOptionsBody, TopicWrite,
 };
 use keryx_core::ulid::Ulid;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use starlark::PrintHandler;
 use starlark::any::ProvidesStaticType;
@@ -158,6 +160,27 @@ else:
     print(value["note_list"], value["unknown_list"], value["hint_list"])
 ```
 
+## Graphs
+
+Use `keryx.send_graph` to send a chart with CSV data and an optional caption. Keep each chart to
+at most 1,000 data points, counting all series or pie slices. Aggregate or sample larger datasets
+before plotting them. Include the column names in the first row. For `kind="xy"`, put numeric X
+values in the first column and a named numeric Y series in each remaining column. Set `show` to
+`"points"`, `"lines"` or `"both"`.
+The `x_label`, `y_label` and `title` fields are optional. For `kind="pie"`, use two columns
+with a slice name and a nonnegative value, and include at least one positive value. Both kinds
+can have a title.
+
+```starlark
+graph = {"kind": "pie", "title": "Requests by status", "csv": "status,count\nDone,8\nOpen,2\n"}
+value, err = keryx.send_graph(chat, graph, caption="This week's requests.", topic=topic, thread=thread)
+print(err if err != None else value)
+```
+
+The server returns `body_too_large` if the sealed message exceeds its graph size limit.
+Graph messages include the title and caption in chat reads and search. To read the CSV and chart
+options, call `keryx.graph(chat, seq)`. It returns a graph dict you can use with `keryx.send_graph`.
+
 ## Questions, activities and files
 
 `first` is a node ID. Each node has an ID, text and either `choice` or `number`. People may also
@@ -291,6 +314,10 @@ const BUILTIN_LIST: &[Builtin] = &[
         "message + {reaction_list, edit_list, thread_count, answer_list}",
     ),
     read(
+        "keryx.graph(chat, seq)",
+        "{kind, csv, title?, show?, x_label?, y_label?}; opens a graph from the archive",
+    ),
+    read(
         "keryx.member_list(chat, role=None, limit=200)",
         "Groups and channels only. Check the chat type with keryx.chat(chat). Returns {member_list: [{id, username, display_name, role, agent}], more}",
     ),
@@ -329,6 +356,10 @@ const BUILTIN_LIST: &[Builtin] = &[
     write(
         "keryx.send_files(chat, path_list, caption=None, kind=None, description_list=None, topic=None, thread=None, reply=None)",
         "{seq}; kind None: from each file's type; several images and videos become one media_bundle; music is MP3",
+    ),
+    write(
+        "keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)",
+        "{seq} or {queued}; graph is {kind, csv, title?}; xy also takes show, x_label? and y_label?",
     ),
     write(
         "keryx.sticker(chat, sticker, topic=None, thread=None, reply=None)",
@@ -998,6 +1029,7 @@ module!(
         chat,
         message_list,
         message,
+        graph,
         member_list,
         request_list,
         invitation_list,
@@ -1008,6 +1040,7 @@ module!(
         pack_list,
         send,
         send_files,
+        send_graph,
         sticker,
         react,
         unreact,
@@ -1735,6 +1768,20 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
         "chat" => chat(context, args),
         "message_list" => message_list(context, args),
         "message" => message(context, args),
+        "graph" => {
+            let shown = context.shown(args.ulid("chat")?, args.u64("seq")?)?;
+            match shown.graph {
+                Some(graph) => Ok(json!(graph)),
+                None if shown.problem == Some(Problem::BadGraph) => Err(fail(
+                    "bad_graph",
+                    "the graph options or CSV could not be read",
+                )),
+                None if shown.content_kind == Some(ContentKind::Graph) => {
+                    Err(fail("cannot_open", "the graph could not be opened"))
+                }
+                None => Err(bad("that message is not a graph")),
+            }
+        }
         "member_list" => member_list(context, args),
         "request_list" => {
             let chat = args.ulid("chat")?;
@@ -1844,6 +1891,20 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
             seq(context.write("keryx.send", args, Some(chat), command, Vec::new())?)
         }
         "send_files" => send_files(context, args),
+        "send_graph" => {
+            let chat = args.ulid("chat")?;
+            let graph = Graph::deserialize(args.get("graph"))
+                .map_err(|error| bad(format!("the graph does not read: {error}")))?;
+            let command = Command::SendGraph {
+                chat,
+                graph,
+                text: args.opt_string("caption")?.map(Secret),
+                reply: args.opt_u64("reply")?.map(Pointer::Seq),
+                topic: args.send_topic("topic")?,
+                thread: args.opt_u64("thread")?,
+            };
+            seq(context.write("keryx.send_graph", args, Some(chat), command, Vec::new())?)
+        }
         "sticker" => {
             let chat = args.ulid("chat")?;
             let command = Command::SendSticker {
@@ -2591,6 +2652,9 @@ fn fold_messages(context: &Context, events: &[Event]) -> BTreeMap<(Ulid, u64), V
                     target["deleted"] = json!(true);
                     target["text"] = Value::Null;
                     target["caption"] = Value::Null;
+                    if let Some(object) = target.as_object_mut() {
+                        object.remove("title");
+                    }
                 }
             }
             Event::Removed { chat, seq } => {

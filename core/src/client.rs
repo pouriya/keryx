@@ -26,6 +26,7 @@ use zeroize::Zeroize;
 
 use crate::call::{CallIndex, CallKey};
 use crate::file::{self, FileInfo};
+use crate::graph::Graph;
 use base64ct::{Base64UrlUnpadded, Encoding};
 
 use crate::mls::{
@@ -639,6 +640,19 @@ pub enum Command {
         #[serde(default)]
         thread: Option<u64>,
     },
+    /// A chart with inline CSV and an optional caption, sealed together.
+    SendGraph {
+        chat: Ulid,
+        graph: Graph,
+        #[serde(default)]
+        text: Option<Secret>,
+        #[serde(default)]
+        reply: Option<Pointer>,
+        #[serde(default)]
+        topic: Option<Ulid>,
+        #[serde(default)]
+        thread: Option<u64>,
+    },
     /// This account's answer. `question` is the question as shown, checked here against the answer
     /// before it goes.
     SendAnswer {
@@ -1192,6 +1206,8 @@ pub enum Problem {
     UnknownDevice,
     /// A field every stored message has is missing.
     Malformed,
+    /// The graph opened, but its options or CSV could not be read.
+    BadGraph,
 }
 
 /// One of this account's folders. `all` is the one with no name and no `chat_list`, and holds every
@@ -1269,6 +1285,9 @@ pub struct Shown {
     /// An answer message's answer.
     #[serde(default)]
     pub answer: Option<Answer>,
+    /// The graph's validated CSV and chart options. Its caption is `text`.
+    #[serde(default)]
+    pub graph: Option<Box<Graph>>,
     /// A suggestion message's action, once it holds together, or `Unknown` from a newer keryx. Its
     /// text is `text`.
     #[serde(default)]
@@ -2906,9 +2925,11 @@ struct Opened {
     on: Option<u64>,
     question: Option<Question>,
     answer: Option<Answer>,
+    graph: Option<Box<Graph>>,
     suggestion: Option<Suggestion>,
     ack: Option<Ack>,
     mentions: Vec<Ulid>,
+    problem: Option<Problem>,
 }
 
 /// A message's text and files, `{"text": "...", "files": [...]}`, each optional, a call's start,
@@ -2949,6 +2970,8 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
         skipped: bool,
         #[serde(default)]
         mentions: Vec<Ulid>,
+        #[serde(default)]
+        graph: Option<serde_json::Value>,
     }
     match serde_json::from_slice::<Plain>(plaintext) {
         Ok(plain) => {
@@ -2983,6 +3006,18 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
             {
                 text = None;
             }
+            let graph = match (content_kind, plain.graph) {
+                (Some(ContentKind::Graph), Some(value)) => serde_json::from_value::<Graph>(value)
+                    .ok()
+                    .filter(|graph| graph.check().is_ok())
+                    .map(Box::new),
+                _ => None,
+            };
+            let problem = if content_kind == Some(ContentKind::Graph) && graph.is_none() {
+                Some(Problem::BadGraph)
+            } else {
+                None
+            };
             Opened {
                 reply: plain.reply,
                 text: text.map(Secret),
@@ -2996,6 +3031,7 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                 on,
                 question,
                 answer,
+                graph,
                 suggestion: match content_kind {
                     Some(ContentKind::Suggestion) => Suggestion::from_plaintext(plaintext),
                     _ => None,
@@ -3007,8 +3043,13 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                     _ => None,
                 },
                 mentions: plain.mentions,
+                problem,
             }
         }
+        Err(_) if content_kind == Some(ContentKind::Graph) => Opened {
+            problem: Some(Problem::BadGraph),
+            ..Opened::default()
+        },
         Err(_) => Opened::default(),
     }
 }
@@ -3051,9 +3092,11 @@ fn shown(
         on,
         question,
         answer,
+        graph,
         suggestion,
         ack,
         mentions,
+        problem,
     } = opened;
     Shown {
         chat: message.chat,
@@ -3076,12 +3119,13 @@ fn shown(
         on,
         question,
         answer,
+        graph,
         suggestion: suggestion.map(Box::new),
         ack: ack.map(Box::new),
         topic: message.topic,
         thread_seq: message.thread_seq,
         mentions,
-        problem: None,
+        problem,
     }
 }
 
@@ -4104,6 +4148,35 @@ impl Client {
                 question,
                 answer,
             } => self.answer(chat, None, &question, &answer),
+            Command::SendGraph {
+                chat,
+                graph,
+                text,
+                reply,
+                topic,
+                thread,
+            } => {
+                if let Err(error) = graph.check() {
+                    return self.error("bad_graph", &error.to_string());
+                }
+                let fields = match serde_json::to_string(&HashMap::from([("graph", graph)])) {
+                    Ok(fields) => fields,
+                    Err(_) => return self.error("internal", "Could not write the graph"),
+                };
+                self.push_content(
+                    chat,
+                    Kind::Content,
+                    reply,
+                    Content {
+                        content_kind: Some(ContentKind::Graph),
+                        text,
+                        fields: Some(Secret(fields)),
+                        topic,
+                        thread_seq: thread,
+                        ..Content::default()
+                    },
+                );
+            }
             Command::EditAnswer {
                 chat,
                 target,
@@ -5079,6 +5152,7 @@ impl Client {
                     | ContentKind::Doc
                     | ContentKind::File
                     | ContentKind::MediaBundle
+                    | ContentKind::Graph
             )
         ) {
             return None;
@@ -5105,6 +5179,11 @@ impl Client {
         let mut fields: Vec<&str> = Vec::new();
         if let Some(text) = &opened.text {
             fields.push(&text.0);
+        }
+        if let Some(graph) = &opened.graph
+            && let Some(title) = graph.title()
+        {
+            fields.push(title);
         }
         for file in &opened.files {
             if file.kind == ContentKind::Voice {

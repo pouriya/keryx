@@ -88,6 +88,15 @@ serde_json = { version = "1.0.154", default-features = false, features = ["std"]
 # array of numbers. JSON comes out the same. Already in the tree.
 serde_bytes = "0.11.19"
 
+# The graph message's CSV is parsed the same way before sending, opening and rendering it.
+csv = { version = "1.4", default-features = false }
+
+# The graph rasterizer and text shaper. Bundled fonts make native and WASM draw alike.
+resvg = { version = "0.50", default-features = false, features = ["text"] }
+
+# Keep whole graphemes when a graph label has to fit in the PNG. Already in the tree.
+unicode-segmentation = { version = "1.13", default-features = false }
+
 # Writes the TypeScript types from these Rust ones for `web/wasm/`, behind the `wasm` feature. `js`
 # makes the values cross through serde-wasm-bindgen, so bytes arrive as a Uint8Array.
 tsify = { version = "0.5.8", default-features = false, features = ["js"], optional = true }

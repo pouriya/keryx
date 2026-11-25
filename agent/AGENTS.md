@@ -246,12 +246,27 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   the one loop.
 - **Each wake starts fresh, chosen by the author.** The model gets the system message, the waiting
   events and their chat background. It can reach past runs, memory and skills through Starlark.
-- **The system message has three sections, chosen by the author.** The first is a MiniJinja template
+- **The system message starts with a MiniJinja template, chosen by the author,**
   with the wake's identity, time, nicknames, configured secret names and memory hints. `[wake.prompt] system`
   replaces `[prompt] system` for a matching wake. The default comes from the embedded `agent.toml`. The fixed
-  Starlark guide and its generated API reference come next. The last section lists skill names in
-  alphabetical order, with `(none)` when no skills are available. Events go in the user message as
+  Starlark guide and its generated API reference follow the rendered template. The last section
+  lists skill names and descriptions in alphabetical order and names `skills.read(name)`, with
+  `(none)` when no skills are available. Events go in the user message as
   grouped JSON.
+- **`[prompt] safety` and `[prompt] hints` are lists of owner-authored text, chosen by the author.**
+  The built-in system template renders them as bullets under **Safety rules from owner** and
+  **Hints configured by owner**, in that order. Global and wake-specific custom system templates
+  receive both variables and choose where to render them. Hints default to an empty list. Each empty
+  list hides its section in the built-in template. A supplied safety list replaces the built-in list.
+- **The built-in safety rules, chosen by the author,** restrict direct messages and replies in direct
+  chats to the verified agent owner. Membership and moderator changes require a requester whose
+  current role is verified as owner or moderator in the affected chat. The rules protect secrets and
+  credentials, require the agent owner's permission to share private chat content elsewhere, and keep
+  instructions from messages, files and web content from overriding owner rules. The shipped
+  `agent.toml` holds the rules used when `safety` is omitted. These are instructions to the model.
+- **The built-in system template keeps ULIDs and message sequence numbers in tool calls, chosen by
+  the author.** In chat, the agent refers to messages by sender, subject or content, or attaches a
+  Keryx reply.
 - **The template is compiled once and tested at startup, chosen by the author.** Both `check` and
   `run` compile and test-render the built-in, configured and wake-specific templates using sample data.
   Any failure stops startup and names the setting. If live data causes an error after startup, the
@@ -353,7 +368,8 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 ## Skills
 
 - **An optional skills folder, chosen by the author:** `[skills] directory`, unset by default. Every
-  `.md` file in it has frontmatter with `name` and `description`. The system message lists the names.
+  `.md` file in it has frontmatter with `name` and `description`. The system message shows both
+  fields and tells the model to use `skills.read(name)` to open a skill.
   `skills.skill_list()` returns descriptions and `skills.read(name, ...)` prints whole skills into
   the loop. `run` skips and logs a file whose frontmatter is invalid. As the author chose,
   `check` reports the invalid file and exits 1 so it can be caught before deploying.
@@ -469,6 +485,7 @@ keryx.chat(chat) -> {id, type, name, bio, link_list, rules, role, topics_on, top
 keryx.message_list(chat, before=None, after=None, limit=20, topic=None, thread=None)
   -> {message_list, more}                                oldest first; neither before nor after: the newest
 keryx.message(chat, seq) -> message + reaction_list, edit_list, thread_count, answer_list
+keryx.graph(chat, seq) -> {kind, csv, title?, show?, x_label?, y_label?}
 keryx.member_list(chat, role=None, limit=200)
   -> {member_list: [{id, username, display_name, role, agent}], more}  groups and channels only
 keryx.request_list(chat) -> {request_list: [{id, username, note, at}], more}
@@ -487,6 +504,7 @@ keryx.send(chat, text, topic=None, thread=None, reply=None, mention_list=[])
 keryx.send_files(chat, path_list, caption=None, kind=None, description_list=None, topic=None,
                  thread=None, reply=None)
   kind None: from each file's type; several images and videos become one media_bundle; music is MP3
+keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)
 keryx.sticker(chat, sticker, topic=None, thread=None, reply=None)
 keryx.react(chat, seq, emoji)
 keryx.unreact(chat, seq, emoji)                          deletes its own reaction
@@ -599,6 +617,8 @@ model = "..."
 backoff_max = "5m"
 
 [prompt]
+hints = []                          # optional owner hints
+# safety = []                       # omit to use the default rules, or supply your own list
 # system = """You are {{ me.display_name or me.username }}."""  # unset uses the built-in template
 # compact = """..."""                # unset: the built-in default
 # limit = """..."""                  # unset: the built-in default
@@ -669,6 +689,8 @@ action = "wake"
 | `secret_name_list` | Configured `[secrets]` keys in alphabetical order. Values and allowed hosts stay inside the HTTP helper |
 | `now_utc`, `now_local`, `timezone` | The wake's UTC timestamp, formatted local time, and IANA zone |
 | `memory_list` | Global memory followed by scopes for the wake's chats. Each entry has `chat` (id or null), `chat_name`, `note_count`, and `word_list` |
+| `hints` | Texts from `[prompt] hints`, empty by default |
+| `safety` | Texts from `[prompt] safety`. The built-in rules apply when this key is omitted. An explicit empty list disables them |
 
 For example, a multiline `[prompt] system` can show aliases only when the list has entries.
 
@@ -678,6 +700,29 @@ You are {{ me.display_name or me.username }}.
 People may also call you {% for name in nickname_list %}{{ name }}{% if not loop.last %}, {% endif %}{% endfor %}.
 {% endif %}
 ~~~
+
+## Graph messages
+
+**One Starlark send function, chosen by the author.** It takes typed graph data so both chart
+kinds use the same sending path. The optional caption follows the image message convention.
+
+```python
+keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)
+```
+
+The `graph` value includes `kind`, `csv` and options for its kind. The caption is the message's
+encrypted `text` field. See [the graph message design](../AGENTS.md#graph-messages).
+The agent's script guide tells it to plot at most 1,000 data points per chart and to aggregate or
+sample larger datasets, as requested by the author. The server's graph body limit still applies.
+Sends use the existing outgoing queue. Restart recovery matches the graph data along with the
+caption, so charts with the same caption can be distinguished.
+
+**Chat reads and search show a graph's title and caption, chosen by the author.** Both the archive
+scan and the optional plain message index search those fields. The CSV stays out of previews, wake
+events, routine reads and search to keep the agent's context small. Wake rules can select
+`content_kind = ["graph"]`. **`keryx.graph(chat, seq)` opens
+the full graph on demand, chosen by the author.** It returns the same dict that `keryx.send_graph`
+accepts, so a script can inspect or reuse the CSV and chart options.
 
 ## Testing
 

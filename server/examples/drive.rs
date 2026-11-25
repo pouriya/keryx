@@ -2,7 +2,7 @@
 //! cannot, such as a question. Not part of the server, and not a test. Its one argument is the server,
 //! `http://127.0.0.1:7778` when left out, which agent/tests give their own. Reads one command per line on
 //! stdin: `signup` or `login` with a username, password and words, `find <username>`, `say <text>`,
-//! `many <n>`, `seen`, `call`, `question`, `bio <text>`, `link <name> <url>`, `photo <file.jpg>`,
+//! `many <n>`, `seen`, `call`, `question`, `graph <payload.json>`, `bio <text>`, `link <name> <url>`, `photo <file.jpg>`,
 //! `app <on|off>`, `kv <key> <json>`, `react <seq> <emoji>`, `delete <seq>`, `sticker [n]`,
 //! `suggest move|copy <folder> [text]`, `pump <ms>` and `quit`.
 //!
@@ -14,7 +14,7 @@
 //! `in <topic name>|main`, `thread <seq>|off`, `mention <username> <text>`, `chatprofile <name>`,
 //! `options <json>`, `findable on <name>|off`, and on the topic in use, General when none,
 //! `topicbio <text> [-- rules]`, `topicphoto <file.jpg>`, `topicopts <json>` and
-//! `topicmod <username> on|off`. `chatprofile <name> [-- rules]` sets the chat's rules too. `say`, `sticker` and `seen` go to the topic and
+//! `topicmod <username> on|off`. `chatprofile <name> [-- rules]` sets the chat's rules too. `say`, `graph`, `sticker` and `seen` go to the topic and
 //! thread in use. A note after a lone `--` goes in the invitation of anyone added by invitation only.
 //! What arrives for groups is printed as it comes: `ready`, `left`, `line`, `request`, `invited`,
 //! `topics`, `profile` and `findable`, with ids and counts only.
@@ -943,6 +943,48 @@ fn main() {
                     unreachable!()
                 };
                 println!("asked {seq}");
+            }
+            "graph" => {
+                #[derive(serde::Deserialize)]
+                struct Payload {
+                    graph: keryx_core::graph::Graph,
+                    text: Option<Secret>,
+                }
+                let Some(chat) = app.chat else {
+                    println!("no chat");
+                    continue;
+                };
+                let bytes = match std::fs::read(rest) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        println!("could not read graph payload: {error}");
+                        continue;
+                    }
+                };
+                let Ok(Payload { graph, text }) = serde_json::from_slice(&bytes) else {
+                    println!("refused bad_graph");
+                    continue;
+                };
+                app.command(Command::SendGraph {
+                    chat,
+                    graph,
+                    text,
+                    reply: None,
+                    topic: app.topic,
+                    thread: app.thread,
+                });
+                match app.wait(|event| {
+                    matches!(
+                        event,
+                        Event::Sent { .. } | Event::Failed { .. } | Event::Error { .. }
+                    )
+                }) {
+                    Event::Sent { seq, .. } => println!("graphed {seq}"),
+                    Event::Failed { code, .. } | Event::Error { code, .. } => {
+                        println!("refused {code}");
+                    }
+                    _ => unreachable!(),
+                }
             }
             // A folder suggestion for this chat, printing its sequence id; its ack is printed when it
             // arrives, during this or a later command such as `pump`.

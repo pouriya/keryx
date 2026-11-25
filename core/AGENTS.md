@@ -37,12 +37,14 @@ src/seed.rs       Words to keys
 src/mls.rs        Groups, and the per-epoch keys exported for messages, files and calls
 src/wrap.rs       Wrapping epoch keys to accounts and unwrapping them with the words
 src/file.rs       Files: sealing and opening chunks, a file's description in a message, BlurHash
+src/graph.rs      Graph message data, CSV validation and chart rendering
 src/call.rs       Calls, with no I/O: SFrame, the media frame layout, the state track, call events
 src/queue.rs      The client's outgoing priority queue, the same for every client
 src/ulid.rs       Ulid, the primary key everywhere. The server uses this one too
 src/client.rs     A device's whole flow, the same for every client
 tests/            Integration tests. See tests/AGENTS.md
 Makefile          Every build and check entry point
+fonts/graph/      The graph renderer's two Noto families in regular and bold, and their license
 ```
 
 ## Hard constraints
@@ -173,6 +175,9 @@ come. **It stops at 20 hits, chosen by the author**, and `more` says whether old
 finds "۱۰" and "علي" finds "علی".
 **Activity text is searchable, chosen by the author,** so someone can return to a specific step. Each
 matching activity returns a hit with its own sequence id.
+**Graph titles and descriptions will be searchable, chosen by the author.** Match the decrypted
+`graph.title` and the message's `text` caption with the existing archive scan and text folding.
+Either field can provide the matching snippet.
 
 **It accepts and declines suggestions, chosen by the author**, so every client does it the same way: see
 Suggestions in the root [AGENTS.md](../AGENTS.md). `Command::SendSuggestion {chat, text?, suggestion}`
@@ -332,6 +337,47 @@ frames for the error cases, so this crate's coverage table counts it.
 **A text message's plaintext is `{"text": "..."}`, and an edit carries the same object with its new
 text.** Later features add optional fields, such as a reply's target, so older clients still read
 newer messages. Unknown fields are ignored. This is permanent once messages exist.
+
+## Graph messages
+
+**Core owns graph validation and rendering, chosen by the author** so all clients interpret
+and draw the same graph. It checks the CSV on send and after decryption. It requires headers,
+complete rows of the declared width and finite numeric values. Pie values must be nonnegative
+and at least one must be positive. The server's sealed body limit bounds the data, with no
+separate row, series or slice caps. See [the graph message design](../AGENTS.md#graph-messages).
+The author chose `src/graph.rs` and `csv` 1.4 to share the preview's parser across validation and
+rendering. `SendGraph` takes typed chart data and the optional `text` caption. When the body opens
+and its graph is invalid, core shows the caption with a `bad_graph` problem, chosen by the author.
+
+**Render on first display, chosen by the author.** The platform passes the requested light or dark
+theme to core as a rendering input. Core looks for the sealed PNG for that theme before drawing.
+On a cache miss it produces a PNG in the requested theme and seals the copy for storage. The
+platform owns disk I/O and persists both variants on demand, chosen by the author, so theme changes
+and later app launches can reuse the requested variant. The theme is a local rendering input.
+The renderer must build for WASM as well as native clients.
+**Use the account's profile key for the sealed PNG cache, chosen by the author.** The platform
+provides the saved bytes on later display. Core binds them to the account, chat, message sequence,
+theme and renderer version, so a missing or invalid entry can be redrawn.
+`Device::graph_image` gives the platform the PNG and returns replacement sealed bytes only when
+it renders a new image.
+
+**The same graph and theme render alike across platforms, chosen by the author.** Core renders
+1440 × 960 px (3:2) for X/Y and 1440 × 1440 px (1:1) for pie. Both give desktop displays
+a 720 CSS px image at 2× pixel density. The square pie canvas gives its legend more vertical room.
+Clients scale the one cached PNG to fit the chat bubble or the viewer.
+
+**Visual approval comes before integration, chosen by the author.** The first image creator is a
+standalone Rust and `resvg` prototype in `tmp/design/graph-renderer/`. It reads the graph JSON and
+the requested theme, then produces a PNG. Its drafts use a subtle X/Y grid, distinct colors and
+legends below the charts. Review English and Persian samples in both themes at 25% scale and
+compare native and WASM output. The author approves the images before graph work starts in the app.
+
+**Use the approved renderer, chosen by the author.** Core lays out the SVG and renders it with
+`resvg` 0.50 with text support, `unicode-segmentation` for label fitting, and the prototype's four
+Noto Sans and Noto Sans Arabic fonts under `fonts/graph/`. In the standalone comparison both builds
+were about 1.62 MB gzipped. The approved renderer drew the same English and Persian PNGs natively
+and under Node WASM. Plotters with `resvg` shaped Persian on native but accessed the browser
+document under WASM, so it could not render in Node.
 
 ## Android redesign colours
 

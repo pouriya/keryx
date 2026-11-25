@@ -164,6 +164,14 @@ such as the folder it goes in, and an ack, kind 14, is one account's accepting o
 can be edited, and an ack moves neither the chat's time nor its preview. An activity, kind 15, is one
 step an agent says it is taking, `{"text"}` of 1 to 140 characters, and cannot be edited either.
 
+A graph, content kind 16, carries a chart in `graph` and an optional caption in `text`. The
+chart has `kind` (`xy` or `pie`), inline CSV in `csv` and an optional `title`. X/Y also
+requires `show` (`points`, `lines` or `both`) and may carry `x_label` and `y_label`. Graphs
+cannot be edited. The `[limits.body] graph` setting caps the whole body at 64 KiB by default. The
+server applies the chat's `message.send.graph` permission and also checks `channel.message.post`
+for a channel main-list post. Core seals this content by default and validates the CSV before
+sending it and after opening it. The usual additional permission applies to plaintext sends.
+
 ## The WebSocket
 
     GET /ws

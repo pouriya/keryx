@@ -130,6 +130,7 @@ fn kinds_match_the_schema() {
         ContentKind::Suggestion,
         ContentKind::Ack,
         ContentKind::Activity,
+        ContentKind::Graph,
     ];
     for (number, content_kind) in content_kinds.iter().enumerate() {
         assert_eq!(*content_kind as usize, number);
@@ -530,7 +531,7 @@ fn bad_frames_are_refused() {
     let good = to_value(ClientFrame::Send(Box::new(send_frame()))).unwrap();
     for (field, value) in [
         ("kind", json!(99)),
-        ("content_kind", json!(16)),
+        ("content_kind", json!(17)),
         ("body", json!("not base64!")),
         ("chat", json!("not a ulid")),
         ("type", json!("no_such_type")),

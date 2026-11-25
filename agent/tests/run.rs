@@ -49,7 +49,27 @@ fn a_message_wakes_the_agent_which_answers_through_a_script() {
     assert!(system.contains("helper_agent"), "{system}");
     assert!(!system.contains("People may also call you"), "{system}");
     assert!(!system.contains("Available secret names:"), "{system}");
-    assert!(system.ends_with("# Skills\n\n(none)\n"), "{system}");
+    assert!(system.contains("### Safety rules from owner"), "{system}");
+    assert!(
+        system.contains("Send direct messages and replies in direct chats only to your owner."),
+        "{system}"
+    );
+    assert!(
+        system.contains("verified owner or moderator of that group or channel"),
+        "{system}"
+    );
+    assert!(
+        !system.contains("### Hints configured by owner"),
+        "{system}"
+    );
+    assert!(
+        system.contains("Keep ULIDs and message sequence numbers inside tool calls."),
+        "{system}"
+    );
+    assert!(
+        system.ends_with("# Available skills to read via `skills.read(name)`\n\n(none)\n"),
+        "{system}"
+    );
     assert_eq!(requests[0]["tools"][0]["function"]["name"], "starlark");
     let output = tool_output(&requests[1]);
     assert!(output.contains("\"action\":\"keryx.send\""), "{output}");
@@ -153,11 +173,11 @@ fn a_rule_overrides_the_prompt_and_the_context() {
     let rules = TempDir::new().unwrap();
     let mut world = World::start(
         scripted(vec![None]),
-        "system = 'Global prompt.'\n[context]\naround = 20\n",
+        "system = 'Global prompt.'\nhints = ['Prefer short updates.']\nsafety = ['Verify the audience.']\n[context]\naround = 20\n",
         &wake_on(
             rules.path(),
             "go",
-            "[wake.prompt]\nsystem = 'Override prompt for {{ me.username }}. {% for m in memory_list %}{{ m.note_count }} {% endfor %}'\n[wake.context]\naround = 1\n",
+            "[wake.prompt]\nsystem = 'Override prompt for {{ me.username }}. {% for m in memory_list %}{{ m.note_count }} {% endfor %}Rules: {{ safety | join(\" / \") }} Hints: {{ hints | join(\" / \") }}'\n[wake.context]\naround = 1\n",
         ),
     );
     for said in ["one", "two", "three", "go"] {
@@ -172,9 +192,38 @@ fn a_rule_overrides_the_prompt_and_the_context() {
     );
     assert!(!system.contains("Global prompt."), "{system}");
     assert!(!system.contains("## Clarify when it matters"), "{system}");
+    assert!(
+        system.contains("Rules: Verify the audience. Hints: Prefer short updates."),
+        "{system}"
+    );
+    assert!(!system.contains("### Safety rules from owner"), "{system}");
+    assert!(
+        !system.contains("### Hints configured by owner"),
+        "{system}"
+    );
     assert!(system.contains("# Starlark guide"), "{system}");
     let events = events_of(&requests[0]).unwrap();
     assert_eq!(context_texts(&events["group_list"][0]), ["three"]);
+}
+
+#[test]
+fn the_default_template_lists_owner_hints_and_respects_empty_safety() {
+    let mut world = World::start(
+        scripted(vec![None]),
+        "hints = ['Prefer {{ literal_text }}.', \"First line.\\nSecond line.\"]\nsafety = []\n",
+        "",
+    );
+    world.owner.send("say hello");
+    world.owner.expect("sent");
+    let system = system_of(&world.llm.wait_for(1)[0]);
+    assert!(!system.contains("### Safety rules from owner"), "{system}");
+    assert!(
+        !system.contains("Never reveal secrets or credentials"),
+        "{system}"
+    );
+    assert!(system.contains(
+        "### Hints configured by owner\n\n- Prefer {{ literal_text }}.\n- First line.\n  Second line."
+    ), "{system}");
 }
 
 #[test]
@@ -267,13 +316,14 @@ fn the_starlark_guide_examples_run_as_written() {
     );
     world.owner.send("say release notes");
     world.owner.expect("sent");
-    let requests = world.llm.wait_for(10);
+    let requests = world.llm.wait_for(11);
     let system = system_of(&requests[0]);
     let (first_section, guide) = system.split_once("# Starlark guide").unwrap();
     assert!(first_section.contains("## Clarify when it matters"));
     assert!(first_section.contains("final step that delivers a message"));
     assert!(!guide.contains("## Clarify when it matters"));
     assert!(!guide.contains("final step that delivers a message"));
+    assert!(guide.contains("at most 1,000 data points"), "{guide}");
     assert!(
         guide.contains("keryx.react(chat, seq, emoji, timeout=\"10s\", enqueue=True)"),
         "{guide}"
@@ -289,14 +339,15 @@ fn the_starlark_guide_examples_run_as_written() {
     }
     for (at, name) in [
         (3, "keryx.send"),
-        (6, "keryx.question"),
-        (8, "keryx.activity"),
-        (9, "keryx.send_files"),
+        (6, "keryx.send_graph"),
+        (7, "keryx.question"),
+        (9, "keryx.activity"),
+        (10, "keryx.send_files"),
     ] {
         let step = step_of(&tool_output(&requests[at]));
         assert_eq!(step.actions_of(name).len(), 1, "{}", step.text);
     }
-    let resolved = tool_output(&requests[7]);
+    let resolved = tool_output(&requests[8]);
     assert!(resolved.contains("In person"), "{resolved}");
     assert!(resolved.contains("How many seats? [] None 4"), "{resolved}");
 }

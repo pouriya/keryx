@@ -25,6 +25,7 @@ RUN for member in server core moq web/wasm android/ffi agent; do \
     && rm -r server/src core/src server/build
 COPY server/src server/src
 COPY core/src core/src
+COPY core/fonts/graph core/fonts/graph
 RUN touch server/src/main.rs server/src/lib.rs core/src/lib.rs \
     && make -C server release && mv server/build/keryx-* server/build/keryx
 

@@ -465,7 +465,10 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
-        self.kill();
+        // Let ordinary fixture shutdown flush the child process's coverage counters.
+        if !self.terminate(Duration::from_secs(3)) {
+            self.kill();
+        }
     }
 }
 
@@ -813,9 +816,10 @@ impl Agent {
         let status = Command::new("kill")
             .arg("-TERM")
             .arg(child.id().to_string())
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            return false;
+        }
         let started = Instant::now();
         while started.elapsed() < within {
             if child.try_wait().unwrap().is_some() {

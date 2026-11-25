@@ -100,6 +100,9 @@ pub struct PromptSettings {
     pub compact: Option<String>,
     pub limit: Option<String>,
     #[serde(default)]
+    pub hints: Vec<String>,
+    pub safety: Option<Vec<String>>,
+    #[serde(default)]
     pub send_final: bool,
 }
 
@@ -303,6 +306,7 @@ and keep in memory or a schedule what the next wake needs. The wake ends after t
 
 const DEFAULT_SYSTEM_KEY: &str = "built-in system prompt";
 const SYSTEM_KEY: &str = "prompt.system";
+const SAFETY_KEY: &str = "prompt.safety";
 
 /// The data a system template may see. Identity fields can be null until the server supplies them.
 #[derive(Serialize)]
@@ -315,6 +319,8 @@ struct PromptContext<'a> {
     now_local: String,
     timezone: &'a str,
     memory_list: Vec<PromptMemory>,
+    hints: &'a [String],
+    safety: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -354,6 +360,23 @@ impl Settings {
                 "{DEFAULT_SYSTEM_KEY}: missing {SYSTEM_KEY} in built-in agent.toml"
             )];
         };
+        if self.prompt.safety.is_none() {
+            let Some(rules) = defaults
+                .get_path(SAFETY_KEY)
+                .and_then(|safety| safety.value().as_list())
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.value().as_string().cloned())
+                        .collect::<Option<Vec<_>>>()
+                })
+            else {
+                return vec![format!(
+                    "{SAFETY_KEY}: expected a list of texts in built-in agent.toml"
+                )];
+            };
+            self.prompt.safety = Some(rules);
+        }
         let mut sources = vec![(DEFAULT_SYSTEM_KEY.to_string(), default_system.as_str())];
         if let Some(source) = &self.prompt.system {
             sources.push((SYSTEM_KEY.to_string(), source));
@@ -404,6 +427,8 @@ impl Settings {
                 now_local: now_local.clone(),
                 timezone: &self.timezone,
                 memory_list,
+                hints: &self.prompt.hints,
+                safety: self.prompt.safety.as_deref().unwrap_or_default(),
             })));
         }
         let mut problems = Vec::new();
@@ -1951,7 +1976,7 @@ impl Agent {
     // The input
     // ---------------------------------------------------------------------------------------------
 
-    /// Renders the selected first section, then adds the fixed guide and the skill names.
+    /// Renders the selected first section, then adds the fixed guide and the skill list.
     fn system_message<'a>(
         &self,
         rule: Option<usize>,
@@ -1994,6 +2019,8 @@ impl Agent {
             now_local: local_text(stamp, &settings.timezone),
             timezone: &settings.timezone,
             memory_list: self.memory_hints(&chats),
+            hints: &settings.prompt.hints,
+            safety: settings.prompt.safety.as_deref().unwrap_or_default(),
         };
         let mut text = template.render(Serde(context)).map_err(|error| {
             anyhow::anyhow!(
@@ -2008,20 +2035,18 @@ impl Agent {
             text.push_str("\n\n---\n\n");
         }
         text.push_str(&script::guide());
-        text.push_str("\n---\n\n# Skills\n\n");
-        let mut name_list = Vec::new();
+        text.push_str("\n---\n\n# Available skills to read via `skills.read(name)`\n\n");
+        let mut skill_list = BTreeMap::new();
         if let Some(skills) = &settings.skills {
             for skill in script::skills_in(&skills.directory) {
-                name_list.push(skill.name);
+                skill_list.entry(skill.name).or_insert(skill.description);
             }
         }
-        name_list.sort_unstable();
-        name_list.dedup();
-        if name_list.is_empty() {
+        if skill_list.is_empty() {
             text.push_str("(none)\n");
         }
-        for name in name_list {
-            text.push_str(&format!("- {name}\n"));
+        for (name, description) in skill_list {
+            text.push_str(&format!("- **{name}**: {description}\n"));
         }
         Ok(json!({"role": "system", "content": text}))
     }

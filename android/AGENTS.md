@@ -123,6 +123,18 @@ code is looked at again when calls are built.
   well as those sent to everyone, chosen by the author after the phone test.** Disabling an enrolled
   agent updates the roster without reopening the app.
 
+## Graph messages
+
+**Android is the first client to display graphs, chosen by the author.** The chat bubble scales
+the full PNG from core to fit and shows the optional caption below it using the existing image
+message layout. The author chose to open the same PNG in a viewer with zoom when the graph is
+tapped so dense labels can be read. The device persists a sealed local PNG so reopening the app
+can reuse the render. Graphs follow Keryx's chat theme, chosen by the author, including the OS
+theme when Keryx is set to System. Android requests the matching variant and keeps both sealed
+PNGs once they have been rendered. The author's phone test will use graphs sent from agent scripts
+or `drive.rs`. See
+[the graph message design](../AGENTS.md#graph-messages).
+
 ## Testing
 
 **⚠️ Never load a screenshot into context at full size. Resize it to 25% first, then look at it.**

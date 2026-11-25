@@ -216,7 +216,7 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   is a recorded note, chosen by the author.** It is numbered 4, right after image, and every kind
   from video on moved up one, so the numbers are text 0, voice 1, reaction 2, image 3, music 4,
   video 5, doc 6, file 7, call 8, media_bundle 9, question 10, answer 11, sticker 12, suggestion 13 and
-  ack 14 and activity 15.
+  ack 14, activity 15 and graph 16.
 - **A reaction is content.** It does not affect the unread count, but it brings the chat up in
   the sorted list and shows as the preview, like "Sara reacted 👍", until the next message.
 - **A recording, when it is built, is saved at the lowest quality for now:**
@@ -342,6 +342,8 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
     platform only reads its archive's rows for it: see [core/AGENTS.md](core/AGENTS.md).
   - **It matches text, captions and file names, chosen by the author**, with a bundle's descriptions and
     music's title and artist, and the newest text of an edited message. A deleted message is never found.
+  - **Graph titles and descriptions are searchable, chosen by the author.** They use the same
+    local archive scan and text matching as other messages.
   - **Case and Persian forms are folded, chosen by the author:** Arabic ي, ى and ك match Persian ی and ک,
     Arabic and Persian digits match ASCII ones, and ZWNJ and the short vowel marks are ignored.
   - **A page is 20 hits, chosen by the author**, and Show older goes on from there.
@@ -357,6 +359,39 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   be checked again at any time. Core stays without I/O: it hands each page to the platform to save,
   and the platform confirms. Android keeps it in SQLite and the web in IndexedDB: see their
   AGENTS.md.
+
+### Graph messages
+
+The author approved this first release design and chose to build server and core before Android.
+
+- **`graph` is content kind 16.** Its encrypted body carries `graph` with `kind` (`xy` or `pie`),
+  inline UTF-8 `csv` and an optional `title`. The optional message description uses the existing
+  encrypted `text` caption field, so clients display it below the graph like an image caption.
+- **X/Y** uses the first CSV column as numeric X and each remaining column as a named Y series.
+  Each chart has a legend and may supply `x_label` and `y_label`. The sender chooses the required
+  `show` value (`points`, `lines` or `both`). Lines follow CSV row order.
+- **Pie** uses one CSV row per slice, with a name and value. The chart uses a name-and-percent
+  legend. Values may be zero and at least one must be positive.
+- **The server caps the full encrypted body** with `[limits.body] graph = "64KiB"` by default,
+  matching the text and question caps. A body over the limit gets `body_too_large` on the WebSocket.
+  This uses the normal message size check and keeps the CSV encrypted. Core checks CSV
+  validity on send and after decryption. The body size cap bounds the dataset.
+- **Sending follows ordinary chat permissions.** Each chat type has `message.send.graph` under
+  its prefix, granted to its ordinary roles. A channel main-list send also needs
+  `channel.message.post`. Graphs count as unread and update the chat preview. They support
+  replies, reactions and deletion. The graph message is immutable, so a correction is a new message.
+- **The ordinary unencrypted-send permission applies to graphs too, chosen by the author.**
+  Core's graph command seals the body. A permitted sender may also send an unencrypted graph.
+- **Agent scripts and `server/examples/drive.rs` send graphs in the first release.** Android is
+  the first client to display them and will be checked on the author's phone. Shared Rust core
+  renders a 1440 px wide PNG in the light or dark theme passed by the client, chosen by the author.
+  The chart follows the Keryx chat theme, which follows the OS when the user chooses System.
+  The platform persists each variant under the account's profile key on first use and reuses both
+  across app restarts and theme changes, chosen by the author. For a given theme, every platform
+  uses the same appearance and scales the whole graph to fit the bubble. Tapping or
+  clicking the graph opens that cached PNG in a viewer with zoom so dense labels can be read. See
+  [core/AGENTS.md](core/AGENTS.md), [android/AGENTS.md](android/AGENTS.md) and
+  [agent/AGENTS.md](agent/AGENTS.md).
 
 ### Removal
 

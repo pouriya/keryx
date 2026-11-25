@@ -96,6 +96,7 @@ numbered!(
     /// `Answer` one account's answer to it. `Sticker` names one of the server's stickers.
     /// `Suggestion` suggests what to do with its chat, and `Ack` is one account's accepting or
     /// declining it. `Activity` is what an agent is doing, one step's intention for this chat.
+    /// `Graph` is a chart with inline CSV.
     ContentKind {
         Text = 0,
         Voice = 1,
@@ -113,6 +114,7 @@ numbered!(
         Suggestion = 13,
         Ack = 14,
         Activity = 15,
+        Graph = 16,
     }
 );
 

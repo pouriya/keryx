@@ -12,6 +12,7 @@ use keryx_core::client::{
     ShownChatProfile, ShownProfile, Thumbnail,
 };
 use keryx_core::file;
+use keryx_core::graph::Graph;
 use keryx_core::mls::{AccountWrap, Commit, Device};
 use keryx_core::protocol::{
     Ack, Answer, Audience, Bytes, CallEvent, CallEventKind, CallOutcome, ChatAction, ChatEvent,
@@ -5905,6 +5906,184 @@ fn search(server: &Server, app: &mut App, text: &str) -> (Vec<Hit>, bool, u64, u
         },
     );
     hits_of(server, app)
+}
+
+#[test]
+fn graph_content_is_sealed_searchable_and_immutable() {
+    let server = open_server();
+    let (mut sara, mut babak, chat) = apps_on(&server);
+    let reply = say_to(
+        &server,
+        &mut babak,
+        &mut sara,
+        chat,
+        "Can you send the data?",
+    );
+    let title = "فروش ۱۰";
+    let caption = "Quarterly sample";
+    let graph: Graph = serde_json::from_value(json!({
+        "kind": "xy",
+        "csv": "Time,North\n2,405\n1,202\n",
+        "title": title,
+        "x_label": "Hours",
+        "show": "both"
+    }))
+    .unwrap();
+    sara.command(
+        &server,
+        Command::SendGraph {
+            chat,
+            graph: graph.clone(),
+            text: Some(Secret(caption.to_owned())),
+            reply: Some(Pointer::Seq(reply)),
+            topic: None,
+            thread: None,
+        },
+    );
+    let Event::Sent { seq, .. } = sara.wait(&server, |event| matches!(event, Event::Sent { .. }))
+    else {
+        unreachable!()
+    };
+    let message = shown(babak.wait(&server, |event| is_message(event, chat, seq)));
+    assert_eq!(message.content_kind, Some(ContentKind::Graph));
+    assert_eq!(message.graph.as_deref(), Some(&graph));
+    assert_eq!(message.reply, Some(reply));
+    assert_eq!(text_of(&message), Some(caption));
+    assert_eq!(message.problem, None);
+
+    let wire = &babak.archive[&(chat, seq)];
+    assert_eq!(wire.encrypted, Some(true));
+    assert_eq!(wire.pointer_seq, None);
+    assert!(
+        !wire
+            .body
+            .as_ref()
+            .unwrap()
+            .0
+            .windows(caption.len())
+            .any(|part| part == caption.as_bytes())
+    );
+    for (needle, matched) in [("فروش 10", title), ("QUARTERLY", "Quarterly")] {
+        let (found, ..) = search(&server, &mut babak, needle);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].chat, found[0].seq), (chat, seq));
+        assert_eq!(found[0].matched.0, matched);
+    }
+    assert!(search(&server, &mut babak, "North").0.is_empty());
+
+    sara.command(
+        &server,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(seq),
+            text: Secret("replacement".to_owned()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+    );
+    sara.wait(
+        &server,
+        |event| matches!(event, Event::Failed { code, .. } if code == "cannot_edit"),
+    );
+
+    sara.command(
+        &server,
+        Command::SendGraph {
+            chat,
+            graph: Graph::Pie {
+                csv: Secret("label,value\nZero,0".to_owned()),
+                title: None,
+            },
+            text: None,
+            reply: None,
+            topic: None,
+            thread: None,
+        },
+    );
+    sara.wait(
+        &server,
+        |event| matches!(event, Event::Error { code, .. } if code == "bad_graph"),
+    );
+
+    sara.command(
+        &server,
+        Command::Delete {
+            chat,
+            target: Pointer::Seq(seq),
+            remove: Vec::new(),
+        },
+    );
+    babak.wait(
+        &server,
+        |event| matches!(event, Event::Deleted { target_seq, .. } if *target_seq == seq),
+    );
+    assert!(search(&server, &mut babak, caption).0.is_empty());
+
+    // The server can accept signed ciphertext from another client even when its graph is invalid.
+    let sender = sara.into_person(SARA_WORDS);
+    let mut socket = connect(&server, &sender.token);
+    let broken = sealed_as(
+        &sender,
+        chat,
+        Kind::Content,
+        Some(ContentKind::Graph),
+        sender.device.epoch(chat).unwrap(),
+        None,
+        br#"{"graph":{"kind":"pie","csv":"name,value\nA,NaN"},"text":"caption retained"}"#,
+    );
+    let seq = seq_of(post(&mut socket, broken));
+    let message = shown(babak.wait(&server, |event| is_message(event, chat, seq)));
+    assert_eq!(message.graph, None);
+    assert_eq!(message.problem, Some(keryx_core::client::Problem::BadGraph));
+    assert_eq!(text_of(&message), Some("caption retained"));
+}
+
+#[test]
+fn graph_body_limit_counts_the_entire_ciphertext() {
+    let server = Server::start(
+        "",
+        "[registration]\nallow = true\n[limits.body]\ngraph = \"96B\"\n",
+    );
+    let mut pair = pair_on(server);
+    let mut csv = String::from("name,value\nA,1");
+    let epoch = pair.sara.device.epoch(pair.chat).unwrap();
+    let mut frame = sealed_as(
+        &pair.sara,
+        pair.chat,
+        Kind::Content,
+        Some(ContentKind::Graph),
+        epoch,
+        None,
+        &serde_json::to_vec(&json!({"graph": {"kind": "pie", "csv": csv}})).unwrap(),
+    );
+    assert!(frame.body.0.len() <= 96);
+    csv.insert_str("name,value\n".len(), &"A".repeat(96 - frame.body.0.len()));
+    frame = sealed_as(
+        &pair.sara,
+        pair.chat,
+        Kind::Content,
+        Some(ContentKind::Graph),
+        epoch,
+        None,
+        &serde_json::to_vec(&json!({"graph": {"kind": "pie", "csv": csv}})).unwrap(),
+    );
+    assert_eq!(frame.body.0.len(), 96);
+    let seq = seq_of(post(&mut pair.sara_socket, frame));
+    assert_eq!(
+        chat_item(&mut pair.babak_socket, pair.chat).last_content_seq,
+        Some(seq)
+    );
+    let over = sealed_as(
+        &pair.sara,
+        pair.chat,
+        Kind::Content,
+        Some(ContentKind::Graph),
+        epoch,
+        None,
+        &serde_json::to_vec(&json!({"graph": {"kind": "pie", "csv": csv}, "text": "Caption"}))
+            .unwrap(),
+    );
+    assert_refused(post(&mut pair.sara_socket, over), "body_too_large");
 }
 
 #[test]

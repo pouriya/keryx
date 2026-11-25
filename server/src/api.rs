@@ -170,6 +170,7 @@ const CHAT_PERMISSION_LIST: &[&str] = &[
     "message.send.suggestion",
     "message.send.ack",
     "message.send.activity",
+    "message.send.graph",
     SEND_UNENCRYPTED,
     MESSAGE_COMMIT,
     EDIT_OWN,
@@ -282,6 +283,7 @@ pub fn send_permission(content_kind: ContentKind) -> &'static str {
         ContentKind::Suggestion => "message.send.suggestion",
         ContentKind::Ack => "message.send.ack",
         ContentKind::Activity => "message.send.activity",
+        ContentKind::Graph => "message.send.graph",
     }
 }
 
@@ -536,6 +538,8 @@ pub struct BodyLimits {
     pub ack: u64,
     /// One step's intention, an agent's activity.
     pub activity: u64,
+    /// The sealed CSV, chart options and caption together.
+    pub graph: u64,
     /// An account's sealed draft in one chat, which is not a message.
     pub draft: u64,
     /// One sealed folder name.
@@ -563,6 +567,7 @@ impl Default for BodyLimits {
             suggestion: 4 * 1024,
             ack: 1024,
             activity: 1024,
+            graph: 64 * 1024,
             draft: 64 * 1024,
             folder_name: 256,
             kv_value: 4 * 1024,
@@ -589,6 +594,7 @@ impl BodyLimits {
             ContentKind::Suggestion => self.suggestion,
             ContentKind::Ack => self.ack,
             ContentKind::Activity => self.activity,
+            ContentKind::Graph => self.graph,
         }
     }
 }

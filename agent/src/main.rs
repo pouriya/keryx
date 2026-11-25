@@ -54,7 +54,7 @@ enum Command {
 
 /// The values `[[wake]]`'s lists may hold.
 const CHAT_TYPE_LIST: [&str; 4] = ["self", "direct", "group", "channel"];
-const CONTENT_KIND_LIST: [&str; 16] = [
+const CONTENT_KIND_LIST: [&str; 17] = [
     "text",
     "voice",
     "reaction",
@@ -71,6 +71,7 @@ const CONTENT_KIND_LIST: [&str; 16] = [
     "suggestion",
     "ack",
     "activity",
+    "graph",
 ];
 const EVENT_LIST: [&str; 10] = [
     "message",
@@ -139,7 +140,12 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
                 .required_any("model")
                 .optional("backoff_max", duration()),
         )
-        .optional("prompt", prompt())
+        .optional(
+            "prompt",
+            prompt()
+                .optional("hints", List::new())
+                .optional("safety", List::new()),
+        )
         .optional("context", context())
         .optional(
             "context_limits",

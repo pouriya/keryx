@@ -85,12 +85,19 @@ tests/            Integration tests. See tests/AGENTS.md
 examples/drive.rs Drives core as a real client against a running server, to send what a phone cannot,
                   such as a question. Not a test. Built by `make drive`, chosen by the author.
                   `react <seq> <emoji>` and `delete <seq>` for reactions, chosen by the author
+                  `graph <payload.json>` sends the file's `graph` and optional `text` in the topic
+                  and thread in use, chosen by the author to reuse preview files
 Makefile          Every build and check entry point
 ```
 
 `guide.md` sits under `src/` because `include_str!` compiles it into the binary, so a binary copied
 alone still has its guide. **The web client is the exception:** it is not compiled in. It is served
 from `[www] directory` in `server.toml`.
+
+**One local exception for the Bytebase agent's development server, chosen by the author.**
+The graph rollout kept the existing chats and agent account. A SQLite backup preceded the
+one-time update of the message kind constraint and the built-in graph permissions. The server
+and agent restarted against the updated data.
 
 **Every operation is one unit of work, a `run_*` function,** so a command-line adapter over all of them
 is simple to add later.

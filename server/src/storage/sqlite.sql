@@ -659,8 +659,9 @@ CREATE TABLE message (
     -- 10 question (a tree of questions), 11 answer (one account's answer to one), 12 sticker (names
     -- one of the server's stickers inside its encryption), 13 suggestion (what to do with its chat,
     -- such as its folder), 14 ack (one account's accepting or declining one; moves neither
-    -- `last_at` nor the preview), 15 activity (one step an agent says it is taking).
-    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 15),
+    -- `last_at` nor the preview), 15 activity (one step an agent says it is taking), 16 graph
+    -- (a chart with inline CSV).
+    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 16),
     -- [Unencrypted messages] the flag that tells a client how to read the body.
     encrypted          INTEGER CHECK (encrypted IN (0, 1)),
     -- [Restore, Commit order] the key this was encrypted under, and for a commit, the step it

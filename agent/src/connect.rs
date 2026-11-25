@@ -13,14 +13,16 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use keryx_core::client::{
-    Auth, Client, Command, Event, Folder, Hit, Input, Output, Platform, Secret, Shown,
+    Auth, Client, Command, Event, Folder, Hit, Input, Output, Platform, Problem, Secret, Shown,
     ShownChatProfile, ShownTopicProfile,
 };
+use keryx_core::graph::Graph;
 use keryx_core::protocol::{
     ChatItem, ChatOptions, ChatRole, ChatType, ContentKind, FindableItem, InvitationShown, Kind,
     LineAction, MemberItem, RequestItem, RequestState, StickerPack, TopicName, TopicOptionsBody,
 };
 use keryx_core::ulid::Ulid;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -372,6 +374,7 @@ pub fn content_kind_name(kind: ContentKind) -> &'static str {
         ContentKind::Suggestion => "suggestion",
         ContentKind::Ack => "ack",
         ContentKind::Activity => "activity",
+        ContentKind::Graph => "graph",
     }
 }
 
@@ -392,6 +395,12 @@ pub fn time_text(at: i64) -> String {
     }
 }
 
+fn graph_title(graph: &Graph) -> Option<&Secret> {
+    match graph {
+        Graph::Xy { title, .. } | Graph::Pie { title, .. } => title.as_ref(),
+    }
+}
+
 /// One message as the loop and scripts see it.
 pub fn message_value(view: &View, shown: &Shown) -> Value {
     let mut file_list = Vec::new();
@@ -404,7 +413,7 @@ pub fn message_value(view: &View, shown: &Shown) -> Value {
         }));
     }
     let text = shown.text.as_ref().map(|text| text.0.clone());
-    let with_files = !shown.files.is_empty();
+    let with_caption = !shown.files.is_empty() || shown.content_kind == Some(ContentKind::Graph);
     let mut mention_list = Vec::new();
     for account in &shown.mentions {
         mention_list.push(view.person(*account));
@@ -417,8 +426,8 @@ pub fn message_value(view: &View, shown: &Shown) -> Value {
         "sender": shown.account.map(|account| view.person(account)),
         "at": time_text(shown.saved_at),
         "kind": shown.content_kind.map(content_kind_name),
-        "text": if with_files { None } else { text.clone() },
-        "caption": if with_files { text } else { None },
+        "text": if with_caption { None } else { text.clone() },
+        "caption": if with_caption { text } else { None },
         "reply": shown.reply,
         "mention_list": mention_list,
         "file_list": file_list,
@@ -426,6 +435,9 @@ pub fn message_value(view: &View, shown: &Shown) -> Value {
         "deleted": false,
     });
     if let Some(object) = value.as_object_mut() {
+        if let Some(title) = shown.graph.as_deref().and_then(graph_title) {
+            object.insert("title".to_string(), json!(title));
+        }
         if let Some(emoji) = &shown.emoji {
             object.insert("emoji".to_string(), json!(emoji));
         }
@@ -447,8 +459,12 @@ pub fn message_value(view: &View, shown: &Shown) -> Value {
         if let Some(ack) = &shown.ack {
             object.insert("ack".to_string(), json!(ack));
         }
-        if shown.problem.is_some() {
-            object.insert("problem".to_string(), json!("cannot_open"));
+        if let Some(problem) = shown.problem {
+            let code = match problem {
+                Problem::BadGraph => "bad_graph",
+                _ => "cannot_open",
+            };
+            object.insert("problem".to_string(), json!(code));
         }
     }
     value
@@ -1334,6 +1350,7 @@ impl Driver {
                         seq: message.seq,
                         sent_at: message.sent_at,
                         text: message.text.as_ref().map(|text| text.0.clone()),
+                        graph: message.graph.clone(),
                     });
                 }
             }
@@ -1493,9 +1510,9 @@ impl Driver {
     }
 
     /// After the first sync since starting: a send handed to core before a restart and never
-    /// answered is looked for among this device's own messages the sync showed, by its chat and
-    /// text and a send time at or after it was handed over. Found, it takes that seq; otherwise it
-    /// goes again, with what waited for a connection.
+    /// answered is looked for among this device's own messages the sync showed, by its chat,
+    /// text, graph data and send time. Found, it takes that seq. Otherwise it goes again with what
+    /// waited for a connection.
     fn match_sent(&mut self) {
         let rows = match lock(&self.shared.store).open_outgoing() {
             Ok(rows) => rows,
@@ -1508,11 +1525,15 @@ impl Driver {
                 continue;
             }
             let wanted = command_text(&row.command);
+            let graph = row.command["SendGraph"]
+                .get("graph")
+                .and_then(|value| Graph::deserialize(value).ok());
             let mut found = None;
             for seen in &own_seen {
                 if seen.chat == row.chat
                     && seen.sent_at + 1_000 >= row.client_at
                     && seen.text == wanted
+                    && seen.graph.as_deref() == graph.as_ref()
                     && !used.contains(&(seen.chat, seen.seq))
                 {
                     found = Some(seen.seq);
@@ -2076,12 +2097,15 @@ impl Driver {
         let mut index = lock(&self.shared.index);
         match event {
             Event::Message { message } => {
-                let Some(text) = &message.text else {
-                    return;
-                };
                 if message.content_kind == Some(ContentKind::Reaction) {
                     return;
                 }
+                let title = message.graph.as_deref().and_then(graph_title);
+                let text = match (title, &message.text) {
+                    (Some(title), Some(caption)) => format!("{}\n{}", title.0, caption.0),
+                    (Some(text), None) | (None, Some(text)) => text.0.clone(),
+                    (None, None) => return,
+                };
                 let added = index.put(&Document {
                     kind: DocKind::Message,
                     chat: Some(message.chat),
@@ -2091,7 +2115,7 @@ impl Driver {
                     topic: message.topic,
                     thread: message.thread_seq,
                     at: message.saved_at,
-                    text: text.0.clone(),
+                    text,
                 });
                 if let Err(error) = added {
                     tracing::error!(error = %error, "could not index a message");
@@ -2154,6 +2178,7 @@ struct OwnSeen {
     seq: u64,
     sent_at: i64,
     text: Option<String>,
+    graph: Option<Box<Graph>>,
 }
 
 /// The text a queued command sends, from its JSON: `{"SendText": {"text": ...}}` and the like.

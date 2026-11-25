@@ -97,6 +97,7 @@ sticker = "1KiB"
 suggestion = "4KiB"
 ack = "1KiB"
 activity = "1KiB"         # one step of an agent's intention, for one chat
+graph = "64KiB"           # the full sealed body, including CSV and caption
 draft = "64KiB"            # an account's sealed draft in one chat. Not a message
 folder_name = "256B"      # one sealed folder name
 kv_value = "4KiB"         # one setting's value, sealed or not as its client decides

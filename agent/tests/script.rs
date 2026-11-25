@@ -28,6 +28,89 @@ fn ids(page: &Value, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn graphs_can_be_sent_and_loaded_from_the_archive() {
+    let mut world = World::start(
+        scripted(some(&[
+            r#"
+c = "$CHAT"
+xy = {"kind": "xy", "csv": "Week,Rainmillimeters\n1,8\n2,3\n", "title": "Rainfall",
+      "show": "both", "x_label": "Week", "y_label": "Millimeters"}
+pie = {"kind": "pie", "csv": "Slice,Value\nOpen,2\nClosed,8\n", "title": "Workload"}
+show(keryx.send_graph(c, xy, caption="Measurements for November", reply=2))
+show(keryx.send_graph(c, pie, topic="general"))
+show(keryx.send_graph(c, {"kind": "xy", "csv": xy["csv"]}))
+show(keryx.send_graph(c, {"kind": "pie", "csv": "Slice,Value\nOpen,0\n"}))
+show(keryx.send_graph(c, {"kind": "xy", "show": "lines", "csv": "X,Y\n" + "1,2\n" * 17000}))
+"#,
+            r#"
+c = "$CHAT"
+xy = search.message_list("rainfall", chat=c)[0]["message_list"][0]
+pie = search.message_list("workload", chat=c)[0]["message_list"][0]
+show(keryx.message(c, xy["seq"]))
+show(keryx.graph(c, xy["seq"]))
+show(keryx.graph(c, pie["seq"]))
+show(search.message_list("november", chat=c))
+show(search.message_list("rainmillimeters", chat=c))
+show(keryx.graph(c, 2))
+show(keryx.delete(c, pie["seq"]))
+show(keryx.graph(c, pie["seq"]))
+"#,
+            r#"
+show(search.message_list("workload", chat="$CHAT"))
+page = keryx.message_list("$CHAT")[0]
+show([m["seq"] for m in page["message_list"] if m.get("title") == "Workload"])
+"#,
+        ])),
+        "",
+        "",
+    );
+    let steps = world.steps("send graphs", 3);
+    let xy_seq = steps[0].value(0)["seq"].as_u64().unwrap();
+    let pie_seq = steps[0].value(1)["seq"].as_u64().unwrap();
+    assert!(pie_seq > xy_seq);
+    assert_eq!(steps[0].code(2), "bad_argument");
+    assert_eq!(steps[0].code(3), "bad_graph");
+    assert_eq!(steps[0].code(4), "body_too_large");
+    let actions = steps[0].actions_of("keryx.send_graph");
+    assert_eq!(actions.len(), 4);
+    assert_eq!(actions[0]["seq"], xy_seq);
+    assert_eq!(actions[1]["seq"], pie_seq);
+    assert_eq!(actions[2]["err"], "bad_graph");
+    assert_eq!(actions[3]["err"], "body_too_large");
+
+    let xy_line = world
+        .owner
+        .pump_until(&format!("msg {} {xy_seq} ", world.chat));
+    assert!(xy_line.contains("kind=Some(Graph)") && xy_line.contains("reply=Some(2)"));
+    let pie_line = world
+        .owner
+        .pump_until(&format!("msg {} {pie_seq} ", world.chat));
+    assert!(pie_line.contains("kind=Some(Graph)"));
+
+    let xy = steps[1].value(0);
+    assert_eq!(xy["kind"], "graph");
+    assert_eq!(xy["title"], "Rainfall");
+    assert_eq!(xy["caption"], "Measurements for November");
+    assert!(xy.get("graph").is_none());
+    assert_eq!(
+        steps[1].value(1),
+        &json!({"kind": "xy", "csv": "Week,Rainmillimeters\n1,8\n2,3\n", "title": "Rainfall",
+                "show": "both", "x_label": "Week", "y_label": "Millimeters"})
+    );
+    assert_eq!(
+        steps[1].value(2),
+        &json!({"kind": "pie", "csv": "Slice,Value\nOpen,2\nClosed,8\n", "title": "Workload"})
+    );
+    assert_eq!(steps[1].value(3)["message_list"][0]["seq"], xy_seq);
+    assert_eq!(steps[1].value(4)["message_list"], json!([]));
+    assert_eq!(steps[1].code(5), "bad_argument");
+    assert!(steps[1].value(6)["seq"].as_u64().is_some());
+    assert_eq!(steps[1].code(7), "not_found");
+    assert_eq!(steps[2].value(0)["message_list"], json!([]));
+    assert_eq!(steps[2].printed[1], json!([]));
+}
+
+#[test]
 fn globals_and_time() {
     let mut world = World::start(
         scripted(some(&[r#"
@@ -736,7 +819,7 @@ fn skills_directory() -> TempDir {
 }
 
 #[test]
-fn skills_are_listed_by_name_in_the_system_prompt_and_read() {
+fn the_system_prompt_lists_skill_names_and_descriptions() {
     let skills = skills_directory();
     let mut world = World::start(
         scripted(some(&[r#"
@@ -751,8 +834,12 @@ show(skills.remove("deploy"))
     );
     let step = &world.steps("skills", 1)[0];
     let system = system_of(&world.llm.requests()[0]);
-    assert!(system.ends_with("# Skills\n\n- deploy\n"), "{system}");
-    assert!(!system.contains("How to deploy the app"), "{system}");
+    assert!(
+        system.ends_with(
+            "# Available skills to read via `skills.read(name)`\n\n- **deploy**: How to deploy the app\n"
+        ),
+        "{system}"
+    );
     assert!(
         !system.contains("Run make deploy"),
         "a skill's body is read, not shown: {system}"
@@ -934,26 +1021,76 @@ fn search_world(plain: bool, scripts: &[&str]) -> (World, TempDir) {
         world.owner.expect("sent");
     }
     if plain {
-        // The agent commits the message index in batches. Wait for the four fixtures to be visible.
-        let path = world.agent.directory.join("index");
-        let started = std::time::Instant::now();
-        loop {
-            let index = tantivy::Index::open_in_dir(&path).unwrap();
-            let mut indexed = 0;
-            for segment in index.load_metas().unwrap().segments {
-                indexed += segment.num_docs();
-            }
-            if indexed >= 4 {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "seed messages were not indexed"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_index(&world, 4);
     }
     (world, rules)
+}
+
+/// The agent commits the message index in batches. Wait until the fixtures are visible.
+fn wait_for_index(world: &World, count: u32) {
+    let path = world.agent.directory.join("index");
+    let started = std::time::Instant::now();
+    loop {
+        let index = tantivy::Index::open_in_dir(&path).unwrap();
+        let mut indexed = 0;
+        for segment in index.load_metas().unwrap().segments {
+            indexed += segment.num_docs();
+        }
+        if indexed >= count {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "seed messages were not indexed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_plain_index_searches_graph_titles_and_captions() {
+    let files = TempDir::new().unwrap();
+    let mut world = World::start(
+        scripted(some(&[r#"
+c = "$CHAT"
+show(search.message_list("Riverflow", chat=c))
+show(search.message_list("Autumn", chat=c))
+show(search.message_list("Hiddenlabels", chat=c))
+"#])),
+        "[search]\nplain = true\n",
+        &wake_on(files.path(), "go", "content_kind = [\"text\", \"graph\"]\n"),
+    );
+    let graph = files.path().join("graph.json");
+    fs::write(
+        &graph,
+        json!({"graph": {"kind": "pie", "csv": "Slice,Value\nHiddenlabels,2\n", "title": "Riverflow"}})
+            .to_string(),
+    )
+    .unwrap();
+    world.owner.send(&format!("graph {}", graph.display()));
+    let titled = world.owner.expect("graphed ");
+    let titled: u64 = titled.trim_start_matches("graphed ").parse().unwrap();
+    fs::write(
+        &graph,
+        json!({"graph": {"kind": "pie", "csv": "Slice,Value\nHiddenlabels,3\n", "title": "Season"},
+               "text": "Autumn report"})
+        .to_string(),
+    )
+    .unwrap();
+    world.owner.send(&format!("graph {}", graph.display()));
+    let captioned = world.owner.expect("graphed ");
+    let captioned: u64 = captioned.trim_start_matches("graphed ").parse().unwrap();
+    wait_for_index(&world, 2);
+
+    let steps = world.steps("go", 1);
+    let title_hit = &steps[0].value(0)["message_list"][0];
+    assert_eq!(title_hit["seq"], titled);
+    assert_eq!(title_hit["title"], "Riverflow");
+    assert!(title_hit.get("graph").is_none());
+    let caption_hit = &steps[0].value(1)["message_list"][0];
+    assert_eq!(caption_hit["seq"], captioned);
+    assert_eq!(caption_hit["caption"], "Autumn report");
+    assert_eq!(steps[0].value(2)["message_list"], json!([]));
 }
 
 fn texts(page: &Value) -> Vec<String> {
