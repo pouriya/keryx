@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.serialization.json.JsonObject
 
 /** One message of the open chat, confirmed (it has a sequence id) or still waiting (it has a local id). */
 internal data class Bubble(
@@ -33,6 +34,8 @@ internal data class Bubble(
     val notice: String? = null,
     /** An answer message's answer. */
     val answer: Answer? = null,
+    /** A graph's chart payload. Its caption is `text`. */
+    val graph: JsonObject? = null,
     /** A suggestion message's action. Its text is `text`. */
     val suggestion: Suggestion? = null,
     /** A group's or channel's topic, none for General. */
@@ -49,7 +52,8 @@ internal data class Bubble(
     /** This device holds no key for it: nothing opened, and it is not a call or a file. */
     val locked: Boolean get() =
         text == null && files.isEmpty() && call == null && kind != CONTENT_CALL &&
-            sticker == null && question == null && answer == null && suggestion == null && line == null && notice == null
+            sticker == null && question == null && answer == null && graph == null && problem != "bad_graph" &&
+            suggestion == null && line == null && notice == null
 }
 
 /** A membership line: "added", "left" and so on, the actor being the bubble's account. */
@@ -95,6 +99,7 @@ internal const val CONTENT_STICKER = 12
 internal const val CONTENT_SUGGESTION = 13
 internal const val CONTENT_ACK = 14
 internal const val CONTENT_ACTIVITY = 15
+internal const val CONTENT_GRAPH = 16
 
 /** The open chat's messages, oldest first, kept up to date from core's events. */
 internal class Talk {
@@ -266,6 +271,7 @@ internal class Talk {
                 sticker = shown.sticker,
                 question = shown.question,
                 answer = shown.answer,
+                graph = shown.graph,
                 suggestion = shown.suggestion,
                 topic = shown.topic,
                 thread = shown.thread_seq,

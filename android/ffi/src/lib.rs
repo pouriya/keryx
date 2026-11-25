@@ -1,5 +1,5 @@
 //! The hand-written JNI glue around `keryx-core`'s client and `keryx-moq`'s call, and nothing else:
-//! `Core.create`, `Core.step`, `Core.stepBytes`, `Core.chunk`, `Core.blurhash`, `Core.fold` and
+//! `Core.create`, `Core.step`, `Core.stepBytes`, `Core.chunk`, `Core.graphImage`, `Core.blurhash`, `Core.fold` and
 //! `Core.drop`, then `Core.callConnect`, `Core.callAudio`, `Core.callVideo`, `Core.callState` and
 //! `Core.callNext` on the Kotlin side. The flow is in `core/src/client.rs`. Inputs and outputs
 //! cross as JSON text in core's own serde shapes, and media, file chunks and a new photo as raw
@@ -18,12 +18,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use jni::objects::{JByteArray, JClass, JString};
+use jni::objects::{JByteArray, JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_str};
 use keryx_core::call::{CallIndex, CallKey, State};
 use keryx_core::client::{Auth, Client, Command, Input, Output, Platform, Secret, Thumbnail};
 use keryx_core::file;
+use keryx_core::graph::{Graph, Theme};
 use keryx_core::ulid::Ulid;
 use keryx_moq::{Call, Event};
 use serde_json::Value;
@@ -209,6 +210,52 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_chunk<'caller>(
                 }
             },
         )
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// The graph's PNG and, on a cache miss, a sealed copy to write. Null when the graph cannot open.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_pouriya_keryx_Core_graphImage<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    chat: JString<'caller>,
+    seq: jlong,
+    graph: JString<'caller>,
+    dark: jboolean,
+    cached: JByteArray<'caller>,
+) -> JObjectArray<'caller, JByteArray<'caller>> {
+    unowned
+        .with_env(|env: &mut Env<'caller>| -> jni::errors::Result<_> {
+            let (Ok(chat), Ok(seq), Ok(graph)) = (
+                Ulid::parse(&chat.to_string()),
+                u64::try_from(seq),
+                serde_json::from_str::<Graph>(&graph.to_string()),
+            ) else {
+                return Ok(JObjectArray::default());
+            };
+            let theme = if dark { Theme::Dark } else { Theme::Light };
+            let cached = env.convert_byte_array(&cached)?;
+            let image = entry(&mut clients(), handle)
+                .and_then(|entry| entry.client.device())
+                .and_then(|device| {
+                    device
+                        .graph_image(chat, seq, &graph, theme, Some(&cached))
+                        .ok()
+                });
+            let Some(image) = image else {
+                return Ok(JObjectArray::default());
+            };
+            let result = JObjectArray::<JByteArray>::new(env, 2, JByteArray::default())?;
+            let png = Zeroizing::new(image.png);
+            let bytes = env.byte_array_from_slice(&png)?;
+            result.set_element(env, 0, bytes)?;
+            if let Some(sealed) = image.sealed {
+                let bytes = env.byte_array_from_slice(&sealed)?;
+                result.set_element(env, 1, bytes)?;
+            }
+            Ok(result)
+        })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 

@@ -125,15 +125,27 @@ code is looked at again when calls are built.
 
 ## Graph messages
 
-**Android is the first client to display graphs, chosen by the author.** The chat bubble scales
-the full PNG from core to fit and shows the optional caption below it using the existing image
-message layout. The author chose to open the same PNG in a viewer with zoom when the graph is
-tapped so dense labels can be read. The device persists a sealed local PNG so reopening the app
-can reuse the render. Graphs follow Keryx's chat theme, chosen by the author, including the OS
-theme when Keryx is set to System. Android requests the matching variant and keeps both sealed
-PNGs once they have been rendered. The author's phone test will use graphs sent from agent scripts
-or `drive.rs`. See
-[the graph message design](../AGENTS.md#graph-messages).
+**Android is the first client to display graphs, chosen by the author.** The existing message
+bubble shows the optional title in bold above the PNG and the optional caption below it, with
+the normal time and delivery marks. The bubble scales the whole PNG to fit. Tapping it opens
+the same PNG in Keryx's full-screen viewer with zoom so dense labels can be read, chosen by the
+author. Android keeps each sealed PNG in its private cache so it can reuse the render across app
+restarts, chosen by the author. Graphs follow Keryx's chat theme, including the OS theme when
+Keryx is set to System. Android requests the matching variant and keeps both sealed PNGs once
+they have been rendered. Graphs support normal reactions, replies and deletion and contribute to
+unread counts like ordinary messages, chosen by the author. The author approved the bubble,
+viewer, errors and conversation list in [the HTML5 design](../tmp/design/graph-messages.html).
+The title appears once, above the PNG in the bubble, and in the full-screen viewer's header.
+The conversation-list preview uses the title, or **Pie graph** or **XY graph** when the title is
+empty, with a small icon for its graph kind. The approved errors keep the caption when a graph's
+data is invalid or the device cannot draw it. A message without a key uses the existing locked
+message view.
+
+Android opens a picture when its bubble first needs it. `Core.graphImage` passes the chart JSON to
+core and returns the PNG and any replacement sealed bytes as byte arrays. Android keeps the sealed
+bytes by server, account, chat, message and theme in the private cache and uses the decoded bitmap
+for both the bubble and viewer. The author's phone test will use graphs sent from agent scripts
+or `drive.rs`. See [the graph message design](../AGENTS.md#graph-messages).
 
 ## Testing
 

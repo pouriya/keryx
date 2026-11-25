@@ -7,11 +7,13 @@ package io.github.pouriya.keryx
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -29,6 +31,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
@@ -37,6 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 /** How long a sticker's or photo's fetch is left to answer before it may be asked for again. */
 private const val STICKER_RETRY_MS = 30_000L
@@ -71,6 +75,16 @@ object Core {
         handle: Long,
         chunk: Long,
     ): ByteArray?
+
+    /** The opened PNG and a sealed replacement when the cached copy could not be used. */
+    @JvmStatic external fun graphImage(
+        handle: Long,
+        chat: String,
+        seq: Long,
+        graph: String,
+        dark: Boolean,
+        cached: ByteArray,
+    ): Array<ByteArray?>?
 
     /** A BlurHash drawn as RGBA pixels, or null if it is not one. */
     @JvmStatic external fun blurhash(
@@ -286,6 +300,41 @@ class Engine(
         val copied = events.filter { it.copy_list.isNotEmpty() }
         if (copied.isNotEmpty()) handle(Command.OpenHistory(chat, copied))
     }
+
+    /** Opens or renders the current account's graph. The private cache holds only sealed bytes. */
+    internal suspend fun graphImage(
+        chat: String,
+        seq: Long,
+        graph: JsonObject,
+        dark: Boolean,
+    ): Bitmap? =
+        suspendCancellableCoroutine { waiting ->
+            thread.execute {
+                if (!waiting.isActive) return@execute
+                val base = server
+                val account = bound
+                if (base == null || account == null || client < 0) {
+                    waiting.resume(null)
+                    return@execute
+                }
+                val theme = if (dark) "dark" else "light"
+                val folder = File(context.cacheDir, "graphs/${URLEncoder.encode(base, "UTF-8")}/$account/$chat")
+                val target = File(folder, "$seq-$theme")
+                val cached =
+                    try {
+                        target.readBytes()
+                    } catch (_: IOException) {
+                        ByteArray(0)
+                    }
+                // The title is laid out by the bubble and viewer, outside the PNG.
+                val chart = JsonObject(graph - "title")
+                val result = Core.graphImage(client, chat, seq, chart.toString(), dark, cached)
+                val png = result?.get(0)
+                val image = png?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                if (image != null) result?.get(1)?.let { keep(target, it) }
+                waiting.resume(image)
+            }
+        }
 
     /** Keeps bytes as a file, written whole or not at all. */
     private fun keep(

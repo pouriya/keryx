@@ -71,6 +71,7 @@ import androidx.emoji2.text.EmojiCompat
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import java.nio.ByteBuffer
@@ -647,10 +648,12 @@ class MainActivity : ComponentActivity() {
         return if (who.isEmpty()) preview else "$who: $preview"
     }
 
-    /** A preview walked back to an older message, drawn as a live one is: a group's topic and sender first. */
+    /** A preview walked back to an older message, drawn as a live one is. */
     private fun walkedPreview(bubble: Bubble): String {
-        val chat = talk.chat ?: return previewOfBubble(bubble)
-        return groupPreview(chat, bubble.topic, senderFirst(chat, bubble.mine, bubble.account, bubble.kind, previewOfBubble(bubble)))
+        val preview = previewOfBubble(bubble)
+        val chat = talk.chat ?: return preview
+        if (bubble.kind == CONTENT_GRAPH) return preview
+        return groupPreview(chat, bubble.topic, senderFirst(chat, bubble.mine, bubble.account, bubble.kind, preview))
     }
 
     /** A group's preview with its topic's name before it while topics are on, chosen by the author. */
@@ -883,6 +886,7 @@ class MainActivity : ComponentActivity() {
             CONTENT_STICKER -> getString(R.string.kind_sticker)
             CONTENT_SUGGESTION -> text ?: suggestionPreview(bubble.suggestion)
             CONTENT_ACTIVITY -> text ?: getString(R.string.activity_label)
+            CONTENT_GRAPH -> graphPreview(bubble.graph)
             else -> text.orEmpty()
         }
     }
@@ -904,9 +908,12 @@ class MainActivity : ComponentActivity() {
             CONTENT_STICKER -> getString(R.string.kind_sticker)
             CONTENT_SUGGESTION -> text ?: suggestionPreview(message.suggestion)
             CONTENT_ACTIVITY -> text ?: getString(R.string.activity_label)
+            CONTENT_GRAPH -> graphPreview(message.graph)
             else -> text.orEmpty()
         }
     }
+
+    private fun graphPreview(graph: JsonObject?): String = graph.graphTitle?.let(::firstLine) ?: getString(graph.graphKind.label)
 
     /** A suggestion with no text: the folder it suggests, or "Suggestion" for an action this client does not know. */
     private fun suggestionPreview(suggestion: Suggestion?): String =
@@ -1387,14 +1394,18 @@ class MainActivity : ComponentActivity() {
             is Event.Message -> {
                 val message = event.message
                 val known = list.rows.any { it.id == message.chat }
-                list.message(
-                    message,
-                    groupPreview(
-                        message.chat,
-                        message.topic,
-                        senderFirst(message.chat, message.mine, message.account, message.content_kind, previewOf(message)),
-                    ),
-                )
+                val preview = previewOf(message)
+                val displayed =
+                    if (message.content_kind == CONTENT_GRAPH) {
+                        preview
+                    } else {
+                        groupPreview(
+                            message.chat,
+                            message.topic,
+                            senderFirst(message.chat, message.mine, message.account, message.content_kind, preview),
+                        )
+                    }
+                list.message(message, displayed)
                 talk.message(message)
                 if (!known) engine.send(Command.ChatList)
                 if (message.chat == chosen.value) messages.add(message)
@@ -2069,6 +2080,7 @@ class MainActivity : ComponentActivity() {
                 engine.send(Command.Draft(chat, text))
             },
             onFile = ::fetch,
+            onGraph = { seq, graph, dark -> engine.graphImage(chat, seq, graph, dark) },
             stickers =
                 Stickers(
                     packs = stickerPacks.value,

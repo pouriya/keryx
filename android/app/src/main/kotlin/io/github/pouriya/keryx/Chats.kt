@@ -121,6 +121,7 @@ internal data class ChatRow(
     val callVideo: Boolean? = null,
     /** The preview says what a suggestion with no text suggests, drawn after a folder icon. */
     val suggests: Boolean = false,
+    val graphKind: GraphKind? = null,
 )
 
 /** One account's folders, the whole arrangement in tab order, and the one to open on. */
@@ -381,6 +382,7 @@ internal class ChatRows {
                     waiting = if (old != null && kept) old.waiting else false,
                     callVideo = if (old != null && kept) old.callVideo else null,
                     suggests = old != null && kept && old.suggests,
+                    graphKind = old?.takeIf { kept }?.graphKind,
                 ),
             )
         }
@@ -412,6 +414,7 @@ internal class ChatRows {
                     mine = message.mine,
                     waiting = false,
                     suggests = suggests,
+                    graphKind = message.graph.graphKind,
                 ),
             )
             return
@@ -427,6 +430,7 @@ internal class ChatRows {
                 waiting = false,
                 callVideo = null,
                 suggests = suggests,
+                graphKind = message.graph.graphKind,
             )
         val newer = row.waiting || row.lastSeq == null || message.seq > row.lastSeq
         if (newer) {
@@ -444,7 +448,15 @@ internal class ChatRows {
         val index = rows.indexOfFirst { it.id == chat }
         if (index < 0) return
         val row = rows[index]
-        val next = row.copy(preview = text ?: row.preview, mine = true, waiting = true, callVideo = null, suggests = false)
+        val next =
+            row.copy(
+                preview = text ?: row.preview,
+                mine = true,
+                waiting = true,
+                callVideo = null,
+                suggests = false,
+                graphKind = null,
+            )
         rows.removeAt(index)
         rows.add(0, next)
     }
@@ -494,6 +506,7 @@ internal class ChatRows {
                 mine = message.mine,
                 waiting = false,
                 callVideo = video,
+                graphKind = null,
             )
     }
 
@@ -516,6 +529,7 @@ internal class ChatRows {
                 waiting = false,
                 callVideo = null,
                 suggests = false,
+                graphKind = null,
             )
         rows.removeAt(index)
         rows.add(0, next)
@@ -539,6 +553,7 @@ internal class ChatRows {
                 waiting = false,
                 callVideo = null,
                 suggests = false,
+                graphKind = null,
             )
     }
 
@@ -582,7 +597,7 @@ internal class ChatRows {
         val previous = talk.bubbles.lastOrNull { it.seq != null && it.seq < last && it.kind != null }
         rows[index] =
             if (previous == null) {
-                row.copy(lastSeq = null, preview = "", mine = false, waiting = false, callVideo = null, suggests = false)
+                row.copy(lastSeq = null, preview = "", mine = false, waiting = false, callVideo = null, suggests = false, graphKind = null)
             } else {
                 row.copy(
                     lastSeq = previous.seq,
@@ -591,6 +606,7 @@ internal class ChatRows {
                     waiting = false,
                     callVideo = if (previous.kind == CALL) previous.call?.video == true else null,
                     suggests = previous.kind == CONTENT_SUGGESTION && previous.text.isNullOrBlank(),
+                    graphKind = previous.graph.graphKind,
                 )
             }
     }
@@ -1342,6 +1358,10 @@ private fun Conversation(
                 Tick(row, me, if (seen(row, me)) accentText else ink.muted)
                 if (row.suggests && row.preview.isNotEmpty()) {
                     Box(Modifier.padding(end = 4.dp)) { Glyph(Glyphs.folder, ink.muted, 16.dp) }
+                }
+                row.graphKind?.let { kind ->
+                    val paths = if (kind == GraphKind.Pie) Glyphs.pieGraph else Glyphs.xyGraph
+                    Box(Modifier.padding(end = 4.dp)) { Glyph(paths, ink.muted, 16.dp) }
                 }
                 Text(
                     previewText(row),

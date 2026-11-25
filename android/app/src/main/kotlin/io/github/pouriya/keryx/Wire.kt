@@ -21,6 +21,7 @@ import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -1529,6 +1530,8 @@ data class Shown(
     val sticker: String? = null,
     val question: Question? = null,
     val answer: Answer? = null,
+    /** The validated chart payload passed back to core to render. Its caption is `text`. */
+    val graph: JsonObject? = null,
     /** A suggestion's action. Its text is `text`. */
     val suggestion: Suggestion? = null,
     val ack: Ack? = null,
@@ -1543,6 +1546,19 @@ data class Shown(
     val mentions: List<String> = emptyList(),
     val problem: String? = null,
 )
+
+internal enum class GraphKind { Xy, Pie }
+
+internal val JsonObject?.graphKind: GraphKind?
+    get() =
+        when ((this?.get("kind") as? JsonPrimitive)?.contentOrNull) {
+            "xy" -> GraphKind.Xy
+            "pie" -> GraphKind.Pie
+            else -> null
+        }
+
+internal val JsonObject?.graphTitle: String?
+    get() = (this?.get("title") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
 
 @Serializable
 data class CallBody(

@@ -71,6 +71,13 @@
     <string name="yesterday">دیروز</string>
     <string name="kind_voice">پیام صوتی</string>
     <string name="kind_photo">عکس</string>
+    <string name="graph_label">نمودار</string>
+    <string name="graph_xy">نمودار XY</string>
+    <string name="graph_pie">نمودار دایره‌ای</string>
+    <string name="graph_open">باز کردن نمودار</string>
+    <string name="graph_unavailable">نمودار در دسترس نیست</string>
+    <string name="graph_invalid">داده‌های نمودار معتبر نیست.</string>
+    <string name="graph_render_failed">این دستگاه نتوانست نمودار را رسم کند.</string>
     <string name="kind_video">ویدیو</string>
     <string name="kind_music">موسیقی</string>
     <string name="kind_doc">سند</string>

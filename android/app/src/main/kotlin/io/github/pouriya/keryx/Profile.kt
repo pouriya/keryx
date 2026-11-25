@@ -1803,6 +1803,9 @@ internal object Glyphs {
     val globe = listOf(circle(12f, 12f, 9f), "M3 12h18", "M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18")
     val chevron = listOf("M9 6l6 6-6 6")
     val chat = listOf("M4 5h16v11H9l-5 4z")
+    val xyGraph = listOf("M3 4v16h18M6 15l4-5 4 3 6-7")
+    val pieGraph = listOf("M11 3a9 9 0 1 0 10 10H11V3Zm3 0v7h7a8 8 0 0 0-7-7Z")
+    val graphWarning = listOf("M12 8v4m0 4h.01M10.3 4.8 2.5 18a1.5 1.5 0 0 0 1.3 2.2h16.4a1.5 1.5 0 0 0 1.3-2.2L13.7 4.8a2 2 0 0 0-3.4 0Z")
     val phone = listOf("M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z")
     val video = listOf(box(3f, 6f, 12f, 12f, 2f), "M15 10l6-3v10l-6-3z")
 }

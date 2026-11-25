@@ -71,6 +71,13 @@
     <string name="yesterday">Yesterday</string>
     <string name="kind_voice">Voice message</string>
     <string name="kind_photo">Photo</string>
+    <string name="graph_label">Graph</string>
+    <string name="graph_xy">XY graph</string>
+    <string name="graph_pie">Pie graph</string>
+    <string name="graph_open">Open graph</string>
+    <string name="graph_unavailable">Chart unavailable</string>
+    <string name="graph_invalid">The chart data is invalid.</string>
+    <string name="graph_render_failed">This device couldn’t draw the chart.</string>
     <string name="kind_video">Video</string>
     <string name="kind_music">Music</string>
     <string name="kind_doc">Document</string>

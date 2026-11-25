@@ -1,5 +1,6 @@
 package io.github.pouriya.keryx
 
+import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
@@ -7,11 +8,15 @@ import android.os.Build
 import android.widget.ImageView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -77,6 +83,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -89,12 +96,16 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -102,6 +113,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -135,13 +147,18 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -275,6 +292,7 @@ internal fun ChatScreen(
     onSeen: (Long) -> Unit,
     onDraft: (DraftText?) -> Unit,
     onFile: (FileInfo) -> Unit,
+    onGraph: suspend (seq: Long, graph: JsonObject, dark: Boolean) -> Bitmap?,
     stickers: Stickers,
     onStickers: () -> Unit,
     onSticker: (id: String, reply: Bubble?) -> Unit,
@@ -297,6 +315,7 @@ internal fun ChatScreen(
     var replying by remember { mutableStateOf<Bubble?>(null) }
     var editing by remember { mutableStateOf<Bubble?>(null) }
     var modal by remember { mutableStateOf<Modal?>(null) }
+    var graphViewer by remember(talk.chat) { mutableStateOf<GraphPicture?>(null) }
     var toast by remember { mutableStateOf<String?>(null) }
     var flash by remember { mutableStateOf<String?>(null) }
     val state = rememberLazyListState()
@@ -721,6 +740,8 @@ internal fun ChatScreen(
                                     },
                                     onJump = ::jump,
                                     onFile = onFile,
+                                    onGraph = onGraph,
+                                    onViewGraph = { graphViewer = it },
                                     stickers = stickers,
                                     chips = talk.chips(bubble),
                                     onChip = { chip ->
@@ -1044,6 +1065,13 @@ internal fun ChatScreen(
                 onAnswer(open.question, answer, open.editing)
             }
         }
+        graphViewer?.let { picture ->
+            if (talk.gone[picture.seq] == true) {
+                LaunchedEffect(picture.seq) { graphViewer = null }
+            } else {
+                GraphViewer(picture) { graphViewer = null }
+            }
+        }
     }
 }
 
@@ -1281,6 +1309,8 @@ private fun MessageRow(
     onReply: () -> Unit,
     onJump: (Long) -> Unit,
     onFile: (FileInfo) -> Unit,
+    onGraph: suspend (Long, JsonObject, Boolean) -> Bitmap?,
+    onViewGraph: (GraphPicture) -> Unit,
     stickers: Stickers,
     chips: List<Chip>,
     onChip: (Chip) -> Unit,
@@ -1444,8 +1474,14 @@ private fun MessageRow(
                     val answerable = !bubble.mine && bubble.seq != null && talk.answerTo(bubble.seq, mine = true) == null
                     val open = if (bubble.locked) onOpen else ({})
                     Column(Modifier.layoutId(TEXT_ID)) {
-                        CompositionLocalProvider(LocalLastLine provides last) {
-                            Content(bubble, quiet, onFill, selecting, open, onSelect, onCopy, onFile, talk, answerable, onAnswer, onJump)
+                        if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
+                            GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onCopy, onGraph, onViewGraph)
+                        } else {
+                            CompositionLocalProvider(LocalLastLine provides last) {
+                                Content(
+                                    bubble, quiet, onFill, selecting, open, onSelect, onCopy, onFile, talk, answerable, onAnswer, onJump,
+                                )
+                            }
                         }
                     }
                     Row(
@@ -1701,6 +1737,9 @@ private fun quoteLine(bubble: Bubble): String {
         val (me, people) = LocalWho.current
         return lineText(line.action, bubble.account.orEmpty(), line.accountList, me, people)
     }
+    if (bubble.kind == CONTENT_GRAPH) {
+        return bubble.graph.graphTitle?.let(::firstLine) ?: stringResource(bubble.graph.graphKind.label)
+    }
     val text = bubble.text?.takeIf { it.isNotBlank() }
     if (text != null) return firstLine(text)
     if (bubble.sticker != null) return stringResource(R.string.kind_sticker)
@@ -1730,6 +1769,178 @@ private fun kindLabel(kind: Int?): String =
             else -> R.string.kind_file
         },
     )
+
+internal val GraphKind?.label: Int
+    get() =
+        when (this) {
+            GraphKind.Xy -> R.string.graph_xy
+            GraphKind.Pie -> R.string.graph_pie
+            null -> R.string.graph_label
+        }
+
+private data class GraphPicture(
+    val seq: Long,
+    val image: Bitmap,
+    val title: String,
+)
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GraphContent(
+    bubble: Bubble,
+    dark: Boolean,
+    quiet: Color,
+    onFill: Color,
+    selecting: Boolean,
+    onSelect: () -> Unit,
+    onCopy: (String) -> Unit,
+    onGraph: suspend (Long, JsonObject, Boolean) -> Bitmap?,
+    onView: (GraphPicture) -> Unit,
+) {
+    val graph = bubble.graph
+    val seq = bubble.seq
+    val kind = graph.graphKind
+    val title = graph.graphTitle
+    val label = title ?: stringResource(kind.label)
+    var image by remember(seq, graph, dark) { mutableStateOf<Bitmap?>(null) }
+    var loading by remember(seq, graph, dark) { mutableStateOf(graph != null && seq != null) }
+    LaunchedEffect(seq, graph, dark) {
+        if (seq != null && graph != null) {
+            image = onGraph(seq, graph, dark)
+            loading = false
+        }
+    }
+    if (title != null) {
+        Text(
+            title,
+            Modifier.padding(bottom = 6.dp),
+            color = onFill,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            style = TextStyle(textDirection = TextDirection.Content),
+        )
+    }
+    val picture = image
+    val chart = Modifier.fillMaxWidth().aspectRatio(if (kind == GraphKind.Pie) 1f else 1.5f).clip(RoundedCornerShape(9.dp))
+    when {
+        picture != null && seq != null -> {
+            val open = stringResource(R.string.graph_open)
+            Image(
+                remember(picture) { picture.asImageBitmap() },
+                if (title == null) label else null,
+                chart.combinedClickable(
+                    role = Role.Button,
+                    onClickLabel = if (selecting) null else open,
+                    onLongClick = if (selecting) null else onSelect,
+                    onClick = { if (selecting) onSelect() else onView(GraphPicture(seq, picture, label)) },
+                ),
+                contentScale = ContentScale.Fit,
+            )
+        }
+        loading -> {
+            Box(chart, contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(24.dp), color = quiet, strokeWidth = 2.dp)
+            }
+        }
+        else -> {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 2.dp)) {
+                val warning = if (bubble.mine) Color(0xFFFFAFB5) else ink().danger
+                Box(Modifier.padding(top = 2.dp)) { Glyph(Glyphs.graphWarning, warning, 16.dp) }
+                Column {
+                    Text(stringResource(R.string.graph_unavailable), color = onFill, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    val reason = if (bubble.problem == "bad_graph") R.string.graph_invalid else R.string.graph_render_failed
+                    Text(stringResource(reason), color = quiet, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+    bubble.text?.takeIf { it.isNotEmpty() }?.let { caption ->
+        Box(Modifier.padding(top = 6.dp)) {
+            CopyText(caption, bubble.mentions, onFill, selecting, {}, onSelect, onCopy)
+        }
+    }
+}
+
+@Composable
+private fun GraphViewer(
+    picture: GraphPicture,
+    onBack: () -> Unit,
+) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val bitmap = picture.image
+    val image = remember(bitmap) { bitmap.asImageBitmap() }
+    var scale by remember(bitmap) { mutableFloatStateOf(1f) }
+    var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    val background = Color(0xFF090B0F)
+    Dialog(
+        onDismissRequest = onBack,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val view = LocalView.current
+        val window = (view.parent as DialogWindowProvider).window
+        SideEffect {
+            val bars = WindowCompat.getInsetsController(window, view)
+            bars.isAppearanceLightStatusBars = false
+            bars.isAppearanceLightNavigationBars = false
+        }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(background)
+                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars)),
+        ) {
+            Row(Modifier.height(56.dp).padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(stringResource(R.string.back), onBack, 48.dp) { BackMark(Color.White, rtl) }
+                Text(
+                    picture.title,
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clipToBounds()
+                    .onSizeChanged {
+                        scale = 1f
+                        offset = Offset.Zero
+                    }
+                    .pointerInput(bitmap) {
+                        detectTransformGestures { centroid, pan, zoom, _ ->
+                            val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            // Keep the point under the fingers in place as they spread, then bound panning to the fitted image.
+                            val anchor = centroid - center
+                            val next = anchor + (offset - anchor) * (nextScale / scale) + pan
+                            val fit = minOf(size.width.toFloat() / bitmap.width, size.height.toFloat() / bitmap.height)
+                            val maxX = ((bitmap.width * fit * nextScale - size.width) / 2f).coerceAtLeast(0f)
+                            val maxY = ((bitmap.height * fit * nextScale - size.height) / 2f).coerceAtLeast(0f)
+                            scale = nextScale
+                            offset = Offset(next.x.coerceIn(-maxX, maxX), next.y.coerceIn(-maxY, maxY))
+                        }
+                    },
+            ) {
+                Image(
+                    image,
+                    picture.title,
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                    contentScale = ContentScale.Fit,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun Content(
