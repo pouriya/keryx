@@ -40,11 +40,10 @@ error paths, are still to do:** see [core/tests/AGENTS.md](core/tests/AGENTS.md)
   the account screens and the chat list, all checked in the author's Chromium.
 - **Done on Android:** `android/ffi/` and a bare screen that signed up, set its words, started a chat
   with a web account and sent it encrypted text, read on the web, on the author's phone.
-- **Files are done in core and the server, and on Android's bare screen:** an image, a video, a PDF,
-  a text file, a 3-chunk file, an image-and-video bundle and an MP3 as music, with its title, artist,
-  duration and cover's BlurHash, went up from the author's phone and came back byte-identical, with
-  their BlurHashes, opened in other apps. Another account opening them waits
-  for the second phone.
+- **Chat attachments are built in core, the server and Android.** Android sends and receives photos,
+  videos, albums, voice notes, MP3s, documents and generic files. The author's phone test covered
+  in-app viewing and playback, resume after reopening, and Downloads, Gallery, CSV and Excel
+  exports. See [the Android decisions and phone checks](android/AGENTS.md#chat-attachments).
 - **Calls are done in core, the server and `keryx-moq`** for direct chats: ringing, decline, joins,
   leaves, the drop grace, media, state and text through the relay, tested end to end in the server's
   tests with `keryx-moq` as the client. Android's call screen is next.
@@ -70,8 +69,6 @@ error paths, are still to do:** see [core/tests/AGENTS.md](core/tests/AGENTS.md)
 - **Groups and channels are built in core, the server and Android, and their phone test is under way**,
   with `drive.rs` as the other people. What it has not covered yet is under To fix, Not yet tested on the
   phone.
-- **Next, chosen by the author: calls, then Android for files and calls.** Both clients stay as they
-  are and grow only what testing needs; standard screens and a full redesign come after.
 
 Delete this section when it stops being true.
 
@@ -628,12 +625,17 @@ chosen by the author**, fixed in code: long enough for a slow upload of a large 
   the author**, since the server cannot see a file's type. A modified client could still mislabel one,
   and receivers open files by their type, so that does no harm. **Music carries optional `title`,
   `artist` and `duration` in milliseconds from its tags, and its cover as a BlurHash with the cover's
-  `width` and `height`, chosen by the author.** Core keeps `title`, `artist` and `duration` on music
-  only. Music never goes in a bundle.
+  `width` and `height`, chosen by the author.** Core keeps `title` and `artist` on music only.
+  Music never goes in a bundle.
 - **`media_bundle` holds images and videos only, at most 20, fixed in core**, each with its own upload
   limit by its type. **Each image and video may carry its own optional description, chosen by the
   author**, and the bundle one optional caption. Its body limit is 64 KiB, which holds all of them. **An edit may remove files from
   a bundle**, naming them in `remove`, and never adds any, so an edit never uploads.
+- **Voice-note previews are approved for the Android attachment pass.** Keep the existing duration in
+  milliseconds on voice notes as well as on music, and carry a waveform of 64 one-byte amplitude
+  samples on voice notes. Both fields are optional and stay inside the encrypted file description,
+  so the chat can show them before downloading the audio. An older note without these fields can play
+  and show its duration after download.
 - **The code lives in two new files, chosen by the author:** `core/src/file.rs` seals and opens chunks
   and describes a file inside a message; `server/src/file.rs` keeps the bytes on disk, writes and reads
   chunks, and removes unused uploads. Routes stay in `api.rs` and rows in storage.

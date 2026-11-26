@@ -3672,6 +3672,7 @@ fn spec(handle: u64, kind: ContentKind, size: usize) -> FileSpec {
         title: None,
         artist: None,
         duration: None,
+        waveform: None,
     }
 }
 

@@ -1,7 +1,7 @@
 //! The client fed by hand: replies, frames, closes and the timer, including what a real server never
 //! sends. The server's tests drive the same client against a real `keryx serve`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use keryx_core::client::{
     Auth, Client, Command, Draft, Event, FileSpec, Input, Output, Platform, Pointer, Problem,
@@ -1142,6 +1142,7 @@ struct HubFile {
     chat: Ulid,
     account: Ulid,
     chunks: u64,
+    size: u64,
     held: Vec<Vec<u8>>,
     used: bool,
     removed: bool,
@@ -1203,6 +1204,8 @@ struct Phone {
     reads: VecDeque<(u64, u64, u64, u64)>,
     puts: VecDeque<(u64, String, Vec<u8>)>,
     gets: VecDeque<(u64, String)>,
+    checkpoints: HashMap<(bool, u64), (Bytes, Vec<Ulid>)>,
+    retained_downloads: HashSet<u64>,
     /// The next reads come back one byte short.
     short_reads: usize,
     /// What the client handed its call code: joins, keys, leaves and text.
@@ -1391,6 +1394,24 @@ impl Phone {
     /// What the platform does with an archive output, and its answer.
     fn archive_do(&mut self, work: Output) -> Input {
         match work {
+            Output::SaveTransfer {
+                id,
+                upload,
+                handle,
+                checkpoint,
+                files,
+            } => {
+                self.checkpoints
+                    .insert((upload, handle), (checkpoint, files));
+                if !upload {
+                    self.retained_downloads.insert(handle);
+                }
+                Input::TransferSaved {
+                    id,
+                    upload,
+                    saved: true,
+                }
+            }
             Output::SaveRows {
                 id,
                 message_list,
@@ -1530,6 +1551,8 @@ impl World {
             reads: VecDeque::new(),
             puts: VecDeque::new(),
             gets: VecDeque::new(),
+            checkpoints: HashMap::new(),
+            retained_downloads: HashSet::new(),
             short_reads: 0,
             call_outputs: Vec::new(),
             archive: BTreeMap::new(),
@@ -1591,11 +1614,13 @@ impl World {
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }
                 | Output::CallText { .. } => phone.call_outputs.push(output),
-                Output::SaveRows { .. } | Output::ReadRows { .. } | Output::ScanRows { .. } => {
-                    phone.archive_work.push_back(output)
-                }
+                Output::SaveRows { .. }
+                | Output::ReadRows { .. }
+                | Output::ScanRows { .. }
+                | Output::SaveTransfer { .. } => phone.archive_work.push_back(output),
                 Output::WriteChunk {
                     handle,
+                    n,
                     offset,
                     bytes,
                     ..
@@ -1606,6 +1631,13 @@ impl World {
                         held.resize(start + bytes.len(), 0);
                     }
                     held[start..start + bytes.len()].copy_from_slice(&bytes);
+                    if phone.retained_downloads.contains(&handle) {
+                        opened = Some(Input::ChunkWritten {
+                            handle,
+                            n,
+                            saved: true,
+                        });
+                    }
                 }
                 // One account per phone here, so its kept slots are that account's.
                 Output::Open { .. } => {
@@ -2428,11 +2460,25 @@ impl World {
                     chat: parse(chat),
                     account: me.unwrap(),
                     chunks: body["chunks"].as_u64().unwrap(),
+                    size: body["size"].as_u64().unwrap(),
                     held: Vec::new(),
                     used: false,
                     removed: false,
                 });
                 reply_ok(json!({ "file": file }))
+            }
+            ("GET", ["files", file]) => {
+                let file = parse(file);
+                match self
+                    .files
+                    .iter()
+                    .find(|item| item.id == file && !item.removed)
+                {
+                    Some(item) => reply_ok(
+                        json!({ "received": item.held.len(), "chunks": item.chunks, "size": item.size }),
+                    ),
+                    None => reply_no(404, "no_such_file"),
+                }
             }
             ("POST", ["register"]) => {
                 let account = id();
@@ -5126,6 +5172,7 @@ fn spec(handle: u64, kind: ContentKind, size: u64) -> FileSpec {
         title: None,
         artist: None,
         duration: None,
+        waveform: None,
     }
 }
 
@@ -5231,6 +5278,7 @@ fn a_file_goes_up_in_chunks_after_text_sent_meanwhile_and_comes_down_whole() {
     assert!(*seq > 1);
     assert_eq!(caption.as_deref(), Some("look"));
     let info = list[0].clone();
+    assert_eq!(shown_files(&world, omid, chat).get(seq), files.get(seq));
     assert_eq!(
         (info.kind, info.size, info.chunks, info.width, info.height),
         (
@@ -5255,6 +5303,117 @@ fn a_file_goes_up_in_chunks_after_text_sent_meanwhile_and_comes_down_whole() {
     world.advance(120_000);
     assert!(downloaded(&world, mina, 7));
     assert_eq!(progress(&world, mina, 7), vec![(0, 2), (1, 2), (2, 2)]);
+    assert_eq!(world.phones[mina].held[&7], bytes);
+}
+
+#[test]
+fn a_retained_file_resumes_in_both_directions_and_a_lost_send_is_found_by_id() {
+    let (mut world, omid, mina, chat) = pair();
+    let bytes: Vec<u8> = (0..file::CHUNK + 19).map(|at| (at % 251) as u8).collect();
+    world.phones[omid].held.insert(1, bytes.clone());
+    world.fail_rest(omid, "PUT /api/v1/files/*", RestFault::Lose);
+    world.command(
+        omid,
+        Command::SendFilesRetained {
+            chat,
+            reply: None,
+            topic: None,
+            thread: None,
+            text: None,
+            files: vec![spec(1, ContentKind::File, bytes.len() as u64)],
+        },
+    );
+    world.settle();
+    let (checkpoint, ids) = world.phones[omid].checkpoints[&(true, 1)].clone();
+    let [id] = ids[..] else {
+        panic!("one retained file");
+    };
+    assert_eq!(world.files[0].held.len(), 1);
+
+    let omid = world.reload(omid);
+    world.phones[omid].held.insert(1, bytes.clone());
+    world.settle();
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    world.command(
+        omid,
+        Command::ResumeUpload {
+            handle: 1,
+            checkpoint,
+        },
+    );
+    world.settle();
+    assert_eq!(progress(&world, omid, 1), vec![(1, 2), (2, 2)]);
+    assert_eq!(world.files.len(), 1);
+    assert!(
+        !world.phones[omid]
+            .asked_list
+            .contains(&format!("PUT /api/v1/files/{id}/chunks/0"))
+    );
+    let received = shown_files(&world, mina, chat);
+    let (&seq, (_, files)) = received.iter().next().unwrap();
+    assert_eq!(received.len(), 1);
+    let info = files[0].clone();
+    assert_eq!(info.id, id);
+
+    let omid = world.reload(omid);
+    world.settle();
+    let rows = world.phones[omid]
+        .archive
+        .values()
+        .filter(|row| row.chat == chat)
+        .cloned()
+        .collect();
+    world.command(
+        omid,
+        Command::MatchFiles {
+            handle: 1,
+            chat,
+            files: ids,
+            rows,
+        },
+    );
+    assert!(world.phones[omid].events.contains(&Event::FilesMatched {
+        handle: 1,
+        seq: Some(seq)
+    }));
+    assert_eq!(shown_files(&world, mina, chat).len(), 1);
+
+    world.fail_rest(
+        mina,
+        &format!("GET /api/v1/files/{id}/chunks/1"),
+        RestFault::Answer(0, ""),
+    );
+    world.command(
+        mina,
+        Command::DownloadRetained {
+            handle: 7,
+            file: info,
+        },
+    );
+    world.settle();
+    let checkpoint = world.phones[mina].checkpoints[&(false, 7)].0.clone();
+    let partial = world.phones[mina].held.remove(&7).unwrap();
+    assert_eq!(partial, bytes[..file::CHUNK as usize]);
+    let mina = world.reload(mina);
+    world.phones[mina].held.insert(7, partial);
+    world.phones[mina].retained_downloads.insert(7);
+    world.settle();
+    world.command(
+        mina,
+        Command::ResumeDownload {
+            handle: 7,
+            checkpoint,
+            done: 1,
+        },
+    );
+    world.settle();
+    assert_eq!(progress(&world, mina, 7), vec![(1, 2), (2, 2)]);
+    assert!(downloaded(&world, mina, 7));
+    assert!(
+        !world.phones[mina]
+            .asked_list
+            .contains(&format!("GET /api/v1/files/{id}/chunks/0"))
+    );
     assert_eq!(world.phones[mina].held[&7], bytes);
 }
 
@@ -5348,15 +5507,16 @@ fn a_bundle_holds_images_and_videos_and_an_edit_and_a_delete_name_the_files_they
 }
 
 #[test]
-fn music_carries_its_tags_and_cover_and_other_files_do_not() {
+fn music_keeps_its_tags_and_cover_and_voice_keeps_its_preview() {
     let (mut world, omid, mina, chat) = pair();
-    for handle in [1, 2] {
+    for handle in [1, 2, 3, 4] {
         world.phones[omid].held.insert(handle, vec![7; 10]);
     }
     let tagged = |mut one: FileSpec| {
         one.title = Some("Song".to_string());
         one.artist = Some("Band".to_string());
         one.duration = Some(225_500);
+        one.waveform = Some((0..64).collect());
         one
     };
     let mut song = tagged(spec(1, ContentKind::Music, 10));
@@ -5369,7 +5529,9 @@ fn music_carries_its_tags_and_cover_and_other_files_do_not() {
         rgba: vec![90; 4 * 4 * 4],
     });
     let plain = tagged(spec(2, ContentKind::File, 10));
-    for one in [song, plain] {
+    let note = tagged(spec(3, ContentKind::Voice, 10));
+    let old_note = spec(4, ContentKind::Voice, 10);
+    for one in [song, plain, note, old_note] {
         world.command(
             omid,
             Command::SendFiles {
@@ -5406,11 +5568,25 @@ fn music_carries_its_tags_and_cover_and_other_files_do_not() {
         )
     );
     assert!(music.blurhash.is_some());
+    assert_eq!(music.waveform, None);
     let other = shown.next().unwrap();
     assert_eq!(
-        (other.kind, other.title, other.artist, other.duration),
-        (ContentKind::File, None, None, None)
+        (
+            other.kind,
+            other.title,
+            other.artist,
+            other.duration,
+            other.waveform
+        ),
+        (ContentKind::File, None, None, None, None)
     );
+    let note = shown.next().unwrap();
+    assert_eq!(note.kind, ContentKind::Voice);
+    assert_eq!((note.title, note.artist), (None, None));
+    assert_eq!(note.duration, Some(225_500));
+    assert_eq!(note.waveform, Some((0..64).collect()));
+    let old_note = shown.next().unwrap();
+    assert_eq!((old_note.duration, old_note.waveform), (None, None));
 }
 
 #[test]

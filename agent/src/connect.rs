@@ -1023,6 +1023,11 @@ impl Driver {
                 }
                 None
             }
+            Output::SaveTransfer { id, upload, .. } => Some(Input::TransferSaved {
+                id,
+                upload,
+                saved: false,
+            }),
             Output::JoinCall { chat, .. } => {
                 // keryx-agent has no calls: leave at once.
                 Some(Input::Command {

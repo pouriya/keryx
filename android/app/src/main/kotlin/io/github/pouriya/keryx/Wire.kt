@@ -279,7 +279,27 @@ sealed interface Command {
         val text: String? = null,
         val topic: String? = null,
         val thread: Long? = null,
+        val reply: Pointer? = null,
     ) : Command
+
+    @Serializable
+    @SerialName("send_files_retained")
+    data class SendFilesRetained(
+        val chat: String,
+        val files: List<FileSpec>,
+        val text: String?,
+        val topic: String?,
+        val thread: Long?,
+        val reply: Pointer?,
+    ) : Command
+
+    @Serializable
+    @SerialName("resume_upload")
+    data class ResumeUpload(val handle: Long, val checkpoint: String) : Command
+
+    @Serializable
+    @SerialName("match_files")
+    data class MatchFiles(val handle: Long, val chat: String, val files: List<String>, val rows: List<MessageFrame>) : Command
 
     /** Fetches a shown file into `handle`. The ffi puts the file's key back in. */
     @Serializable
@@ -288,6 +308,14 @@ sealed interface Command {
         val file: FileInfo,
         val handle: Long,
     ) : Command
+
+    @Serializable
+    @SerialName("download_retained")
+    data class DownloadRetained(val file: FileInfo, val handle: Long) : Command
+
+    @Serializable
+    @SerialName("resume_download")
+    data class ResumeDownload(val handle: Long, val checkpoint: String, val done: Long) : Command
 
     @Serializable
     @SerialName("edit")
@@ -1102,7 +1130,7 @@ data class Thumbnail(
     @Serializable(with = Octets::class) val rgba: ByteArray,
 )
 
-/** One file to send, its bytes read from `handle` as core asks. Kinds: 3 image, 4 video, 5 doc, 6 file. */
+/** One file to send, its bytes read from `handle` as core asks. */
 @Serializable
 data class FileSpec(
     val handle: Long,
@@ -1117,6 +1145,7 @@ data class FileSpec(
     val title: String? = null,
     val artist: String? = null,
     val duration: Long? = null,
+    val waveform: List<Int>? = null,
 )
 
 /** A file inside a shown message. Its key stays in the ffi, as android/AGENTS.md chose. */
@@ -1135,10 +1164,19 @@ data class FileInfo(
     val title: String? = null,
     val artist: String? = null,
     val duration: Long? = null,
+    val waveform: List<Int>? = null,
 )
 
 @Serializable
 sealed interface Input {
+    @Serializable
+    @SerialName("chunk_written")
+    data class ChunkWritten(val handle: Long, val n: Long, val saved: Boolean) : Input
+
+    @Serializable
+    @SerialName("transfer_saved")
+    data class TransferSaved(val id: Long, val upload: Boolean, val saved: Boolean) : Input
+
     @Serializable
     @SerialName("command")
     data class Run(
@@ -1358,6 +1396,10 @@ sealed interface Output {
         val offset: Long,
         val chunk: Long,
     ) : Output
+
+    @Serializable
+    @SerialName("save_transfer")
+    data class SaveTransfer(val id: Long, val handle: Long, val upload: Boolean, val checkpoint: String, val files: List<String>) : Output
 
     /** Keep these rows, then answer with `rows_saved` or `rows_save_failed`. */
     @Serializable
@@ -2013,6 +2055,14 @@ sealed interface Event {
     data class Downloaded(
         val handle: Long,
     ) : Event
+
+    @Serializable
+    @SerialName("files_matched")
+    data class FilesMatched(val handle: Long, val seq: Long? = null) : Event
+
+    @Serializable
+    @SerialName("archive_synced")
+    data object ArchiveSynced : Event
 
     /** An upload or download stopped for good. An upload's message is not sent. */
     @Serializable

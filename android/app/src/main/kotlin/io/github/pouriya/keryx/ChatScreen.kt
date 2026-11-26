@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -64,7 +65,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -108,12 +109,12 @@ import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -144,16 +145,13 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
-import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -291,7 +289,10 @@ internal fun ChatScreen(
     onOlder: () -> Unit,
     onSeen: (Long) -> Unit,
     onDraft: (DraftText?) -> Unit,
-    onFile: (FileInfo) -> Unit,
+    attachments: Engine,
+    attachmentPlace: AttachmentPlace,
+    foreground: Boolean,
+    onOpenAttachment: (FileInfo) -> Unit,
     onGraph: suspend (seq: Long, graph: JsonObject, dark: Boolean) -> Bitmap?,
     stickers: Stickers,
     onStickers: () -> Unit,
@@ -347,6 +348,113 @@ internal fun ChatScreen(
             (group == null || moderating || setting == null || topicMay(group.type, info?.options, setting, "message.send.reaction"))
     // A channel's main list is written by its owners and moderators; everyone writes in a thread.
     val mayWrite = (group == null || !main || groups?.mayPost(group.chat) != false) && !closedHere && !modsOnlyHere
+    val slowSeconds = setting?.slow_mode ?: info?.options?.slow_mode ?: 0
+    val oneAtATime = group != null && main && !moderating && slowSeconds > 0
+    val slowLeft = slowLeft(group, groups, main, moderating)
+    val transfers by attachments.attachmentTransfers.collectAsState()
+    val chatUploads =
+        transfers.uploads.filter {
+            it.place.chat == attachmentPlace.chat && it.place.topic == attachmentPlace.topic &&
+                it.place.thread == attachmentPlace.thread
+        }
+    val waitingToSend = oneAtATime && transfers.uploads.any { it.place.chat == attachmentPlace.chat && it.failure == null }
+    val sendBlocked = slowLeft > 0 || waitingToSend
+    var attach by remember(attachmentPlace) { mutableStateOf(false) }
+    var source by remember(attachmentPlace) { mutableStateOf<AttachmentSource?>(null) }
+    val review = remember(attachmentPlace) { mutableStateOf<List<StagedAttachment>?>(null) }
+    var reviewed by review
+    var selectionJob by remember(attachmentPlace) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var caption by remember(attachmentPlace) { mutableStateOf("") }
+    var media by remember(attachmentPlace) { mutableStateOf<Pair<AttachmentMedia, Int>?>(null) }
+    var readingCaption by remember(attachmentPlace) { mutableStateOf<List<CaptionPart>?>(null) }
+    val chatCovered =
+        modal != null || form != null || attach || source != null || readingCaption != null ||
+            media != null || graphViewer != null
+    val context = LocalContext.current
+    val voice = remember(attachmentPlace) { VoiceRecorder(context.applicationContext) }
+    val player = remember(attachmentPlace) { AttachmentPlayer() }
+    var sendingVoice by remember(attachmentPlace) { mutableStateOf(false) }
+    val access =
+        AttachmentAccess(
+            transfers.downloads,
+            attachments::readyAttachment,
+            attachments::fetchAttachment,
+            onOpenAttachment,
+            { files, index ->
+                player.close()
+                media = files to index
+            },
+            player,
+        )
+    DisposableEffect(voice, player) {
+        onDispose {
+            voice.discard()
+            player.close()
+            selectionJob?.cancel()
+            review.value?.forEach { it.path?.delete() }
+        }
+    }
+    LaunchedEffect(foreground, voice) {
+        if (!foreground) {
+            voice.discard()
+            player.close()
+        }
+    }
+    LaunchedEffect(voice.state, player.key) {
+        while (voice.state != VoiceRecorder.State.Idle || player.key != null) {
+            voice.tick()
+            player.tick()
+            delay(100)
+        }
+    }
+
+    fun mayAttach(kind: Int): Boolean {
+        if (!mayWrite) return false
+        if (group == null || moderating) return true
+        val name =
+            when (kind) {
+                1 -> "voice"
+                3 -> "image"
+                4 -> "music"
+                5 -> "video"
+                6 -> "doc"
+                9 -> "media_bundle"
+                else -> "file"
+            }
+        val permission = "message.send.$name"
+        return if (setting == null) {
+            chatMay(
+                group.type,
+                info?.options,
+                permission,
+            )
+        } else {
+            topicMay(group.type, info?.options, setting, permission)
+        }
+    }
+
+    fun clearReview() {
+        selectionJob?.cancel()
+        selectionJob = null
+        reviewed?.forEach { it.path?.delete() }
+        reviewed = null
+        source = null
+    }
+
+    fun sendVoice() {
+        if (sendingVoice || !mayAttach(1) || sendBlocked) return
+        sendingVoice = true
+        val place = attachmentPlace.copy(reply = replying?.let(talk::replyPointer))
+        scope.launch {
+            try {
+                val note = voice.finish() ?: return@launch
+                attachments.sendVoiceAttachment(place, note)
+                replying = null
+            } finally {
+                sendingVoice = false
+            }
+        }
+    }
     // A group's chat is a view on the archive: the main list or a topic, or one thread under its first message.
     val all = talk.bubbles.toList()
     val list =
@@ -405,6 +513,11 @@ internal fun ChatScreen(
     val latestInRow by rememberUpdatedState(ends)
     BackHandler(enabled = true) {
         when {
+            readingCaption != null -> readingCaption = null
+            media != null -> media = null
+            source != null -> clearReview()
+            attach -> attach = false
+            voice.state != VoiceRecorder.State.Idle -> voice.discard()
             form != null -> form = null
             modal != null -> modal = null
             panel -> panel = false
@@ -571,7 +684,17 @@ internal fun ChatScreen(
         }
     }
 
-    if (main) Bars(ink.page, dark)
+    if (main) {
+        val bar =
+            if (graphViewer != null) {
+                Color(0xFF090B0F)
+            } else if (media != null && dark) {
+                viewerBackground
+            } else {
+                ink.page
+            }
+        Bars(bar, dark || graphViewer != null)
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -579,7 +702,7 @@ internal fun ChatScreen(
             .then(if (main) Modifier.windowInsetsPadding(WindowInsets.statusBars) else Modifier)
             .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
     ) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().coveredByModal(chatCovered)) {
             if (selecting) {
                 SelectionBar(talk.selected.size, ink) { talk.selected.clear() }
             } else if (group != null && groups != null && host != null) {
@@ -648,9 +771,10 @@ internal fun ChatScreen(
                 }
             }
             LazyColumn(
-                Modifier.weight(1f).fillMaxWidth(),
+                Modifier.weight(1f).fillMaxWidth().background(if (dark) Color(0xFF10161D) else Color(0xFFEEEFF2)),
                 state = state,
                 reverseLayout = true,
+                contentPadding = PaddingValues(bottom = if (chatUploads.isEmpty()) 7.dp else 0.dp),
             ) {
                 itemsIndexed(rows, key = { _, row -> rowKey(row) }) { index, row ->
                     CompositionLocalProvider(LocalMention provides (people to onProfile)) {
@@ -739,9 +863,13 @@ internal fun ChatScreen(
                                         replying = bubble
                                     },
                                     onJump = ::jump,
-                                    onFile = onFile,
+                                    attachments = access,
                                     onGraph = onGraph,
-                                    onViewGraph = { graphViewer = it },
+                                    onViewGraph = {
+                                        player.close()
+                                        graphViewer = it
+                                    },
+                                    onReadCaption = { readingCaption = it },
                                     stickers = stickers,
                                     chips = talk.chips(bubble),
                                     onChip = { chip ->
@@ -804,7 +932,7 @@ internal fun ChatScreen(
             if (group != null && host != null) {
                 MentionList(group.chat, draft, me, people, ink) { draft = it }
             }
-            val slowLeft = slowLeft(group, groups, main, moderating)
+            AttachmentUploads(chatUploads, link, attachments::resolveAttachment)
             if (!mayWrite) {
                 Box(Modifier.fillMaxWidth().height(1.dp).background(ink.line))
                 Row(
@@ -827,55 +955,72 @@ internal fun ChatScreen(
                     )
                 }
             } else {
-                Composer(
-                    focus = focus,
-                    draft = draft,
-                    hint =
-                        when {
-                            slowLeft > 0 -> stringResource(R.string.group_slow_wait, slowClock(slowLeft))
-                            channel && main -> stringResource(R.string.group_post_hint)
-                            !main && channel -> stringResource(R.string.channel_comment_hint)
-                            !main -> stringResource(R.string.group_reply_hint)
-                            topicsOn ->
-                                stringResource(
-                                    R.string.chat_message_in,
-                                    groups?.topics(group.chat)?.firstOrNull { it.id == topic }?.name
-                                        ?: stringResource(R.string.topic_general),
-                                )
-                            else -> stringResource(R.string.chat_message_hint)
-                        },
-                    blocked = slowLeft > 0,
-                    onDraft = { draft = it },
-                    removeCount = if (allMine) picked.size else 0,
-                    panel = panel,
-                    onPanel = {
-                        if (panel) {
-                            panel = false
-                            runCatching { focus.requestFocus() }
-                            keyboard?.show()
-                        } else {
-                            openPanel()
-                        }
-                    },
-                    onFocused = { panel = false },
-                    ink = ink,
-                    onSend = {
-                        val text = draft.trim()
-                        if (text.isNotEmpty() && slowLeft <= 0) {
-                            val target = editing
-                            if (target != null) onEdit(target, text) else onSend(text, replying)
-                            // Slow mode counts from this send in the main list or a topic, never in a thread.
-                            val slow = setting?.slow_mode ?: info?.options?.slow_mode
-                            if (target == null && group != null && main && !moderating && slow != null) {
-                                groups?.slowUntil?.set(group.chat, System.currentTimeMillis() + slow * 1000)
+                AttachmentVoiceControls(voice, sendingVoice, ::sendVoice)
+                if (voice.state == VoiceRecorder.State.Idle || voice.state == VoiceRecorder.State.Held) {
+                    Composer(
+                        focus = focus,
+                        draft = draft,
+                        hint =
+                            when {
+                                slowLeft > 0 -> stringResource(R.string.group_slow_wait, slowClock(slowLeft))
+                                waitingToSend -> stringResource(R.string.attachment_pending)
+                                channel && main -> stringResource(R.string.group_post_hint)
+                                !main && channel -> stringResource(R.string.channel_comment_hint)
+                                !main -> stringResource(R.string.group_reply_hint)
+                                topicsOn ->
+                                    stringResource(
+                                        R.string.chat_message_in,
+                                        groups?.topics(group.chat)?.firstOrNull { it.id == topic }?.name
+                                            ?: stringResource(R.string.topic_general),
+                                    )
+                                else -> stringResource(R.string.chat_message_hint)
+                            },
+                        blocked = sendBlocked,
+                        onDraft = { if (voice.state == VoiceRecorder.State.Idle) draft = it },
+                        removeCount = if (allMine) picked.size else 0,
+                        panel = panel,
+                        onPanel = {
+                            if (panel) {
+                                panel = false
+                                runCatching { focus.requestFocus() }
+                                keyboard?.show()
+                            } else {
+                                openPanel()
                             }
-                            draft = ""
-                            replying = null
-                            editing = null
-                        }
-                    },
-                    onRemove = { modal = Modal.Confirm(picked) },
-                )
+                        },
+                        onFocused = { panel = false },
+                        ink = ink,
+                        onAttach =
+                            if (editing == null && !selecting && !sendBlocked && voice.state == VoiceRecorder.State.Idle) {
+                                {
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    panel = false
+                                    attach = true
+                                }
+                            } else {
+                                null
+                            },
+                        mic = voice.takeIf { draft.isEmpty() && editing == null && !selecting && mayAttach(1) },
+                        onVoice = ::sendVoice,
+                        onSend = {
+                            val text = draft.trim()
+                            if (text.isNotEmpty() && !sendBlocked) {
+                                val target = editing
+                                if (target != null) onEdit(target, text) else onSend(text, replying)
+                                // Slow mode counts from this send in the main list or a topic, never in a thread.
+                                val slow = setting?.slow_mode ?: info?.options?.slow_mode
+                                if (target == null && group != null && main && !moderating && slow != null) {
+                                    groups?.slowUntil?.set(group.chat, System.currentTimeMillis() + slow * 1000)
+                                }
+                                draft = ""
+                                replying = null
+                                editing = null
+                            }
+                        },
+                        onRemove = { modal = Modal.Confirm(picked) },
+                    )
+                }
             }
             if (panel) {
                 StickerPanel(stickers, panelHeight, ink) { id ->
@@ -884,9 +1029,12 @@ internal fun ChatScreen(
                 }
             }
         }
-        if (!atBottom) {
+        if (voice.state == VoiceRecorder.State.Held) {
+            VoiceLock(voice, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 65.dp))
+        }
+        if (!atBottom && voice.state == VoiceRecorder.State.Idle) {
             Box(
-                Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 76.dp).size(44.dp),
+                Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 76.dp).size(44.dp).coveredByModal(chatCovered),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
@@ -999,6 +1147,12 @@ internal fun ChatScreen(
                                     draft = shown.bubble.text.orEmpty()
                                 },
                                 onDelete = { modal = Modal.Confirm(listOf(shown.bubble)) },
+                                exports = transfers.exports,
+                                onSave = { gallery -> attachments.saveAttachments(shown.bubble.files, gallery) },
+                                onSaveGraph = { graph, excel ->
+                                    modal = null
+                                    attachments.saveGraph(graph, excel)
+                                },
                                 onShowAnswer =
                                     shown.bubble.seq
                                         ?.takeIf { shown.bubble.question != null }
@@ -1065,6 +1219,59 @@ internal fun ChatScreen(
                 onAnswer(open.question, answer, open.editing)
             }
         }
+        AttachmentPicker(attach, onClose = { attach = false }) { picked, uris ->
+            clearReview()
+            source = picked
+            caption = draft
+            selectionJob =
+                scope.launch {
+                    reviewed = attachments.stageAttachments(uris)
+                }
+        }
+        source?.let { picked ->
+            AttachmentReview(
+                picked, reviewed, caption, { caption = it }, oneAtATime, !mayWrite || sendBlocked, ::mayAttach,
+                reply =
+                    replying?.let { note ->
+                        {
+                            NoteBar(
+                                stringResource(R.string.chat_replying_to, nameOf(note, me, people)),
+                                quoteLine(note),
+                                ink,
+                            ) { replying = null }
+                        }
+                    },
+                onMove = { from, to -> reviewed = reviewed?.toMutableList()?.apply { add(to, removeAt(from)) } },
+                onRemove = { index ->
+                    reviewed = reviewed?.toMutableList()?.apply { removeAt(index).path?.delete() }
+                    if (reviewed?.isEmpty() == true) clearReview()
+                },
+                onDescribe = { index, description ->
+                    reviewed =
+                        reviewed?.toMutableList()?.apply {
+                            val item = this[index]
+                            this[index] = item.copy(spec = item.spec?.copy(description = description.ifBlank { null }))
+                        }
+                },
+                onClose = ::clearReview,
+                onBack = {
+                    clearReview()
+                    attach = true
+                },
+                onSend = {
+                    val items = reviewed.orEmpty()
+                    val place = attachmentPlace.copy(reply = replying?.let(talk::replyPointer))
+                    val album = picked == AttachmentSource.Media && items.size > 1
+                    reviewed = null
+                    source = null
+                    attachments.sendAttachments(place, items, album, caption.trim().ifBlank { null })
+                    draft = ""
+                    replying = null
+                },
+            )
+        }
+        readingCaption?.let { CaptionReader(it) { readingCaption = null } }
+        media?.let { (item, index) -> AttachmentViewer(item, index, access) { media = null } }
         graphViewer?.let { picture ->
             if (talk.gone[picture.seq] == true) {
                 LaunchedEffect(picture.seq) { graphViewer = null }
@@ -1308,9 +1515,10 @@ private fun MessageRow(
     onTime: () -> Unit,
     onReply: () -> Unit,
     onJump: (Long) -> Unit,
-    onFile: (FileInfo) -> Unit,
+    attachments: AttachmentAccess,
     onGraph: suspend (Long, JsonObject, Boolean) -> Bitmap?,
     onViewGraph: (GraphPicture) -> Unit,
+    onReadCaption: (List<CaptionPart>) -> Unit,
     stickers: Stickers,
     chips: List<Chip>,
     onChip: (Chip) -> Unit,
@@ -1339,8 +1547,14 @@ private fun MessageRow(
             else -> Color.Transparent
         }
     val maxWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
+    val hasFiles = bubble.files.isNotEmpty() && !bubble.locked
+    val attachedWidth = if (hasFiles) attachmentBubbleWidth(bubble.files.first().kind) else null
+    val side = if (hasFiles) 0.dp else 10.dp
+    val bottom = if (hasFiles) 0.dp else 6.dp
     val fill =
-        if (bubble.mine) {
+        if (hasFiles && !dark && !mentioned) {
+            if (bubble.mine) Color(0xFFD6E2F4) else Color.White
+        } else if (bubble.mine) {
             tile
         } else if (mentioned) {
             // A message mentioning you is a tinted bubble, chosen by the author.
@@ -1350,13 +1564,28 @@ private fun MessageRow(
         } else {
             Color(0xFFF1F3F6)
         }
-    val onFill = if (bubble.mine) Color.White else ink.text
-    val quiet = if (bubble.mine) Color.White.copy(alpha = 0.66f) else ink.muted
+    val onFill = if (bubble.mine && (!hasFiles || dark)) Color.White else ink.text
+    val quiet =
+        if (hasFiles) {
+            if (!dark && bubble.mine) {
+                Color(0xFF315E9C)
+            } else if (bubble.mine) {
+                Color(0xFFC5D4E8)
+            } else if (dark) {
+                Color(0xFFA2B1C1)
+            } else {
+                ink.muted
+            }
+        } else if (bubble.mine) {
+            Color.White.copy(alpha = 0.66f)
+        } else {
+            ink.muted
+        }
     Box(
         Modifier
             .fillMaxWidth()
             .background(tint)
-            .padding(top = if (joined) 3.dp else 5.dp)
+            .padding(top = if (joined && !hasFiles) 3.dp else 5.dp)
             .pointerInput(bubble.key, selecting) {
                 detectTapGestures(
                     onTap = { if (selecting) onSelect() else onOpen() },
@@ -1424,11 +1653,59 @@ private fun MessageRow(
                 return@Row
             }
             val last = remember(bubble.key) { LastLine() }
+            val stamp: @Composable (Color) -> Unit = { tone ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (bubble.failed) {
+                        Text(
+                            stringResource(R.string.chat_not_sent),
+                            color = Color(0xFFFF8A8A),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else {
+                        val time = timeOf(bubble.at)
+                        val label =
+                            if (showDate) {
+                                "${DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(dayOf(bubble.at))} $time"
+                            } else {
+                                time
+                            }
+                        if (bubble.edited) {
+                            Text(stringResource(R.string.chat_edited), Modifier.padding(end = 4.dp), color = tone, fontSize = 11.sp)
+                        }
+                        Text(
+                            label,
+                            Modifier.clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !selecting && bubble.seq != null, role = Role.Button, onClick = onTime)
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                            color = tone,
+                            fontSize = 11.sp,
+                            lineHeight = if (hasFiles) 14.sp else TextUnit.Unspecified,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (bubble.mine) Ticks(bubble, type, me, marks, tone)
+                    }
+                }
+            }
             Layout(
                 modifier =
                     Modifier
-                        .widthIn(max = maxWidth)
-                        .clip(RoundedCornerShape(16.dp))
+                        .then(
+                            if (attachedWidth != null) {
+                                Modifier.width(
+                                    attachedWidth.coerceAtMost(maxWidth),
+                                )
+                            } else {
+                                Modifier.widthIn(max = maxWidth)
+                            },
+                        )
+                        .clip(
+                            if (hasFiles) {
+                                RoundedCornerShape(14.dp, 14.dp, if (bubble.mine) 5.dp else 14.dp, if (bubble.mine) 14.dp else 5.dp)
+                            } else {
+                                RoundedCornerShape(16.dp)
+                            },
+                        )
                         .background(fill)
                         .pointerInput(bubble.key, selecting) {
                             // Only the row's empty part opens the options, chosen by the author; the bubble's
@@ -1443,14 +1720,18 @@ private fun MessageRow(
                                 },
                                 onLongPress = { if (!selecting) onSelect() },
                             )
-                        }.padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 6.dp),
-                measurePolicy = floatTime(last),
+                        }.padding(horizontal = side).padding(top = if (hasFiles) 0.dp else 7.dp, bottom = bottom),
+                measurePolicy = floatTime(last, side, bottom),
                 content = {
                     if (name != null) {
                         Text(
                             name,
                             Modifier
-                                .padding(bottom = 2.dp)
+                                .padding(
+                                    start = if (hasFiles) 8.dp else 0.dp,
+                                    top = if (hasFiles) 5.dp else 0.dp,
+                                    bottom = 2.dp,
+                                )
                                 .then(
                                     if (onName != null && !selecting) {
                                         Modifier.clickable(
@@ -1469,57 +1750,64 @@ private fun MessageRow(
                         )
                     }
                     if (bubble.reply != null || bubble.replyLocal != null) {
-                        Quote(bubble, talk, me, people, bubble.mine, ink, onJump)
+                        Box(
+                            Modifier.padding(
+                                start = if (hasFiles) 8.dp else 0.dp,
+                                end = if (hasFiles) 8.dp else 0.dp,
+                                top = if (hasFiles) 5.dp else 0.dp,
+                            ),
+                        ) {
+                            Quote(bubble, talk, me, people, bubble.mine && (!hasFiles || dark), ink, onJump)
+                        }
                     }
                     val answerable = !bubble.mine && bubble.seq != null && talk.answerTo(bubble.seq, mine = true) == null
                     val open = if (bubble.locked) onOpen else ({})
                     Column(Modifier.layoutId(TEXT_ID)) {
-                        if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
-                            GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onCopy, onGraph, onViewGraph)
+                        if (hasFiles) {
+                            val sender = if (bubble.mine) stringResource(R.string.chat_you) else nameOf(bubble, me, people)
+                            AttachmentBubble(
+                                AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
+                                onFill,
+                                quiet,
+                                bubble.mine,
+                                selecting,
+                                attachments,
+                                onReadCaption,
+                                stamp,
+                            )
+                        } else if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
+                            GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onReadCaption, onGraph, onViewGraph)
                         } else {
                             CompositionLocalProvider(LocalLastLine provides last) {
                                 Content(
-                                    bubble, quiet, onFill, selecting, open, onSelect, onCopy, onFile, talk, answerable, onAnswer, onJump,
+                                    bubble,
+                                    quiet,
+                                    onFill,
+                                    selecting,
+                                    open,
+                                    onSelect,
+                                    onCopy,
+                                    talk,
+                                    answerable,
+                                    onAnswer,
+                                    onJump,
                                 )
                             }
                         }
                     }
-                    Row(
-                        Modifier.layoutId(TIME_ID),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (bubble.failed) {
-                            Text(
-                                stringResource(R.string.chat_not_sent),
-                                color = Color(0xFFFF8A8A),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        } else {
-                            val time = timeOf(bubble.at)
-                            val stamp =
-                                if (showDate) {
-                                    "${DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(dayOf(bubble.at))} $time"
-                                } else {
-                                    time
-                                }
-                            if (bubble.edited) {
-                                Text(stringResource(R.string.chat_edited), Modifier.padding(end = 4.dp), color = quiet, fontSize = 11.sp)
-                            }
-                            Text(
-                                stamp,
-                                Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(enabled = !selecting && bubble.seq != null, role = Role.Button, onClick = onTime)
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                                color = quiet,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            if (bubble.mine) Ticks(bubble, type, me, marks, quiet)
-                        }
+                    if (!hasFiles) {
+                        Box(Modifier.layoutId(TIME_ID)) { stamp(quiet) }
                     }
-                    Chips(chips, onBubble = true, mine = bubble.mine, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
+                    Chips(
+                        chips,
+                        onBubble = !hasFiles || dark,
+                        mine = bubble.mine,
+                        dark = dark,
+                        ink = ink,
+                        enabled = !selecting,
+                        onChip = onChip,
+                        modifier = if (hasFiles) Modifier.padding(start = 10.dp, end = 10.dp, bottom = 6.dp) else Modifier,
+                    )
                     if (activityFooter != null) {
                         ActivityFoot(activityFooter, bubble.mine, onFill, !selecting)
                     } else if (replies != null) {
@@ -1585,66 +1873,69 @@ private val LocalLastLine = staticCompositionLocalOf<LastLine?> { null }
  * `tmp/design/groups.html` draw it. The time always sits at the bubble's end, however wide a name over
  * the text makes the bubble.
  */
-private fun floatTime(last: LastLine) =
-    MeasurePolicy { measurables, constraints ->
-        val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
-        // The thread's foot runs past the bubble's padding to its edges and foot, as drawn.
-        val side = 10.dp.roundToPx()
-        val below = 6.dp.roundToPx()
-        val placeables = arrayOfNulls<Placeable>(measurables.size)
-        for ((index, measurable) in measurables.withIndex()) {
-            if (index != footAt) placeables[index] = measurable.measure(loose)
-        }
-        val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
-        val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
-        val time = placeables.getOrNull(timeAt)
-        val gap = 8.dp.roundToPx()
-        val line = if (textAt >= 0) last.width else null
-        val shares = time != null && line != null && line + gap + time.width <= constraints.maxWidth
-        var width = placeables.filterIndexed { index, _ -> index != timeAt }.maxOfOrNull { it?.width ?: 0 } ?: 0
-        if (time != null) width = maxOf(width, if (shares) line!! + gap + time.width else time.width)
-        if (footAt >= 0) width = maxOf(width, measurables[footAt].maxIntrinsicWidth(Constraints.Infinity) - 2 * side)
-        width = width.coerceIn(constraints.minWidth, constraints.maxWidth)
-        if (footAt >= 0) placeables[footAt] = measurables[footAt].measure(Constraints.fixedWidth(width + 2 * side))
-        val tops = IntArray(placeables.size)
-        var y = 0
-        for ((index, placeable) in placeables.withIndex()) {
-            placeable ?: continue
-            when (index) {
-                timeAt ->
-                    if (shares) {
-                        // Level with the last line's foot, a little lower as drawn.
-                        val low = 3.dp.roundToPx()
-                        tops[index] = y - placeable.height + low
-                        y += low
-                    } else {
-                        tops[index] = y + 2.dp.roundToPx()
-                        y = tops[index] + placeable.height
-                    }
-                footAt -> {
-                    tops[index] = y + 7.dp.roundToPx()
-                    y = tops[index] + placeable.height - below
+private fun floatTime(
+    last: LastLine,
+    sidePadding: Dp,
+    bottomPadding: Dp,
+) = MeasurePolicy { measurables, constraints ->
+    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+    val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
+    // The thread's foot runs past the bubble's padding to its edges and foot, as drawn.
+    val side = sidePadding.roundToPx()
+    val below = bottomPadding.roundToPx()
+    val placeables = arrayOfNulls<Placeable>(measurables.size)
+    for ((index, measurable) in measurables.withIndex()) {
+        if (index != footAt) placeables[index] = measurable.measure(loose)
+    }
+    val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
+    val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
+    val time = placeables.getOrNull(timeAt)
+    val gap = 8.dp.roundToPx()
+    val line = if (textAt >= 0) last.width else null
+    val shares = time != null && line != null && line + gap + time.width <= constraints.maxWidth
+    var width = placeables.filterIndexed { index, _ -> index != timeAt }.maxOfOrNull { it?.width ?: 0 } ?: 0
+    if (time != null) width = maxOf(width, if (shares) line!! + gap + time.width else time.width)
+    if (footAt >= 0) width = maxOf(width, measurables[footAt].maxIntrinsicWidth(Constraints.Infinity) - 2 * side)
+    width = width.coerceIn(constraints.minWidth, constraints.maxWidth)
+    if (footAt >= 0) placeables[footAt] = measurables[footAt].measure(Constraints.fixedWidth(width + 2 * side))
+    val tops = IntArray(placeables.size)
+    var y = 0
+    for ((index, placeable) in placeables.withIndex()) {
+        placeable ?: continue
+        when (index) {
+            timeAt ->
+                if (shares) {
+                    // Level with the last line's foot, a little lower as drawn.
+                    val low = 3.dp.roundToPx()
+                    tops[index] = y - placeable.height + low
+                    y += low
+                } else {
+                    tops[index] = y + 2.dp.roundToPx()
+                    y = tops[index] + placeable.height
                 }
-                else -> {
-                    tops[index] = y
-                    y += placeable.height
-                }
+            footAt -> {
+                tops[index] = y + 7.dp.roundToPx()
+                y = tops[index] + placeable.height - below
             }
-        }
-        layout(width, y.coerceIn(constraints.minHeight, constraints.maxHeight)) {
-            for ((index, placeable) in placeables.withIndex()) {
-                placeable ?: continue
-                val x =
-                    when (index) {
-                        timeAt -> width - placeable.width
-                        footAt -> -side
-                        else -> 0
-                    }
-                placeable.placeRelative(x, tops[index])
+            else -> {
+                tops[index] = y
+                y += placeable.height
             }
         }
     }
+    layout(width, y.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+        for ((index, placeable) in placeables.withIndex()) {
+            placeable ?: continue
+            val x =
+                when (index) {
+                    timeAt -> width - placeable.width
+                    footAt -> -side
+                    else -> 0
+                }
+            placeable.placeRelative(x, tops[index])
+        }
+    }
+}
 
 @Composable
 private fun Ticks(
@@ -1782,6 +2073,7 @@ private data class GraphPicture(
     val seq: Long,
     val image: Bitmap,
     val title: String,
+    val caption: String?,
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1793,7 +2085,7 @@ private fun GraphContent(
     onFill: Color,
     selecting: Boolean,
     onSelect: () -> Unit,
-    onCopy: (String) -> Unit,
+    onReadCaption: (List<CaptionPart>) -> Unit,
     onGraph: suspend (Long, JsonObject, Boolean) -> Bitmap?,
     onView: (GraphPicture) -> Unit,
 ) {
@@ -1832,7 +2124,7 @@ private fun GraphContent(
                     role = Role.Button,
                     onClickLabel = if (selecting) null else open,
                     onLongClick = if (selecting) null else onSelect,
-                    onClick = { if (selecting) onSelect() else onView(GraphPicture(seq, picture, label)) },
+                    onClick = { if (selecting) onSelect() else onView(GraphPicture(seq, picture, label, bubble.text)) },
                 ),
                 contentScale = ContentScale.Fit,
             )
@@ -1855,9 +2147,13 @@ private fun GraphContent(
         }
     }
     bubble.text?.takeIf { it.isNotEmpty() }?.let { caption ->
-        Box(Modifier.padding(top = 6.dp)) {
-            CopyText(caption, bubble.mentions, onFill, selecting, {}, onSelect, onCopy)
-        }
+        CaptionPreview(
+            listOf(CaptionPart(caption)),
+            onFill,
+            onReadCaption.takeUnless { selecting },
+            Modifier.fillMaxWidth().padding(top = 6.dp),
+            link = if (bubble.mine || dark) Color(0xFFC5D4E8) else Color(0xFF315E9C),
+        )
     }
 }
 
@@ -1871,24 +2167,10 @@ private fun GraphViewer(
     val image = remember(bitmap) { bitmap.asImageBitmap() }
     var scale by remember(bitmap) { mutableFloatStateOf(1f) }
     var offset by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    var reading by remember { mutableStateOf<List<CaptionPart>?>(null) }
     val background = Color(0xFF090B0F)
-    Dialog(
-        onDismissRequest = onBack,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        val view = LocalView.current
-        val window = (view.parent as DialogWindowProvider).window
-        SideEffect {
-            val bars = WindowCompat.getInsetsController(window, view)
-            bars.isAppearanceLightStatusBars = false
-            bars.isAppearanceLightNavigationBars = false
-        }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .background(background)
-                .windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars)),
-        ) {
+    ViewerSurface(background, onBack) {
+        Column(Modifier.fillMaxSize().coveredByModal(reading != null)) {
             Row(Modifier.height(56.dp).padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(stringResource(R.string.back), onBack, 48.dp) { BackMark(Color.White, rtl) }
                 Text(
@@ -1937,8 +2219,14 @@ private fun GraphViewer(
                         },
                     contentScale = ContentScale.Fit,
                 )
+                picture.caption?.takeIf { it.isNotBlank() }?.let { caption ->
+                    Box(Modifier.align(Alignment.BottomCenter)) {
+                        ViewerCaption(listOf(CaptionPart(caption)), background, darkOverlay = true) { reading = it }
+                    }
+                }
             }
         }
+        reading?.let { CaptionReader(it) { reading = null } }
     }
 }
 
@@ -1951,7 +2239,6 @@ private fun Content(
     onOpen: () -> Unit,
     onSelect: () -> Unit,
     onCopy: (String) -> Unit,
-    onFile: (FileInfo) -> Unit,
     talk: Talk,
     answerable: Boolean,
     onAnswer: () -> Unit,
@@ -2023,16 +2310,6 @@ private fun Content(
             }
         }
         else -> {
-            for (file in bubble.files) {
-                Text(
-                    "${file.name} · ${sizeOf(file.size)}",
-                    Modifier.padding(bottom = 3.dp).clickable(enabled = !selecting) { onFile(file) },
-                    color = onFill,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textDecoration = TextDecoration.Underline,
-                )
-            }
             val text = bubble.text
             if (!text.isNullOrEmpty()) CopyText(text, bubble.mentions, onFill, selecting, onOpen, onSelect, onCopy)
         }
@@ -2147,41 +2424,56 @@ private fun Composer(
     onPanel: () -> Unit,
     onFocused: () -> Unit,
     ink: Ink,
+    onAttach: (() -> Unit)?,
+    mic: VoiceRecorder?,
+    onVoice: () -> Unit,
     onSend: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
+    val held = mic?.state == VoiceRecorder.State.Held
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val shape = RoundedCornerShape(26.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 5.dp).heightIn(min = 50.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        if (onAttach != null && !held) {
+            IconButton(stringResource(R.string.attachment_attach), onAttach, 44.dp) {
+                Glyph(AttachmentGlyphs.clip, ink.muted, 21.dp)
+            }
+        }
         Row(
-            Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .background(ink.field, RoundedCornerShape(24.dp))
-                .border(1.dp, ink.line, RoundedCornerShape(24.dp))
-                .padding(start = 4.dp, end = 4.dp),
+            Modifier.weight(1f).heightIn(min = if (held) 50.dp else 48.dp)
+                .background(ink.field, shape).border(1.dp, ink.line, shape).padding(end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(
-                stringResource(if (panel) R.string.chat_keyboard else R.string.chat_stickers),
-                onPanel,
-            ) { if (panel) KeysMark(ink.muted) else SmileMark(ink.muted) }
-            BasicTextField(
-                value = draft,
-                onValueChange = onDraft,
-                modifier =
-                    Modifier
-                        .weight(1f)
-                        .padding(vertical = 10.dp)
-                        .focusRequester(focus)
-                        .onFocusChanged { if (it.isFocused) onFocused() },
-                textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
-                cursorBrush = SolidColor(accent),
-                maxLines = 5,
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = true),
-                decorationBox = { inner ->
-                    if (draft.isEmpty()) Text(hint, color = ink.muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    inner()
-                },
-            )
+            if (held && mic != null) {
+                HeldVoice(mic, Modifier.weight(1f).padding(start = 2.dp))
+            } else {
+                IconButton(
+                    stringResource(if (panel) R.string.chat_keyboard else R.string.chat_stickers),
+                    onPanel,
+                ) { if (panel) KeysMark(ink.muted) else SmileMark(ink.muted) }
+                BasicTextField(
+                    value = draft,
+                    onValueChange = onDraft,
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .padding(vertical = 10.dp)
+                            .focusRequester(focus)
+                            .onFocusChanged { if (it.isFocused) onFocused() },
+                    textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
+                    cursorBrush = SolidColor(accent),
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = true),
+                    decorationBox = { inner ->
+                        if (draft.isEmpty()) Text(hint, color = ink.muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        inner()
+                    },
+                )
+            }
             if (removeCount > 0) {
                 Box(
                     Modifier.padding(end = 8.dp).size(28.dp).clip(CircleShape).border(1.5.dp, RED, CircleShape),
@@ -2190,20 +2482,20 @@ private fun Composer(
                     Text(removeCount.toString(), color = RED, fontSize = 13.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 }
                 Box(
-                    Modifier.padding(end = 2.dp).size(40.dp).clip(CircleShape).background(RED)
-                        .clickable(role = Role.Button, onClick = onRemove),
+                    Modifier.size(44.dp).clip(CircleShape).background(RED).clickable(role = Role.Button, onClick = onRemove),
                     contentAlignment = Alignment.Center,
                 ) { TrashMark(Color.White) }
+            } else if (mic != null) {
+                AttachmentMic(mic, !blocked, onVoice, Modifier.size(44.dp).clip(CircleShape))
             } else {
                 Box(
-                    Modifier
-                        .padding(end = 2.dp)
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(accent.copy(alpha = if (draft.isBlank() || blocked) 0.45f else 1f))
+                    Modifier.size(44.dp).clip(CircleShape)
+                        .background(accent.copy(alpha = if (draft.isBlank() || blocked) 0.48f else 1f))
                         .clickable(enabled = !blocked, role = Role.Button, onClick = onSend),
                     contentAlignment = Alignment.Center,
-                ) { SendMark(Color.White) }
+                ) {
+                    Box(Modifier.graphicsLayer { scaleX = if (rtl) -1f else 1f }) { SendMark(Color.White) }
+                }
             }
         }
     }
@@ -2219,21 +2511,19 @@ private fun Overlay(
 ) {
     val scrim = remember { MutableInteractionSource() }
     Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.42f))
-            .clickable(scrim, null, onClick = onDismiss)
-            .padding(horizontal = 22.dp, vertical = 16.dp),
+        Modifier.fillMaxSize().modalSurfaceInput(),
         contentAlignment = Alignment.Center,
     ) {
-        val block = remember { MutableInteractionSource() }
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(
+            Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f)).clickable(scrim, null, onClick = onDismiss),
+        )
+        Column(Modifier.padding(horizontal = 22.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(
                 Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(if (dark) Color(0xFF1E2833) else Color.White)
-                    .clickable(block, null) {},
+                    .modalSurfaceInput(),
             ) { content() }
             if (below != null) {
                 Box(
@@ -2241,7 +2531,7 @@ private fun Overlay(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(22.dp))
                         .background(if (dark) Color(0xFF1E2833) else Color.White)
-                        .clickable(block, null) {},
+                        .modalSurfaceInput(),
                 ) { below() }
             }
         }
@@ -2273,15 +2563,43 @@ private fun OptionRow(
     label: String,
     color: Color,
     onClick: () -> Unit,
+    enabled: Boolean = true,
+    progress: Int? = null,
     mark: @Composable () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().height(50.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 18.dp),
+        Modifier.fillMaxWidth().height(
+            50.dp,
+        ).clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        mark()
-        Text(label, color = color, fontSize = 16.sp)
+        val opacity = if (enabled || progress != null) 1f else .48f
+        Box(Modifier.alpha(opacity)) {
+            if (progress == null) mark() else AttachmentProgress(progress, 20.dp, color)
+        }
+        Text(label, color = color.copy(alpha = opacity), fontSize = 16.sp)
+    }
+}
+
+@Composable
+private fun AttachmentExportOption(
+    label: Int,
+    glyph: List<String>,
+    color: Color,
+    export: AttachmentExportProgress?,
+    enabled: Boolean,
+    onSave: () -> Unit,
+) {
+    val failed = export?.failed == true
+    OptionRow(
+        stringResource(if (failed) R.string.attachment_export_failed else label),
+        color,
+        onSave,
+        enabled,
+        progress = export?.takeUnless { it.failed }?.percent,
+    ) {
+        Glyph(if (failed) AttachmentGlyphs.retry else glyph, color, 20.dp)
     }
 }
 
@@ -2299,8 +2617,15 @@ private fun OptionsModal(
     mayReply: Boolean = true,
     onThread: (() -> Unit)? = null,
     onRemoveOthers: (() -> Unit)? = null,
+    exports: List<AttachmentExportProgress>,
+    onSave: (Boolean) -> Unit,
+    onSaveGraph: (JsonObject, Boolean) -> Unit,
 ) {
     QuoteBox(quoteLine(bubble), ink)
+    val files = bubble.files
+    val graph = bubble.graph
+    val export = exports.sortedBy { it.failed }.firstOrNull { it.files == files.map(FileInfo::id) }
+    val exporting = export != null && !export.failed
     Column(Modifier.padding(top = 4.dp, bottom = 6.dp)) {
         if (mayReply) OptionRow(stringResource(R.string.chat_reply), ink.text, onReply) { ReplyMark(ink.text) }
         if (onThread != null) {
@@ -2314,6 +2639,32 @@ private fun OptionsModal(
         }
         if ((bubble.kind == CONTENT_TEXT || bubble.kind == CONTENT_ACTIVITY) && !bubble.text.isNullOrEmpty()) {
             OptionRow(stringResource(R.string.chat_copy), ink.text, onCopy) { CopyMark(ink.text) }
+        }
+        if (files.isNotEmpty() && !bubble.locked && !bubble.failed) {
+            AttachmentExportOption(
+                R.string.attachment_download,
+                AttachmentGlyphs.download,
+                ink.text,
+                export?.takeUnless { it.gallery },
+                !exporting,
+            ) { onSave(false) }
+            if (files.all { it.kind == 3 || it.kind == 5 }) {
+                AttachmentExportOption(
+                    R.string.attachment_gallery,
+                    AttachmentGlyphs.photo,
+                    ink.text,
+                    export?.takeIf { it.gallery },
+                    !exporting,
+                ) { onSave(true) }
+            }
+        }
+        if (graph != null && graph.graphCsv != null && !bubble.locked && !bubble.failed) {
+            OptionRow(stringResource(R.string.graph_download_csv), ink.text, { onSaveGraph(graph, false) }) {
+                Glyph(AttachmentGlyphs.download, ink.text, 20.dp)
+            }
+            OptionRow(stringResource(R.string.graph_download_excel), ink.text, { onSaveGraph(graph, true) }) {
+                Glyph(AttachmentGlyphs.download, ink.text, 20.dp)
+            }
         }
         if (bubble.mine && bubble.line == null) {
             if (bubble.kind == CONTENT_TEXT && !bubble.text.isNullOrEmpty()) {
@@ -2554,13 +2905,6 @@ private fun dateOf(at: Long): String {
     }
 }
 
-private fun sizeOf(bytes: Long): String =
-    when {
-        bytes >= 1 shl 20 -> String.format(java.util.Locale.ROOT, "%.1f MB", bytes / 1048576.0)
-        bytes >= 1 shl 10 -> String.format(java.util.Locale.ROOT, "%.1f KB", bytes / 1024.0)
-        else -> "$bytes B"
-    }
-
 // ---------------------------------------------------------------------------------------------
 // Marks, drawn so they need no icon pack
 // ---------------------------------------------------------------------------------------------
@@ -2630,7 +2974,7 @@ private fun PencilMark(color: Color) {
 }
 
 @Composable
-private fun TrashMark(color: Color) {
+internal fun TrashMark(color: Color) {
     Canvas(Modifier.size(20.dp)) {
         val unit = size.width / 24f
         val stroke = stroke24(unit)
@@ -2653,7 +2997,7 @@ private fun TrashMark(color: Color) {
 }
 
 @Composable
-private fun SendMark(color: Color) {
+internal fun SendMark(color: Color) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Canvas(Modifier.size(20.dp)) {
         val unit = size.width / 24f
@@ -3351,10 +3695,11 @@ private fun Chips(
     ink: Ink,
     enabled: Boolean,
     onChip: (Chip) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     if (list.isEmpty()) return
     FlowRow(
-        Modifier.padding(top = 6.dp, bottom = 2.dp),
+        modifier.padding(top = 6.dp, bottom = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {

@@ -26,9 +26,9 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 | `src/chat.rs` | 1800 | 1632 | 90.67% |
 | `src/file.rs` | 219 | 197 | 89.95% |
 | `src/main.rs` | 542 | 517 | 95.39% |
-| `src/moq.rs` | 345 | 278 | 80.58% |
+| `src/moq.rs` | 345 | 280 | 81.16% |
 | `src/storage/sqlite.rs` | 4612 | 4147 | 89.92% |
-| **Total** | **13257** | **11943** | **90.09%** |
+| **Total** | **13257** | **11945** | **90.10%** |
 <!-- coverage:end -->
 
 The tool is `cargo install cargo-llvm-cov`, plus

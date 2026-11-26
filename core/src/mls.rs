@@ -2022,6 +2022,30 @@ impl Device {
         seal_under(profile_key, &presence_text_data(account), text.as_bytes())
     }
 
+    /// A local transfer's checkpoint. The device and direction keep it in its own context.
+    pub(crate) fn attachment_checkpoint(
+        &self,
+        upload: bool,
+        handle: u64,
+        bytes: &[u8],
+        opening: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        let account = self.record.account;
+        let Some(profile_key) = self.profile_keys.get(&account) else {
+            return Err(MlsError::NoProfileKey { account });
+        };
+        let mut data = b"keryx v1 attachment checkpoint".to_vec();
+        data.extend_from_slice(account.bytes());
+        data.extend_from_slice(self.record.device.bytes());
+        data.push(u8::from(upload));
+        data.extend_from_slice(&handle.to_be_bytes());
+        if opening {
+            open_under(profile_key, &data, bytes)
+        } else {
+            seal_under(profile_key, &data, bytes).map(Zeroizing::new)
+        }
+    }
+
     /// Another account's presence text, with its profile key, which sharing a chat gave.
     pub fn open_presence_text(
         &self,

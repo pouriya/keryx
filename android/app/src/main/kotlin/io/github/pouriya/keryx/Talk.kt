@@ -345,6 +345,11 @@ internal class Talk {
 
     private fun seqOf(pointer: Pointer?): Long? = pointer?.seq ?: pointer?.local?.let { resolved[it] }
 
+    fun replyPointer(bubble: Bubble): Pointer {
+        val seq = bubble.seq ?: bubble.local?.let { resolved[it] }
+        return if (seq == null) Pointer(local = bubble.local) else Pointer(seq = seq)
+    }
+
     fun pending(event: Event.Pending) {
         if (event.chat != chat) return
         if (event.kind == KIND_EDIT || event.kind == KIND_DELETE) {

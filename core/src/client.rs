@@ -42,11 +42,11 @@ use crate::protocol::{
     ChatProfileBody, ChatProfileItem, ChatProfilePlain, ChatReply, ChatRole, ChatType, ClaimBody,
     ClientFrame, CommitAction, ContentKind, CountReply, CreateAgentBody, CreateChatBody,
     CreateFileBody, CreatedAgentReply, DeviceProof, DeviceReply, DevicesReply, DraftBody,
-    DraftItem, EmptyReply, FeaturesReply, FileReply, FindableBody, FindableItem, FolderItem,
-    FolderSuggestion, FoundChat, GroupInfoReply, Header, InvitationItem, InvitationPlain,
-    InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply, KeyPackagesBody, Kind,
-    KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem, MemberItem,
-    MessageFrame, NamesBody, PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem,
+    DraftItem, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody, FindableItem,
+    FolderItem, FolderSuggestion, FoundChat, GroupInfoReply, Header, InvitationItem,
+    InvitationPlain, InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply,
+    KeyPackagesBody, Kind, KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem,
+    MemberItem, MessageFrame, NamesBody, PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem,
     ProfileKeyShare, ProfileLink, ProfilePhoto, ProfileReply, PutProfileBody, Question,
     RefusedReply, RegisterBody, RegisterDeviceBody, RequestItem, RequestListReply, RequestState,
     SelfChatReply, SendFrame, ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile,
@@ -164,6 +164,7 @@ pub struct PhotoInput {
 /// them chunk by chunk. `kind` is voice, image, music, video, doc or file, and `size` its real size.
 /// Music is an MP3 only, whose type is `audio/mpeg`: its `title`, `artist` and `duration` in
 /// milliseconds come from its tags, and its cover goes as `thumbnail`, with `width` and `height`.
+/// Voice can carry its duration in milliseconds and a waveform of 64 amplitude samples.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileSpec {
@@ -188,6 +189,8 @@ pub struct FileSpec {
     pub artist: Option<String>,
     #[serde(default)]
     pub duration: Option<u64>,
+    #[serde(default)]
+    pub waveform: Option<Vec<u8>>,
 }
 
 /// One of this account's settings, opened: its name and its JSON value. Every value is sealed under
@@ -464,10 +467,44 @@ pub enum Command {
         #[serde(default)]
         reply: Option<Pointer>,
     },
+    /// Like `SendFiles`, with platform-owned staged bytes and durable checkpoints.
+    SendFilesRetained {
+        chat: Ulid,
+        files: Vec<FileSpec>,
+        #[serde(default)]
+        text: Option<Secret>,
+        #[serde(default)]
+        topic: Option<Ulid>,
+        #[serde(default)]
+        thread: Option<u64>,
+        #[serde(default)]
+        reply: Option<Pointer>,
+    },
+    /// Resume after the platform checked its synced archive for the uploaded file IDs.
+    ResumeUpload {
+        handle: u64,
+        checkpoint: Bytes,
+    },
+    /// Tests a page of archive rows for an already-sent attachment without changing the timeline.
+    MatchFiles {
+        handle: u64,
+        chat: Ulid,
+        files: Vec<Ulid>,
+        rows: Vec<MessageFrame>,
+    },
     /// Fetches a file into the platform's `handle`, chunk by chunk, each opened here.
     Download {
         file: FileInfo,
         handle: u64,
+    },
+    DownloadRetained {
+        file: FileInfo,
+        handle: u64,
+    },
+    ResumeDownload {
+        handle: u64,
+        checkpoint: Bytes,
+        done: u64,
     },
     /// A file message's edit holds the files it keeps in `files`, and names those it drops in
     /// `remove`.
@@ -997,6 +1034,18 @@ pub enum Input {
         #[cfg_attr(feature = "wasm", tsify(type = "Uint8Array"))]
         bytes: Vec<u8>,
     },
+    /// A retained download advances only after its bytes and progress are safe on disk.
+    ChunkWritten {
+        handle: u64,
+        n: u64,
+        saved: bool,
+    },
+    /// Answers `SaveTransfer` before the transfer takes another network step.
+    TransferSaved {
+        id: u64,
+        upload: bool,
+        saved: bool,
+    },
     /// [`Output::GetChunk`]'s reply: its status, 0 when nothing answered, and its raw bytes.
     Fetched {
         id: u64,
@@ -1114,6 +1163,13 @@ pub enum Output {
         #[serde(with = "serde_bytes")]
         #[cfg_attr(feature = "wasm", tsify(type = "Uint8Array"))]
         bytes: Vec<u8>,
+    },
+    SaveTransfer {
+        id: u64,
+        handle: u64,
+        upload: bool,
+        checkpoint: Bytes,
+        files: Vec<Ulid>,
     },
     /// Connect to a call's MoQ over a WebSocket at `path`, publish as this device and read the
     /// others. The key and the members' MLS indexes are for the Rust that seals and opens frames,
@@ -1616,6 +1672,11 @@ pub enum Event {
     Downloaded {
         handle: u64,
     },
+    FilesMatched {
+        handle: u64,
+        seq: Option<u64>,
+    },
+    ArchiveSynced,
     /// An upload or download stopped for good. An upload's message is not sent.
     TransferFailed {
         handle: u64,
@@ -2127,6 +2188,9 @@ enum Asked {
     CreateFile {
         upload: u64,
     },
+    UploadStatus {
+        upload: u64,
+    },
     PutChunk {
         upload: u64,
         n: u64,
@@ -2215,6 +2279,7 @@ struct ActiveCall {
 }
 
 /// A file message's files going up, one at a time, before the message joins the queue.
+#[derive(Serialize, Deserialize)]
 struct Upload {
     chat: Ulid,
     content_kind: ContentKind,
@@ -2226,12 +2291,16 @@ struct Upload {
     reply: Option<Pointer>,
     topic: Option<Ulid>,
     thread_seq: Option<u64>,
+    #[serde(skip)]
+    retained: bool,
+    #[serde(default)]
+    ready: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct UpFile {
     handle: u64,
     info: FileInfo,
-    key: zeroize::Zeroizing<[u8; 16]>,
     /// The next chunk to read and put.
     next: u64,
 }
@@ -2239,6 +2308,8 @@ struct UpFile {
 /// A file coming down into the platform's handle.
 struct Download {
     info: FileInfo,
+    retained: bool,
+    next: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -3277,6 +3348,31 @@ impl Client {
             Input::Reply { id, status, body } => self.replied(id, status, &body),
             Input::Timer => self.timer(),
             Input::ChunkRead { handle, n, bytes } => self.chunk_read(handle, n, bytes),
+            Input::ChunkWritten { handle, n, saved } => {
+                if !saved {
+                    self.download_failed(handle, "write_failed");
+                } else if self
+                    .downloads
+                    .get(&handle)
+                    .is_some_and(|file| file.next == n)
+                {
+                    self.chunk_written(handle, n);
+                }
+            }
+            Input::TransferSaved { id, upload, saved } => {
+                if upload {
+                    match self.uploads.get(&id) {
+                        Some(_) if !saved => self.upload_stopped(id, "save_failed"),
+                        Some(going) if going.current == going.files.len() => self.send_uploaded(id),
+                        Some(_) => self.read_next(id),
+                        None => {}
+                    }
+                } else if saved {
+                    self.fetch(id, 0);
+                } else {
+                    self.download_failed(id, "save_failed");
+                }
+            }
             Input::Fetched { id, status, bytes } => self.fetched(id, status, &bytes),
             Input::CallEvent { event } => self.call_row(event, true),
             Input::RowsSaved { id } => self.rows_saved(id),
@@ -3851,8 +3947,69 @@ impl Client {
                 topic,
                 thread,
                 reply,
-            } => self.send_files(chat, files, text, reply, (topic, thread)),
-            Command::Download { file, handle } => self.download(file, handle),
+            } => self.send_files(chat, files, text, reply, (topic, thread), false),
+            Command::SendFilesRetained {
+                chat,
+                files,
+                text,
+                topic,
+                thread,
+                reply,
+            } => {
+                self.send_files(chat, files, text, reply, (topic, thread), true);
+            }
+            Command::ResumeUpload { handle, checkpoint } => {
+                self.resume_upload(handle, &checkpoint.0)
+            }
+            Command::MatchFiles {
+                handle,
+                chat,
+                files,
+                rows,
+            } => {
+                let seq = rows.iter().find_map(|row| {
+                    if row.chat != chat || row.kind != Some(Kind::Content) || files.is_empty() {
+                        return None;
+                    }
+                    let opened = self.open_copy(row)?;
+                    if opened.mine
+                        && opened
+                            .files
+                            .iter()
+                            .map(|file| file.id)
+                            .eq(files.iter().copied())
+                    {
+                        Some(row.seq)
+                    } else {
+                        None
+                    }
+                });
+                self.event(Event::FilesMatched { handle, seq });
+            }
+            Command::Download { file, handle } => self.download(file, handle, false, 0),
+            Command::DownloadRetained { file, handle } => self.download(file, handle, true, 0),
+            Command::ResumeDownload {
+                handle,
+                checkpoint,
+                done,
+            } => {
+                let reopened = self
+                    .device
+                    .as_ref()
+                    .and_then(|device| {
+                        device
+                            .attachment_checkpoint(false, handle, &checkpoint.0, true)
+                            .ok()
+                    })
+                    .and_then(|bytes| serde_json::from_slice::<FileInfo>(&bytes).ok());
+                match reopened {
+                    Some(file) if done < file.chunks => self.download(file, handle, true, done),
+                    _ => self.event(Event::TransferFailed {
+                        handle,
+                        code: "bad_checkpoint".to_string(),
+                    }),
+                }
+            }
             Command::Edit {
                 chat,
                 target,
@@ -5326,6 +5483,7 @@ impl Client {
         text: Option<Secret>,
         reply: Option<Pointer>,
         place: (Option<Ulid>, Option<u64>),
+        retained: bool,
     ) {
         if self.device.is_none() {
             return self.error("no_device", "This client has no device");
@@ -5378,6 +5536,7 @@ impl Client {
                 None => None,
             };
             let music = spec.kind == ContentKind::Music;
+            let voice = spec.kind == ContentKind::Voice;
             files.push(UpFile {
                 handle: spec.handle,
                 info: FileInfo {
@@ -5394,9 +5553,11 @@ impl Client {
                     description: spec.description,
                     title: spec.title.filter(|_| music),
                     artist: spec.artist.filter(|_| music),
-                    duration: spec.duration.filter(|_| music),
+                    duration: spec.duration.filter(|_| music || voice),
+                    waveform: spec
+                        .waveform
+                        .filter(|samples| voice && samples.len() == file::VOICE_SAMPLES),
                 },
-                key,
                 next: 0,
             });
         }
@@ -5413,19 +5574,55 @@ impl Client {
                 reply,
                 topic: place.0,
                 thread_seq: place.1,
+                retained,
+                ready: false,
             },
         );
-        self.create_file(upload);
+        self.continue_upload(upload);
     }
 
-    /// Asks the server for the current file's id.
-    fn create_file(&mut self, upload: u64) {
+    fn resume_upload(&mut self, handle: u64, checkpoint: &[u8]) {
+        let reopened = self
+            .device
+            .as_ref()
+            .and_then(|device| {
+                device
+                    .attachment_checkpoint(true, handle, checkpoint, true)
+                    .ok()
+            })
+            .and_then(|bytes| serde_json::from_slice::<Upload>(&bytes).ok());
+        let Some(mut going) = reopened.filter(|going| {
+            going
+                .files
+                .first()
+                .is_some_and(|file| file.handle == handle)
+        }) else {
+            return self.event(Event::TransferFailed {
+                handle,
+                code: "bad_checkpoint".to_string(),
+            });
+        };
+        going.retained = true;
+        // Check every retained ID again, including earlier files of an album that may have expired.
+        going.current = 0;
+        let upload = self.next_upload;
+        self.next_upload += 1;
+        self.uploads.insert(upload, going);
+        self.continue_upload(upload);
+    }
+
+    /// Checks a saved ID with the server or asks for a new ID for this file.
+    fn continue_upload(&mut self, upload: u64) {
         let Some(going) = self.uploads.get(&upload) else {
             return;
         };
         let Some(current) = going.files.get(going.current) else {
             return;
         };
+        if current.info.id.bytes() != &[0; 16] {
+            let path = format!("/api/v1/files/{}", current.info.id);
+            return self.get(path, Asked::UploadStatus { upload });
+        }
         let body = CreateFileBody {
             kind: current.info.kind,
             size: file::sealed_size(current.info.size),
@@ -5450,7 +5647,47 @@ impl Client {
             done: 0,
             total,
         });
-        self.read_next(upload);
+        if self
+            .uploads
+            .get(&upload)
+            .is_some_and(|going| going.retained)
+        {
+            self.checkpoint_upload(upload);
+        } else {
+            self.read_next(upload);
+        }
+    }
+
+    fn checkpoint_upload(&mut self, upload: u64) {
+        let Some(going) = self.uploads.get(&upload) else {
+            return;
+        };
+        let Some(first) = going.files.first() else {
+            return;
+        };
+        let handle = first.handle;
+        let sealed = serde_json::to_vec(going).ok().and_then(|bytes| {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            self.device
+                .as_ref()?
+                .attachment_checkpoint(true, handle, &bytes, false)
+                .ok()
+        });
+        let Some(sealed) = sealed else {
+            return self.upload_stopped(upload, "save_failed");
+        };
+        self.out.push(Output::SaveTransfer {
+            id: upload,
+            handle,
+            upload: true,
+            checkpoint: Bytes(sealed.to_vec()),
+            files: going
+                .files
+                .iter()
+                .map(|file| file.info.id)
+                .filter(|id| id.bytes() != &[0; 16])
+                .collect(),
+        });
     }
 
     /// Asks the platform for the current file's next chunk.
@@ -5495,7 +5732,7 @@ impl Client {
             return self.upload_stopped(upload, "read_failed");
         }
         let last = n + 1 == current.info.chunks;
-        let sealed = match file::seal_chunk(current.key.as_ref(), n, last, &bytes) {
+        let sealed = match file::seal_chunk(&current.info.key.0, n, last, &bytes) {
             Ok(sealed) => sealed,
             Err(_) => return self.upload_stopped(upload, "seal_failed"),
         };
@@ -5520,6 +5757,16 @@ impl Client {
             return;
         };
         current.next = n + 1;
+        self.upload_progress(upload);
+    }
+
+    fn upload_progress(&mut self, upload: u64) {
+        let Some(going) = self.uploads.get_mut(&upload) else {
+            return;
+        };
+        let Some(current) = going.files.get(going.current) else {
+            return;
+        };
         let (handle, total, done) = (current.handle, current.info.chunks, current.next);
         if done < total {
             self.event(Event::Progress {
@@ -5537,8 +5784,19 @@ impl Client {
             total,
         });
         if more {
-            return self.create_file(upload);
+            return self.continue_upload(upload);
         }
+        if let Some(going) = self.uploads.get_mut(&upload)
+            && going.retained
+            && !going.ready
+        {
+            going.ready = true;
+            return self.checkpoint_upload(upload);
+        }
+        self.send_uploaded(upload);
+    }
+
+    fn send_uploaded(&mut self, upload: u64) {
         let Some(going) = self.uploads.remove(&upload) else {
             return;
         };
@@ -5576,15 +5834,50 @@ impl Client {
         }
     }
 
-    fn download(&mut self, info: FileInfo, handle: u64) {
+    fn download(&mut self, info: FileInfo, handle: u64, retained: bool, done: u64) {
         let total = info.chunks;
-        self.downloads.insert(handle, Download { info });
+        let checkpoint = if retained && done == 0 {
+            let sealed = serde_json::to_vec(&info).ok().and_then(|bytes| {
+                let bytes = zeroize::Zeroizing::new(bytes);
+                self.device
+                    .as_ref()?
+                    .attachment_checkpoint(false, handle, &bytes, false)
+                    .ok()
+            });
+            let Some(sealed) = sealed else {
+                return self.event(Event::TransferFailed {
+                    handle,
+                    code: "save_failed".to_string(),
+                });
+            };
+            Some((info.id, Bytes(sealed.to_vec())))
+        } else {
+            None
+        };
+        self.downloads.insert(
+            handle,
+            Download {
+                info,
+                retained,
+                next: done,
+            },
+        );
         self.event(Event::Progress {
             handle,
-            done: 0,
+            done,
             total,
         });
-        self.fetch(handle, 0);
+        if let Some((file, checkpoint)) = checkpoint {
+            self.out.push(Output::SaveTransfer {
+                id: handle,
+                handle,
+                upload: false,
+                checkpoint,
+                files: vec![file],
+            });
+        } else {
+            self.fetch(handle, done);
+        }
     }
 
     fn fetch(&mut self, handle: u64, n: u64) {
@@ -5609,27 +5902,43 @@ impl Client {
             return;
         };
         let total = coming.info.chunks;
+        let retained = coming.retained;
         let last = n + 1 == total;
         let plain = match file::open_chunk(&coming.info.key.0, n, last, sealed) {
             Ok(plain) => plain,
             Err(_) => return self.download_failed(handle, "bad_file"),
         };
+        if plain.len() as u64 != file::chunk_plain(coming.info.size, n) {
+            return self.download_failed(handle, "bad_file");
+        }
         self.out.push(Output::WriteChunk {
             handle,
             n,
             offset: n * file::CHUNK,
             bytes: plain.to_vec(),
         });
+        if !retained {
+            self.chunk_written(handle, n);
+        }
+    }
+
+    fn chunk_written(&mut self, handle: u64, n: u64) {
+        let Some(coming) = self.downloads.get_mut(&handle) else {
+            return;
+        };
+        let done = n + 1;
+        coming.next = done;
+        let total = coming.info.chunks;
         self.event(Event::Progress {
             handle,
-            done: n + 1,
+            done,
             total,
         });
-        if last {
+        if done == total {
             self.downloads.remove(&handle);
             return self.event(Event::Downloaded { handle });
         }
-        self.fetch(handle, n + 1);
+        self.fetch(handle, done);
     }
 
     fn download_failed(&mut self, handle: u64, code: &str) {
@@ -8943,7 +9252,26 @@ impl Client {
             seq,
             n: 0,
         };
+        // A pending file is shown as a transfer. Its confirmed row supplies the playable file
+        // description and key, which the server does not echo to the sending device.
+        let attachment = row.kind == Some(Kind::Content)
+            && matches!(
+                row.content_kind,
+                Some(
+                    ContentKind::Voice
+                        | ContentKind::Image
+                        | ContentKind::Music
+                        | ContentKind::Video
+                        | ContentKind::Doc
+                        | ContentKind::File
+                        | ContentKind::MediaBundle
+                )
+            );
+        let shown = attachment.then(|| self.open_copy(&row)).flatten();
         self.save_rows(Rows::messages(vec![row]), Some(last), None);
+        if let Some(shown) = shown {
+            self.event(Event::Message { message: shown });
+        }
     }
 
     /// This client's own message took `seq`: it is handled, or shows that something was missed.
@@ -10155,6 +10483,7 @@ impl Client {
                     self.rejoin(chat);
                 }
             }
+            self.event(Event::ArchiveSynced);
         }
         if !self.sync_next.is_empty() {
             let next = self.sync_next.remove(0);
@@ -10676,6 +11005,16 @@ impl Client {
         };
         let transient = status == 0 || status == 429 || status >= 500;
         if transient && background(&request.asked) {
+            if let Asked::PutChunk { upload, .. } = request.asked
+                && let Some(going) = self.uploads.get(&upload)
+                && going.retained
+                && let Some(file) = going.files.get(going.current)
+            {
+                request.method = "GET".to_string();
+                request.path = format!("/api/v1/files/{}", file.info.id);
+                request.bytes = None;
+                request.asked = Asked::UploadStatus { upload };
+            }
             let at = backoff(self.now, request.attempt);
             request.attempt += 1;
             self.later.push((at, request));
@@ -10706,7 +11045,33 @@ impl Client {
             Asked::CreateFile { upload } => {
                 if let Some(FileReply { file }) = self.data(body) {
                     self.file_created(upload, file);
+                } else {
+                    self.upload_stopped(upload, "bad_reply");
                 }
+            }
+            Asked::UploadStatus { upload } => {
+                let Some(FileStatusReply {
+                    size,
+                    chunks,
+                    received,
+                }) = self.data(body)
+                else {
+                    return self.upload_stopped(upload, "bad_reply");
+                };
+                let Some(going) = self.uploads.get_mut(&upload) else {
+                    return;
+                };
+                let Some(current) = going.files.get_mut(going.current) else {
+                    return;
+                };
+                if size != file::sealed_size(current.info.size)
+                    || chunks != current.info.chunks
+                    || received > chunks
+                {
+                    return self.upload_stopped(upload, "bad_file");
+                }
+                current.next = received;
+                self.upload_progress(upload);
             }
             Asked::PutChunk { upload, n } => self.chunk_put(upload, n),
             // A chunk's reply arrives as `Fetched`, so only a refusal's text reaches here.
@@ -11406,9 +11771,31 @@ impl Client {
                 self.starting.remove(&account);
                 self.error(code, message);
             }
-            Asked::CreateFile { upload } | Asked::PutChunk { upload, .. } => {
-                self.upload_stopped(upload, code)
+            Asked::UploadStatus { upload } | Asked::PutChunk { upload, .. }
+                if code == "no_such_file"
+                    && self
+                        .uploads
+                        .get(&upload)
+                        .is_some_and(|going| going.retained && !going.ready) =>
+            {
+                let Some(going) = self.uploads.get_mut(&upload) else {
+                    return;
+                };
+                let Some(current) = going.files.get_mut(going.current) else {
+                    return;
+                };
+                let Ok(key) = file::new_key() else {
+                    return self.upload_stopped(upload, "seal_failed");
+                };
+                current.info.id = Ulid::from_bytes([0; 16]);
+                current.info.key.0.zeroize();
+                current.info.key = Bytes(key.to_vec());
+                current.next = 0;
+                self.continue_upload(upload);
             }
+            Asked::CreateFile { upload }
+            | Asked::PutChunk { upload, .. }
+            | Asked::UploadStatus { upload } => self.upload_stopped(upload, code),
             Asked::ChatPhotoFile { chat, starting, .. }
             | Asked::ChatPhotoChunk { chat, starting, .. } => {
                 self.chat_photo_failed(chat, starting, code, message)

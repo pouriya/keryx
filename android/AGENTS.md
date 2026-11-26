@@ -41,8 +41,7 @@ code is looked at again when calls are built.
 | Call screen | **Test-bare, chosen by the author, since the clients are for testing only until the redesign:** a Video call and a Voice call button beside Send, chosen by the author, starting with the camera on or off, so both ring texts and both starting states are tested, the ring card, the other person's video full screen with the local preview in a corner, mute, video on or off, which tests the `state` track, a text field with the call's text below it, and hang up. No name, no time in the call, no camera switch and no speaker button. Material 3 only |
 | File chunks across JNI | **Raw `ByteArray`s, like call media, chosen by the author.** Core's chunk bytes are `serde_bytes`, which in JSON is a list of numbers: a 1 MiB chunk would be about 4 MB of text, built and parsed on both sides. So the ffi keeps a `put_chunk`'s or `write_chunk`'s bytes in Rust, and its JSON carries only `chunk`, a number Kotlin passes to `Core.chunk(handle, chunk)` to take them. `chunk_read` and `fetched` go in through `Core.stepBytes(handle, input, bytes, now)`, with their JSON holding everything but the bytes |
 | File keys | **Kept in Rust, chosen by the author, by the rule for call keys.** The ffi takes `key` out of each file of a shown `message` or `edited`, keeps it by file id, and puts it back into `download` and `edit` commands. Kotlin never sees a file's key. One key opens only its own file, whose opened bytes still reach Kotlin, so this protects files not yet downloaded |
-| Sending files | **One File button beside Send, chosen by the author for the test build.** It opens the system picker with several allowed, and the text field becomes the caption. One file's kind comes from its MIME type: `image/*` image, `video/*` video, PDF and office documents doc, and anything else file. **An MP3 is music, chosen by the author:** a type of `audio/mpeg`, `audio/mp3` or `audio/mpeg3`, or a name ending in `.mp3`, whatever else the picker said, and it always goes as `audio/mpeg`. Its title, artist and duration come from `MediaMetadataRetriever`, and its embedded cover is decoded small for the BlurHash, and the file row shows them. Several images and videos go as one `media_bundle`, at most 20. The BlurHash's small pixels come from `ImageDecoder` for an image and `MediaMetadataRetriever` for a video. No voice recording yet |
-| Opening files | **A row per file with Open, chosen by the author for the test build:** its name, size and kind, and the BlurHash for an image or video. Tapping downloads it into the app's cache, counting chunks, then hands it to another app with `ACTION_VIEW` through a `FileProvider`. Nothing is written to shared storage |
+| Chat attachments | See [Chat attachments](#chat-attachments) for sending, recording, opening, saving and resuming transfers |
 | Threads | **One background thread holds core's `Client`, the WebSocket and the timer**, like the web's worker. Sockets and timers stay on the platform side, as the root AGENTS.md says |
 | Lifetime | **The connection lives while the app is open, for now, chosen by the author.** When the app is closed nothing runs yet. Checking for messages while it is closed is open below |
 | Rotation | **The activity is kept through rotation, chosen by the author:** `android:configChanges` covers orientation, screen size and layout, and the keyboard, so Compose only lays the screen out again and the engine and a call carry on. **`onDestroy` closes the call and the engine**, so an activity that really goes leaves nothing running. In the two-phone test, turning a phone recreated the activity, which built a second engine and call beside the first: the old call kept playing unseen, and the two engines took the device's chat socket from each other several times a second. A call's video rotation is still read once at join, so turning the phone mid-call does not update it yet. Dark mode still recreates the activity, which is now clean but ends a call. **The language changes in place, chosen by the author**, since recreating the activity closed the engine and the app reconnected: the activity swaps its resources for the new language and the screen reads them again, so the engine, its connection and a call carry on |
@@ -136,6 +135,15 @@ they have been rendered. Graphs support normal reactions, replies and deletion a
 unread counts like ordinary messages, chosen by the author. The author approved the bubble,
 viewer, errors and conversation list in [the HTML5 design](../tmp/design/graph-messages.html).
 The title appears once, above the PNG in the bubble, and in the full-screen viewer's header.
+Long captions use the same preview and reading sheet as attachments. The viewer places the caption
+over the chart so the chart keeps its size and position. Tapping the empty space in the message
+row opens Keryx's existing options modal with **Download as CSV** and **Download as Excel**.
+Downloads go straight to Android's Downloads, chosen by the author. CSV keeps the graph's original
+UTF-8 bytes. Excel saves a real `.xlsx` workbook with numeric data and literal headers and pie
+labels, built with Android's XML and ZIP APIs in `Attachments.kt` without a new dependency.
+The filename has the graph title with spaces replaced by dashes, or `graph` for an untitled
+chart, followed by an underscore and local time with its RFC 3339 offset. Colons become dashes
+for the filename, as in `Coast-route_2026-11-26T14-30-05+03-30.xlsx`, chosen by the author.
 The conversation-list preview uses the title, or **Pie graph** or **XY graph** when the title is
 empty, with a small icon for its graph kind. The approved errors keep the caption when a graph's
 data is invalid or the device cannot draw it. A message without a key uses the existing locked
@@ -147,9 +155,126 @@ bytes by server, account, chat, message and theme in the private cache and uses 
 for both the bubble and viewer. The author's phone test will use graphs sent from agent scripts
 or `drive.rs`. See [the graph message design](../AGENTS.md#graph-messages).
 
+## Chat attachments
+
+The author chose the behavior below and approved the redesigned
+[chat and viewer](../tmp/design/attachments-v2/chat.html),
+[source sheet and send review](../tmp/design/attachments-v2/send.html), and
+[voice controls](../tmp/design/attachments-v2/voice.html) as the Android references. The review
+prototypes are local under `tmp/design/`. Match their layout, colors and spacing on the phone.
+
+- **Picker and composer.** A paperclip beside the field opens a Keryx sheet with Photos & Videos,
+  Files, and Music, following Telegram's separate entry points. Each opens an Android picker so
+  Keryx can reuse system browsing. In an empty composer the mic takes the Send button's slot. The
+  active reply applies to each outgoing attachment message, including each file sent in a batch.
+- **Review.** Before sending, the user can remove selections and edit the caption, prefilled from
+  the composer draft. Photos & Videos sends one item as its own message or up to 20 images and
+  videos as one album. The album has a shared caption, optional descriptions per item, and
+  a scrollable filmstrip with an arrow at each end. Reorder by dragging or with the arrows. Use one full-width field in the
+  bottom strip. The description action opens the selected item's description in that field and
+  Done restores the album caption. The field grows for multiple lines, then scrolls. Files and
+  Music use the short review sheet and allow multiple selections, sent in order as separate messages. The batch caption goes on the first file, as in Telegram's document flow.
+  Detect the kind in every picker. Images and videos keep their MIME types, PDF and office
+  documents go as doc, and unrecognized types go as file. MP3 goes as music for MIME types
+  `audio/mpeg`, `audio/mp3`, and `audio/mpeg3`, or a filename ending in `.mp3`. It goes out as
+  `audio/mpeg` with the title, artist, duration and cover BlurHash when available.
+  Use `ImageDecoder` for image previews and `MediaMetadataRetriever` for video and MP3 metadata.
+- **Where sending works.** Saved Messages, direct chats, groups, channels, topics and threads use
+  their existing permissions. Where slow mode applies, the user sends one message at a time and
+  the review explains the restriction on separate sends. An album is one message.
+- **Recording.** Hold the mic to record, release to send, swipe sideways to discard, or swipe up to
+  lock. The locked recorder offers Pause, playback preview, Resume, Send and Discard, with
+  accessible controls for the gestures. The recording strip replaces the composer. Paused preview
+  and locked recording use the same positions for Delete, waveform, the secondary action and Send.
+  Leaving the chat or app discards an unsent recording so
+  the microphone and its temporary draft do not stay active. Record mono Opus in Ogg, which Android 10 supports and
+  matches Telegram's voice-note container. Show a voice note's duration and waveform before
+  download using the encrypted metadata approved under Files in the root instructions.
+  Outgoing voice notes show the same waveform and duration while uploading, with the percentage
+  inside the progress circle and delivery status in its usual place.
+- **Receiving.** Tap an attachment to download it, with progress and retry. Open images and videos
+  in a full-screen viewer, with photo zoom, album navigation and video controls. Voice and music
+  play inline with play, pause and seek. Documents and generic files use Android's Open with
+  through `ACTION_VIEW` and a `FileProvider`.
+  Keep those file controls circular before, during and after download. In Persian, keep the size
+  and its unit together, separate from the file format.
+  Completed downloads go in an app-private cache per server and account so they can be reused
+  after reopening the app until Android evicts them. After a successful send on this phone, put the
+  staged originals in the same cache so the sender can open or play them immediately and after
+  reopening. This also applies when sync confirms a send whose acknowledgement was lost.
+- **Captions and viewers.** Photo captions have no divider above them, chosen by the author.
+  Light mode uses the light chat canvas around the image in review and in the viewer, chosen by
+  the author. The viewer has no box around its caption. The caption uses dark text in light mode
+  with a fade into the viewer canvas where it crosses the content.
+  Attachment and graph bubbles show up to three lines with **Read more**
+  when needed. The reading sheet scrolls and preserves paragraphs. Put the viewer caption over
+  the media so Next, Previous, and different caption lengths leave the stage and the chat behind
+  it in place. A media item's description takes precedence over the album caption in the viewer.
+  When both exist, Read more opens both.
+- **Overlay input.** The picker, review, viewers, caption reader and options modal own touches in
+  their visible area, including blank space. Covered controls are hidden from accessibility and
+  cannot receive touches. Tapping an exposed scrim dismisses its sheet.
+- **Reactions.** Attachment bubbles keep the regular reaction chips and the same inset as text
+  bubbles. On a light attachment bubble, use the light chip palette with a dark count.
+- **Export.** Tapping outside the bubble in the same row opens the existing Keryx options modal,
+  with its existing replies, reactions and permissions. Use **Download** in that modal to save a
+  copy straight to Android Downloads. **Save to gallery** writes photos to Pictures/Keryx and
+  videos to Movies/Keryx, including every item in an album, chosen by the author. Reuse an
+  original or cached copy when available. If the file needs downloading, show progress and keep
+  the export request alongside the encrypted local transfer checkpoint so it can finish after a
+  reconnect or when Keryx is reopened. Keep the MediaStore destination while writing to recognize
+  an already published copy after an interruption.
+- **Continuing transfers.** Resume uploads and downloads after reconnecting and after reopening
+  the app, with progress saved privately. For uploads the server already exposes the accepted
+  chunk count. For downloads it serves chunks by number. If a separate file in a batch fails,
+  pause at that item and offer Retry or Skip so the rest remain in order.
+  Put the percentage inside the circular progress indicator for every attachment type, including
+  while saving an attachment from the options modal. The ring replaces the active action's icon
+  in that row, with no change to the modal's size.
+  Leave the same row gap between pending, failed and sent attachments and align their edges by kind.
+  Leave space below the last message before the composer, as in the approved HTML.
+- **Resuming uploads.** Stage a private copy of each source so the same bytes are still available
+  if the original changes. Keep checkpoints in encrypted local account storage and restore the
+  upload IDs and keys in core. If an unfinished upload expires and its staged source remains,
+  start it again with a fresh ID and key. If its source is gone, pause at that item. After an
+  uncertain message send, reconcile against the uploaded file IDs in synced messages before
+  retrying so the batch can advance without posting the file twice.
+- **Android layout.** `Attachments.kt` holds the sheets, viewers and recorder, so their lifecycles
+  have one home. `ChatScreen.kt` and `Engine.kt` connect them to the chat and transfers.
+- **Media APIs.** Use Android's MediaRecorder and built-in audio and video players. The requested
+  recording and playback controls fit Android's APIs without a new library.
+
 ## Testing
 
 **⚠️ Never load a screenshot into context at full size. Resize it to 25% first, then look at it.**
+
+### Attachment phone checks
+
+Checked on the author's Galaxy A54 with an isolated Keryx instance and a separate sending account.
+
+- Sent an album, reordered its scrollable thumbnail strip, and checked that Next kept the viewer
+  stage fixed while the caption changed. Checked English and Persian layouts in dark and light
+  themes, including the caption and navigation controls above Android's bottom bar.
+- Tapped, held and swiped in a video review over a covered document's Download and options
+  targets. The document still needed downloading after the review closed. Checked blank space
+  and Send in the file review, and added two reactions to a light attachment bubble through its
+  options modal to verify the inset and dark count.
+- Recorded and played voice notes and played received MP3s. A received voice note showed its
+  waveform and duration before download. The sent voice bubble and waveform kept their pixel
+  bounds when the upload percentage changed to Play.
+- Verified one send at a time under group slow mode. With an injected first-file upload error,
+  Retry sent both files in order and Skip sent only the queued file. A separate batch kept the
+  reply on both messages and put the caption on the first file.
+- Interrupted uploads and downloads and reopened the app. Both resumed from the next chunk, and a
+  pending Downloads export finished after reopening. Compared bytes for Downloads and Gallery
+  copies and opened a downloaded PDF using Android's chooser. The options modal kept its bounds
+  while Download's icon showed the percentage.
+- Exported X/Y and pie charts. Compared CSV bytes and checked the `.xlsx` contents for numeric
+  cells, literal labels and the phone's local time and UTC offset in the filename.
+
+Android build and lint passed. Chromium passed 76 prototype layout checks across the two
+languages and themes, along with the attachment and graph export flows. A full screenshot
+comparison for every Android state remains open.
 
 ## Open: do not decide these, ask
 

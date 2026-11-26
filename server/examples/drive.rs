@@ -438,9 +438,10 @@ impl App {
                     let body = response.body_mut().read_to_string().unwrap();
                     Some(Input::Reply { id, status, body })
                 }
-                Output::ReadChunk { .. } | Output::GetChunk { .. } | Output::WriteChunk { .. } => {
-                    None
-                }
+                Output::ReadChunk { .. }
+                | Output::GetChunk { .. }
+                | Output::WriteChunk { .. }
+                | Output::SaveTransfer { .. } => None,
                 Output::JoinCall { .. }
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }

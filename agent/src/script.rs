@@ -3251,6 +3251,7 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
             title: None,
             artist: None,
             duration: None,
+            waveform: None,
         });
     }
     let command = Command::SendFiles {

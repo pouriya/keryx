@@ -22,6 +22,8 @@ pub const TAG: u64 = 16;
 pub const BUNDLE_FILES: usize = 20;
 /// Music's one type: MP3, chosen by the author.
 pub const MUSIC_TYPE: &str = "audio/mpeg";
+/// The number of amplitude samples in a voice preview, chosen by the author.
+pub(crate) const VOICE_SAMPLES: usize = 64;
 
 /// The associated data's label, so a chunk's seal can never be taken for anything else's.
 const CHUNK_LABEL: &[u8] = b"keryx v1 file chunk";
@@ -47,8 +49,8 @@ pub enum FileError {
 
 /// What a message says about one of its files, inside its encryption. `size` is the real size, and
 /// `width`, `height` and `blurhash` are for images, videos and a music file's cover. `description`
-/// is an image's or video's own text in a bundle. `title`, `artist` and `duration`, in milliseconds,
-/// are music's, from its tags.
+/// is an image's or video's own text in a bundle. `title` and `artist` are music's tags. `duration`
+/// is in milliseconds for music and voice. A voice note can also carry its waveform.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(missing_as_null))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
@@ -74,6 +76,8 @@ pub struct FileInfo {
     pub artist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
 }
 
 /// A new random key, for one file only.

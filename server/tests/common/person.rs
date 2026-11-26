@@ -293,6 +293,11 @@ impl App {
                     held[start..start + bytes.len()].copy_from_slice(&bytes);
                     None
                 }
+                Output::SaveTransfer { id, upload, .. } => Some(Input::TransferSaved {
+                    id,
+                    upload,
+                    saved: false,
+                }),
                 call @ (Output::JoinCall { .. }
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }

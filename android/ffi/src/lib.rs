@@ -301,16 +301,19 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_fold<'caller>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-/// An input's JSON, with the keys of the files a `download` or `edit` names put back. Only those
-/// two go through a JSON value, so a snapshot's long list of numbers is parsed once.
+/// An input's JSON, with the keys of files named by a download or edit put back. Other inputs
+/// bypass the JSON value so a snapshot's long list of numbers is parsed once.
 fn input_of(text: &str, entry: &Entry) -> Option<Input> {
-    if !text.contains("\"download\"") && !text.contains("\"edit\"") {
+    if !text.contains("\"download\"")
+        && !text.contains("\"download_retained\"")
+        && !text.contains("\"edit\"")
+    {
         return serde_json::from_str(text).ok();
     }
     let mut input = serde_json::from_str::<Value>(text).ok()?;
     if let Some(command) = input.get_mut("command") {
         let files = match command.get("type").and_then(Value::as_str) {
-            Some("download") => command.get_mut("file").into_iter().collect(),
+            Some("download" | "download_retained") => command.get_mut("file").into_iter().collect(),
             Some("edit") => command
                 .get_mut("files")
                 .and_then(Value::as_array_mut)

@@ -235,6 +235,7 @@ class MainActivity : ComponentActivity() {
     /** The chat a call was just started in, then its message's local id, until it has a seq. */
     private var starting: String? = null
     private var startingLocal: Long? = null
+    private val sendingAttachments = HashMap<Long, Event.Pending>()
     private var wantVideo = false
     private var granted: (() -> Unit)? = null
 
@@ -800,12 +801,16 @@ class MainActivity : ComponentActivity() {
     private fun recentReactions(): List<String> =
         (settings["recent.reactions"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
 
+    private val foreground = mutableStateOf(false)
+
     override fun onStart() {
         super.onStart()
+        foreground.value = true
         engine.inApp(true)
     }
 
     override fun onStop() {
+        foreground.value = false
         engine.inApp(false)
         super.onStop()
     }
@@ -1418,7 +1423,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is Event.Pending -> {
-                talk.pending(event)
+                if (event.handles.isEmpty()) talk.pending(event) else sendingAttachments[event.local] = event
                 if (event.chat == starting && event.content_kind == CONTENT_CALL) {
                     startingLocal = event.local
                     starting = null
@@ -1457,6 +1462,13 @@ class MainActivity : ComponentActivity() {
             is Event.StickerImage -> stickersKept[event.sticker] = true
             is Event.StickerMissing -> stickersGone[event.sticker] = true
             is Event.Sent -> {
+                sendingAttachments.remove(event.local)?.let { sent ->
+                    val info = groups.info(event.chat)
+                    if (info != null && sent.thread == null && !groups.moderating(event.chat, sent.topic, me.value)) {
+                        val slow = groups.setting(event.chat, sent.topic).slow_mode ?: info.options?.slow_mode
+                        if (slow != null && slow > 0) groups.slowUntil[event.chat] = System.currentTimeMillis() + slow * 1000
+                    }
+                }
                 talk.sent(event)
                 list.sent(event.chat, event.seq, event.saved_at)
                 if (event.local == startingLocal) {
@@ -1500,6 +1512,7 @@ class MainActivity : ComponentActivity() {
                     }
             }
             is Event.Failed -> {
+                sendingAttachments.remove(event.local)
                 talk.failed(event)
                 happened[0] = "Failed: ${event.code}"
                 if (event.local == startingLocal) startingLocal = null
@@ -1570,6 +1583,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is Event.LoggedOut -> {
+                sendingAttachments.clear()
                 profileOf.value = null
                 ownerProfileOf.value = null
                 agentsOpen.value = false
@@ -1689,6 +1703,17 @@ class MainActivity : ComponentActivity() {
             startActivity(view)
         } catch (_: ActivityNotFoundException) {
             happened.add(0, "No app opens $mime")
+        }
+    }
+
+    private fun openAttachment(file: FileInfo) {
+        val path = engine.readyAttachment(file) ?: return
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", path)
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(Intent.createChooser(view, getString(R.string.attachment_open)))
+        } catch (_: ActivityNotFoundException) {
+            android.widget.Toast.makeText(this, R.string.attachment_no_app, android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2079,7 +2104,10 @@ class MainActivity : ComponentActivity() {
                 talk.keep(chat, text)
                 engine.send(Command.Draft(chat, text))
             },
-            onFile = ::fetch,
+            attachments = engine,
+            attachmentPlace = AttachmentPlace(chat, placeTopic(chat, thread), thread, null),
+            foreground = foreground.value,
+            onOpenAttachment = ::openAttachment,
             onGraph = { seq, graph, dark -> engine.graphImage(chat, seq, graph, dark) },
             stickers =
                 Stickers(

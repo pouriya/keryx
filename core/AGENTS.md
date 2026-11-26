@@ -125,6 +125,12 @@ way outward, each chunk opened and handed to the platform to write. So resuming 
 once for every client. **It reports progress as events**, chunks done of the total for each upload and
 download, so every client can show it.
 
+**The author chose encrypted, device-bound attachment checkpoints for Android.** Core seals transfer
+state with the account's profile key under the `keryx v1 attachment checkpoint` label, binding the
+account, device, transfer direction and platform handle. Android keeps the sealed checkpoint in its
+account vault. The platform acknowledges a checkpoint before core sends chunks or submits the
+message. For retained downloads it also acknowledges every committed local write before core advances.
+
 **Chunk bytes cross beside the JSON, chosen by the author.** On Android, `step` takes an optional
 `byte[]` for a chunk, and an output carrying one hands its bytes back the same way, so a 1 MiB chunk is
 not 3.5 MB of JSON numbers. The web needs nothing new, since a `Uint8Array` already crosses as it is.

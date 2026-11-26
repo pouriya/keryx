@@ -14,6 +14,24 @@ class Archive private constructor(
 ) {
     fun close() = db.close()
 
+    fun latestSeq(chat: String): Long =
+        db.rawQuery("SELECT coalesce(max(seq), 0) FROM message WHERE chat = ?", arrayOf(chat)).use {
+            if (it.moveToFirst()) it.getLong(0) else 0
+        }
+
+    fun attachmentCandidates(
+        chat: String,
+        after: Long,
+        before: Long,
+    ): List<MessageFrame> =
+        db.rawQuery(
+            "SELECT frame FROM message WHERE chat = ? AND seq > ? AND seq < ? " +
+                "AND kind = $CONTENT AND content_kind IN (1,3,4,5,6,7,9) ORDER BY seq DESC LIMIT 64",
+            arrayOf(chat, after.toString(), before.toString()),
+        ).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(wire.decodeFromString<MessageFrame>(cursor.getString(0))) }
+        }
+
     /** One transaction. A removed message replaces its row, wipes the edits pointing at it and drops that call's rows. */
     fun save(
         messages: List<MessageFrame>,
