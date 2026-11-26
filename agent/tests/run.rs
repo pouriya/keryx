@@ -380,8 +380,12 @@ fn the_starlark_guide_examples_run_as_written() {
     let (first_section, guide) = system.split_once("# Starlark guide").unwrap();
     assert!(first_section.contains("## Clarify when it matters"));
     assert!(first_section.contains("final step that delivers a message"));
+    assert!(first_section.contains("If Keryx refuses a requested action because of permissions"));
     assert!(!guide.contains("## Clarify when it matters"));
     assert!(!guide.contains("final step that delivers a message"));
+    assert!(!system.contains("speech.transcribe"));
+    assert!(!system.contains("speech.synthesize"));
+    assert!(guide.contains("`no_permission` means the server denied that operation"));
     assert!(guide.contains("at most 1,000 data points"), "{guide}");
     assert!(
         guide.contains("keryx.react(chat, seq, emoji, timeout=\"10s\", enqueue=True)"),

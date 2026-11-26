@@ -94,6 +94,7 @@ agent/src/normalize.rs  vendored from borhan, under its vendored-code rule
 agent/src/run.rs        the one loop: wakes, rules, context, compaction, limits, checkpoints, the run log
 agent/src/llm.rs        Chat Completions over reqwest, backoff
 agent/src/script.rs     Starlark: the tool, every built-in, secrets, files, skills, the action list
+agent/src/speech.rs     approved speech config, CLI probes and file subprocesses
 agent/src/schedule.rs   at, every, cron with its own parser, fires
 agent/tests/            integration tests, the fake LLM, and AGENTS.md with the coverage table
 ```
@@ -443,6 +444,10 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   refusal from keryx keeps the server's code, such as `no_permission`, `slow_mode` or `not_member`.
   keryx-agent's own are `bad_argument`, `offline`, `timeout`, `not_found`, `host_not_allowed`,
   `secret_not_allowed`, `too_large`, `memory_full`, `storage_full` and `path_not_allowed`.
+- **Handle permission refusals from the attempted operation, chosen by the author.** The Starlark
+  guide explains permission codes in immediate results and queued send events. The default system
+  prompt tells the model to explain the denied action and the scope of the restriction to the
+  requester. A voice send denied in a topic is one example.
 - **Built-ins are grouped in modules with dots, chosen by the author:** `keryx`, `search`, `log`,
   `memory`, `skills`, `storage`, `http`, `file`, `schedule`, `inbox`, `llm` and `time`, beside `secret()`
   and Starlark's own `json`.
@@ -529,8 +534,9 @@ message = {chat, seq, topic, thread, sender: {id, username, display_name}, at, k
 # keryx: messaging
 keryx.send(chat, text, topic=None, thread=None, reply=None, mention_list=[])
 keryx.send_files(chat, path_list, caption=None, kind=None, description_list=None, topic=None,
-                 thread=None, reply=None)
+                 thread=None, reply=None, voice_preview=None)
   kind None: from each file's type; several images and videos become one media_bundle; music is MP3
+  voice_preview: a single voice file's duration_ms and 64 waveform bytes
 keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)
 keryx.sticker(chat, sticker, topic=None, thread=None, reply=None)
 keryx.react(chat, seq, emoji)
@@ -755,6 +761,59 @@ events, routine reads and search to keep the agent's context small. Wake rules c
 the full graph on demand, chosen by the author.** It returns the same dict that `keryx.send_graph`
 accepts, so a script can inspect or reuse the CSV and chart options.
 
+## Speech for voice notes
+
+The author approved this design on 2026-11-26. The [speech tools](../voice/AGENTS.md) run as
+standalone CLIs. The first agent integration works with voice notes through the existing attachment
+flow. Calls are a later integration.
+
+- **Optional and independent configuration.** Optional `[voice.stt]` and `[voice.tts]` tables
+  each require `binary`, `source` and `model`. The binary and model paths are absolute. Initial
+  source IDs are `taraneh` and `cilla`. The agent passes the source and model to the configured
+  CLI. The operator sets a default language for STT and a default voice for TTS, and can configure
+  the worker count. The CLIs default to one worker.
+- **Startup discovery is explicit.** Both `run` and `check` probe each configured executable
+  through its JSON `capabilities` command for CLI compatibility and source support, and check
+  that its required local model files are readable. A configured tool that is missing, incompatible
+  or unusable fails startup. A tool with no corresponding config section is disabled independently.
+  The Starlark runtime and its generated guide expose each function only when its tool is configured
+  and passes the startup checks. The capabilities probe works without loading model weights.
+  The author chose to use the CLI's advertised `model_files` list to check source assets, so the
+  agent stays independent of individual model layouts.
+- **Speech in system prompts, chosen by the author.** The default, custom and per-wake system
+  templates receive `stt_configured` and `tts_configured` independently. Each is true after its
+  CLI passes the startup probe. The default template gives a short instruction for each enabled
+  tool. The fixed Starlark guide adds each enabled function to the API reference and gives it an
+  explanation and one example.
+- **Measure real inference at startup, chosen by the author.** After the capabilities probe,
+  `run` and `check` invoke the `measure` subcommand with each configured tool's model, threads
+  and language or voice. The CLIs embed the inputs and time model loading and inference. The
+  measurements run sequentially and each gets 20 seconds. An error, invalid result or timeout
+  fails startup. A timeout kills and reaps the child and tells the operator to increase CPU or
+  disable the tool. `stt_measure` and `tts_measure` are `fast` through 2 seconds, `normal` over 2
+  through 10 seconds, and `slow` over 10 seconds. An unconfigured tool has no measurement. For
+  a slow tool, the default prompt asks the model to send a brief progress message to the requester
+  in the tool step's `intention_list` before starting the operation.
+- **Explicit Starlark operations.** Functions follow the existing `(value, err)` convention.
+  `speech.transcribe(path, language=None)` returns the transcript text and timestamped segments.
+  A script can call it with the path returned by `keryx.download`.
+  `speech.synthesize(text, voice=None)` returns a generated Ogg/Opus path under `tmp/` and a
+  `voice_preview` object containing the duration in milliseconds and the waveform of 64 one-byte
+  amplitudes. A script passes that object explicitly as `voice_preview=` to `keryx.send_files`
+  for a single voice file. The preview follows the existing encrypted attachment metadata path.
+  Omitted overrides use the operator's defaults. Explicit overrides are checked against the
+  configured source's capabilities. The author chose the existing agent path rules and storage
+  cap. Successful output stays in `tmp/` until removed. Failed synthesis removes its output.
+- **One fresh child per operation.** A speech call is synchronous and counts against the current
+  script deadline. The first Alpine image at a hard 100 millicore limit took 149 seconds to
+  transcribe a 1.96-second WAV and 133 seconds to synthesize a 4-second note. Both started with cold
+  models. The operator must raise CPU or disable a tool if its startup measurement times out.
+  [Measurements](../voice/AGENTS.md#measurements)
+- **Packaging and runtime.** The author chose Alpine. `agent/Dockerfile` inherits the prebuilt
+  voice image supplied by digest through `VOICE_IMAGE` for both executables and their local
+  model files. Updating the agent can reuse that layer. The same executable and model path
+  configuration works for host installs.
+
 ## Future: agent usage
 
 - **Show Usage under Your profile → Agents → [agent], agreed with the author.** Show input and
@@ -773,6 +832,9 @@ accepts, so a script can inspect or reuse the CSV and chart options.
   drive the agent through wakes, Starlark calls, failures and backoff, compaction, checkpoints and
   restarts, schedules, skills and the storage cap. `server/examples/drive.rs` plays the owner. Then a
   real model against the author's phone.
+- **Voice on Android:** A saved Persian Ogg/Opus clip sent from the author's phone reached the
+  agent, which transcribed it locally and generated a five-second voice reply with DeepSeek through
+  OpenRouter. The reply arrived with its voice preview and played on the phone.
 
 ## Open: do not decide these, ask
 

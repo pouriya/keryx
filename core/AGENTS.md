@@ -124,6 +124,8 @@ them and asks for the PUT, and after a drop it resumes from the server's count. 
 way outward, each chunk opened and handed to the platform to write. So resuming and ordering are written
 once for every client. **It reports progress as events**, chunks done of the total for each upload and
 download, so every client can show it.
+Tagged file sends wait across chunk reads, checkpoints and retries. They report the message's
+sequence after the server accepts it, or report the transfer's failure.
 
 **The author chose encrypted, device-bound attachment checkpoints for Android.** Core seals transfer
 state with the account's profile key under the `keryx v1 attachment checkpoint` label, binding the

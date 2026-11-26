@@ -5252,18 +5252,27 @@ fn a_file_goes_up_in_chunks_after_text_sent_meanwhile_and_comes_down_whole() {
         height: 4,
         rgba: vec![120; 4 * 4 * 4],
     });
-    world.command(
+    world.input(
         omid,
-        Command::SendFiles {
-            reply: None,
-            thread: None,
-            topic: None,
-            chat,
-            files: vec![picture],
-            text: Some(Secret("look".to_string())),
+        Input::Tagged {
+            tag: 1,
+            command: Command::SendFiles {
+                reply: None,
+                thread: None,
+                topic: None,
+                chat,
+                files: vec![picture],
+                text: Some(Secret("look".to_string())),
+            },
         },
     );
     tell(&mut world, omid, chat, "while it goes up");
+    assert!(
+        !world.phones[omid]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Answered { tag: 1, .. }))
+    );
     world.advance(120_000);
     world.settle();
     assert_eq!(progress(&world, omid, 1), vec![(0, 2), (1, 2), (2, 2)]);
@@ -5276,6 +5285,13 @@ fn a_file_goes_up_in_chunks_after_text_sent_meanwhile_and_comes_down_whole() {
     let files = shown_files(&world, mina, chat);
     let (seq, (caption, list)) = files.iter().next().unwrap();
     assert!(*seq > 1);
+    assert!(world.phones[omid].events.contains(&Event::Answered {
+        tag: 1,
+        seq: Some(*seq),
+        code: None,
+        message: None,
+        seconds: None,
+    }));
     assert_eq!(caption.as_deref(), Some("look"));
     let info = list[0].clone();
     assert_eq!(shown_files(&world, omid, chat).get(seq), files.get(seq));

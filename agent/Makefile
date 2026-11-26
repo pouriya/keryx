@@ -3,6 +3,9 @@ VERSION=$(shell awk 'BEGIN{FS="[ \"]"}$$1 == "version"{print $$4;exit}' Cargo.to
 BUILD_DIR=build
 CARGO_TARGET_DIR ?= ../target
 COVERAGE_TABLE=tests/AGENTS.md
+DOCKER_REGISTRY ?=
+DOCKER_ALPINE_VERSION ?= 3.23
+export VOICE_IMAGE
 
 
 # The server's gate, chosen by the author: the tests run the coverage build's binary, and
@@ -80,6 +83,15 @@ coverage: helpers
 	@ sed -n '/coverage:start/,/coverage:end/p' ${COVERAGE_TABLE}
 
 
+docker:
+	@case "$${VOICE_IMAGE}" in *@sha256:*) ;; *) echo "give VOICE_IMAGE=repository@sha256:digest" >&2; exit 1 ;; esac
+	docker build --file Dockerfile \
+		--build-arg DOCKER_REGISTRY="$(DOCKER_REGISTRY)" \
+		--build-arg DOCKER_ALPINE_VERSION="$(DOCKER_ALPINE_VERSION)" \
+		--build-arg VOICE_IMAGE \
+		--tag keryx-agent:$(VERSION) --tag keryx-agent:latest ..
+
+
 clean:
 	cargo clean -p keryx-agent
 
@@ -88,4 +100,4 @@ dist-clean: clean
 	rm -rf ${BUILD_DIR}
 
 
-.PHONY: all version dev release start-dev clippy check-style fmt lint helpers test coverage clean dist-clean
+.PHONY: all version dev release start-dev clippy check-style fmt lint helpers test coverage docker clean dist-clean

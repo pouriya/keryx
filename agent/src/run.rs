@@ -58,6 +58,8 @@ pub struct Settings {
     pub memory: MemorySettings,
     pub skills: Option<SkillSettings>,
     #[serde(default)]
+    pub voice: crate::speech::Settings,
+    #[serde(default)]
     pub limits: Limits,
     pub http: Option<HttpSettings>,
     /// `[secrets]`: each a value and the hosts it may go to.
@@ -345,6 +347,10 @@ struct PromptContext<'a> {
     timezone: &'a str,
     memory_list: Vec<PromptMemory>,
     reuse_on_wake: bool,
+    stt_configured: bool,
+    tts_configured: bool,
+    stt_measure: Option<crate::speech::Speed>,
+    tts_measure: Option<crate::speech::Speed>,
     hints: &'a [String],
     safety: &'a [String],
 }
@@ -421,7 +427,15 @@ impl Settings {
         let now_utc = time_text(stamp);
         let now_local = local_text(stamp, &self.timezone);
         let mut samples = Vec::new();
-        for populated in [false, true] {
+        use crate::speech::Speed::{Fast, Normal, Slow};
+        for (populated, stt_measure, tts_measure) in [
+            (false, None, None),
+            (true, Some(Slow), Some(Slow)),
+            (true, Some(Fast), Some(Normal)),
+            (true, Some(Normal), Some(Fast)),
+            (true, Some(Fast), None),
+            (true, None, Some(Fast)),
+        ] {
             let mut memory_list = vec![PromptMemory {
                 chat: None,
                 chat_name: None,
@@ -454,6 +468,10 @@ impl Settings {
                 timezone: &self.timezone,
                 memory_list,
                 reuse_on_wake: self.context.reuse_on_wake.enabled(),
+                stt_configured: stt_measure.is_some(),
+                tts_configured: tts_measure.is_some(),
+                stt_measure,
+                tts_measure,
                 hints: &self.prompt.hints,
                 safety: self.prompt.safety.as_deref().unwrap_or_default(),
             })));
@@ -2264,6 +2282,10 @@ impl Agent {
                 self.memory_hints(&chats)
             },
             reuse_on_wake,
+            stt_configured: settings.voice.stt_configured(),
+            tts_configured: settings.voice.tts_configured(),
+            stt_measure: settings.voice.stt_measure,
+            tts_measure: settings.voice.tts_measure,
             hints: &settings.prompt.hints,
             safety: settings.prompt.safety.as_deref().unwrap_or_default(),
         };
@@ -2279,7 +2301,7 @@ impl Agent {
         if !text.is_empty() {
             text.push_str("\n\n---\n\n");
         }
-        text.push_str(&script::guide());
+        text.push_str(&script::guide(&settings.voice));
         text.push_str("\n---\n\n# Available skills to read via `skills.read(name)`\n\n");
         let mut skill_list = BTreeMap::new();
         if let Some(skills) = &settings.skills {

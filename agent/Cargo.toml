@@ -63,6 +63,8 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
     "time",
     "signal",
+    "process",
+    "io-util",
 ] }
 
 # llm.attach's images as data URLs: the crate core and the wire already use, constant-time. Chosen by the

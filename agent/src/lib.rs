@@ -8,4 +8,5 @@ pub mod normalize;
 pub mod run;
 pub mod schedule;
 pub mod script;
+pub mod speech;
 pub mod store;

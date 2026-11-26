@@ -1385,3 +1385,236 @@ fn a_skill_without_frontmatter_is_skipped() {
     assert_eq!(checked.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&checked.stderr).contains("broken.md"));
 }
+
+#[cfg(unix)]
+#[test]
+fn speech_tools_transform_voice_files_with_validated_overrides() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use keryx_agent::store::Store;
+    use keryx_core::client::{Auth, Client, Command, Event, Input, Output, Platform, Secret};
+    use keryx_core::ulid::Ulid;
+
+    let assets = TempDir::new().unwrap();
+    let stt = assets.path().join("keryx-stt");
+    let tts = assets.path().join("keryx-tts");
+    let model = assets.path().join("model");
+    fs::write(&model, []).unwrap();
+    fs::write(
+        &stt,
+        r#"#!/bin/sh
+if [ "$1" = capabilities ]; then
+    printf '%s\n' '{"version":1,"sources":{"taraneh":{"model_files":["."],"languages":["fa","en"]}}}'
+    exit
+fi
+if [ "$1" = measure ]; then
+    [ "$8" = --language ] && [ "$9" = fa ] || exit 1
+    printf '%s\n' '{"elapsed_ms":1000}'
+    exit
+fi
+[ "$1" = file ] || exit 1
+shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --input) input="$2" ;;
+        --language) language="$2" ;;
+    esac
+    shift 2
+done
+[ "$(cat "$input")" = OggS ] || exit 1
+[ "$language" = en ] || exit 1
+printf '%s\n' '{"text":"hello","segments":[{"text":"hello","start_us":0,"end_us":250000}]}'
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &tts,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = capabilities ]; then
+    printf '%s\n' '{{"version":1,"sources":{{"cilla":{{"model_files":["."],"voices":["woman","man"]}}}}}}'
+    exit
+fi
+if [ "$1" = measure ]; then
+    [ "$8" = --voice ] && [ "$9" = woman ] || exit 1
+    printf '%s\n' '{{"elapsed_ms":19000}}'
+    exit
+fi
+[ "$1" = file ] || exit 1
+shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output) output="$2" ;;
+        --voice) voice="$2" ;;
+    esac
+    shift 2
+done
+printf 'OggS' > "$output"
+[ "$(cat)" = 'سلام' ] && [ "$voice" = woman ] || exit 1
+printf '%s\n' '{{"duration_ms":250,"waveform":{}}}'
+"#,
+            json!(vec![128; 64])
+        ),
+    )
+    .unwrap();
+    for binary in [&stt, &tts] {
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let stt_config = format!(
+        "[voice.stt]\nbinary = {stt:?}\nsource = \"taraneh\"\nmodel = {model:?}\nlanguage = \"fa\"\n"
+    );
+    let tts_config = format!(
+        "[voice.tts]\nbinary = {tts:?}\nsource = \"cilla\"\nmodel = {model:?}\nvoice = \"woman\"\n"
+    );
+
+    let mut world = World::start(
+        scripted(some(&[r#"
+show(speech.synthesize("سلام", voice="unknown"))
+made = speech.synthesize("سلام")
+show(made)
+path = made[0]["path"]
+show(speech.transcribe(path, language="en"))
+show(speech.transcribe("../private.ogg"))
+show(speech.synthesize("invalid"))
+show(file.path_list(dir="tmp"))
+preview = made[0]["voice_preview"]
+show(keryx.send_files("$CHAT", [path], voice_preview={"duration_ms": 250, "waveform": []}))
+show(keryx.send_files("$CHAT", [path, path], voice_preview=preview))
+show(keryx.send_files("$CHAT", [path], kind="file", voice_preview=preview))
+show(keryx.send_files("$CHAT", [path], voice_preview=preview))
+"#])),
+        &format!("{stt_config}{tts_config}"),
+        "",
+    );
+    let step = &world.steps("voice note", 1)[0];
+    assert_eq!(step.code(0), "bad_argument");
+    let made = step.value(1);
+    assert!(made["path"].as_str().unwrap().starts_with("tmp/"));
+    assert_eq!(made["voice_preview"]["duration_ms"], 250);
+    assert_eq!(made["voice_preview"]["waveform"], json!(vec![128; 64]));
+    assert_eq!(step.value(2)["text"], "hello");
+    assert_eq!(step.value(2)["segments"][0]["end_us"], 250_000);
+    assert_eq!(step.code(3), "path_not_allowed");
+    assert_eq!(step.code(4), "internal");
+    assert_eq!(step.value(5)["path_list"].as_array().unwrap().len(), 1);
+    for at in 6..9 {
+        assert_eq!(step.code(at), "bad_argument");
+    }
+    let seq = step.value(9)["seq"].as_u64().unwrap();
+    let chat = Ulid::parse(&world.chat).unwrap();
+    let received = world.owner.pump_until(&format!("msg {chat} {seq} "));
+    assert!(received.contains("kind=Some(Voice)"), "{received}");
+
+    // Open the stored frame with a separate core client to check the encrypted preview.
+    let store = Store::open(&world.agent.directory).unwrap();
+    let [first, second] = store.slots().unwrap();
+    let mut client = Client::new(
+        Auth::Token,
+        Platform {
+            platform: 0,
+            os: "test".to_string(),
+            os_version: String::new(),
+            web_platform: None,
+            web_platform_version: None,
+        },
+    );
+    let now = Ulid::now();
+    client.step(
+        Input::Loaded {
+            first,
+            second,
+            resume: false,
+            token: store.session().unwrap().map(Secret),
+        },
+        now,
+    );
+    let id = client
+        .step(
+            Input::Command {
+                command: Command::OpenChat { chat },
+            },
+            now,
+        )
+        .into_iter()
+        .find_map(|output| match output {
+            Output::ReadRows { id, .. } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    let rows = store.read_one(chat, seq).unwrap();
+    let files = client
+        .step(
+            Input::RowsRead {
+                id,
+                message_list: rows.message_list,
+                call_list: rows.call_list,
+                chat_event_list: rows.chat_event_list,
+            },
+            now,
+        )
+        .into_iter()
+        .find_map(|output| match output {
+            Output::Event { event } => match *event {
+                Event::Message { message } if message.seq == seq => Some(message.files),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let [file] = files.as_slice() else {
+        panic!("expected one voice file")
+    };
+    assert_eq!(file.duration, Some(250));
+    assert_eq!(file.waveform.as_deref(), Some([128; 64].as_slice()));
+
+    let requests = world.llm.requests();
+    let system = system_of(&requests[0]);
+    let (prompt, guide) = system.split_once("# Starlark guide").unwrap();
+    assert!(prompt.contains("Use `speech.transcribe` to understand voice notes."));
+    assert!(prompt.contains("Use `speech.synthesize` when asked for a voice reply."));
+    assert!(prompt.contains("Startup speed was fast."));
+    assert!(prompt.contains("Startup speed was slow."));
+    assert!(!prompt.contains("Before transcribing, tell the requester"));
+    assert!(prompt.contains("Before generating audio, tell the requester"));
+    assert!(guide.contains("speech.transcribe(path, language=None)"));
+    assert!(guide.contains("speech.synthesize(text, voice=None)"));
+    assert!(guide.contains("speech.transcribe(audio[\"path\"])"));
+    assert!(guide.contains("note, err = speech.synthesize(\"سلام\")"));
+    drop(world);
+
+    let flags = "system = 'STT={{ stt_configured | tojson }}/{{ stt_measure | tojson }} \
+                 TTS={{ tts_configured | tojson }}/{{ tts_measure | tojson }}'";
+    for (config, stt_configured, tts_configured) in
+        [(&stt_config, true, false), (&tts_config, false, true)]
+    {
+        let mut world = World::start(scripted(vec![None]), &format!("{flags}\n{config}"), "");
+        world.owner.send("say voice note");
+        world.owner.expect("sent");
+        let requests = world.llm.wait_for(1);
+        let system = system_of(&requests[0]);
+        let (stt_measure, tts_measure) = if stt_configured {
+            (r#""fast""#, "null")
+        } else {
+            ("null", r#""slow""#)
+        };
+        assert!(
+            system.starts_with(&format!(
+                "STT={stt_configured}/{stt_measure} TTS={tts_configured}/{tts_measure}"
+            )),
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("speech.transcribe(path, language=None)"),
+            stt_configured
+        );
+        assert_eq!(
+            system.contains("### Transcribe a voice note"),
+            stt_configured
+        );
+        assert_eq!(
+            system.contains("speech.synthesize(text, voice=None)"),
+            tts_configured
+        );
+        assert_eq!(system.contains("### Make a voice reply"), tts_configured);
+    }
+}

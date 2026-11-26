@@ -1,0 +1,12 @@
+[workspace]
+members = ["audio", "stt", "tts"]
+resolver = "3"
+
+[patch.crates-io]
+# Keep the Taraneh import's logits filter support in this workspace.
+whisper-rs = { path = "stt/vendor/whisper-rs" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

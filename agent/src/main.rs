@@ -47,8 +47,7 @@ struct CommandLine {
 enum Command {
     /// Start the agent: connect, keep the connection, and run the loop until stopped.
     Run,
-    /// Read agent.toml, every wake script and the skills, say what is wrong, and exit. Nothing is
-    /// started or written.
+    /// Check agent.toml, wake scripts, skills and configured speech tools, then exit.
     Check,
 }
 
@@ -124,6 +123,13 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
         .required_any("action")
         .optional("prompt", prompt())
         .optional("context", context());
+    let speech = || {
+        StaticMap::new()
+            .required_any("binary")
+            .required_any("source")
+            .required_any("model")
+            .optional_any("threads")
+    };
     let schema = StaticMap::new()
         .required_any("url")
         .required_any("token")
@@ -184,6 +190,12 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
                 .optional_any("storage_warn")
                 .optional("runs_keep", duration()),
         )
+        .optional(
+            "voice",
+            StaticMap::new()
+                .optional("stt", speech().required_any("language"))
+                .optional("tts", speech().required_any("voice")),
+        )
         .optional("http", StaticMap::new().optional("allow", List::new()))
         .optional(
             "secrets",
@@ -204,6 +216,9 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
     };
 
     let mut problem_list = settings.prepare_system_prompts();
+    settings
+        .voice
+        .probe(settings.limits.script_time, &mut problem_list);
     for (key, url) in [("url", &settings.url), ("llm.url", &settings.llm.url)] {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             problem_list.push(format!("{key} must start with http:// or https://"));

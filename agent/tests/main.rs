@@ -50,6 +50,7 @@ fn the_template_is_fine() {
     assert!(output.stderr.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_template_with_every_commented_part_on_is_fine() {
     let mut body = String::new();
@@ -76,19 +77,122 @@ fn the_template_with_every_commented_part_on_is_fine() {
     let skills = directory.path().join("skills");
     fs::write(&script, "def wake(event):\n    return True\n").unwrap();
     fs::create_dir(&skills).unwrap();
+    let stt = directory.path().join("keryx-stt");
+    let tts = directory.path().join("keryx-tts");
+    let taraneh = directory.path().join("ggml-model-f16.bin");
+    let cilla = directory.path().join("cilla");
+    fs::write(&taraneh, []).unwrap();
+    fs::create_dir(&cilla).unwrap();
+    fs::write(cilla.join("model.safetensors"), []).unwrap();
+    speech_cli(
+        &stt,
+        r#"{"version":1,"sources":{"taraneh":{"model_files":["."],"languages":["fa","en"]}}}"#,
+        "printf '%s\\n' '{\"elapsed_ms\":15000}'",
+    );
+    speech_cli(
+        &tts,
+        r#"{"version":1,"sources":{"cilla":{"model_files":["model.safetensors"],"voices":["woman"]}}}"#,
+        "printf '%s\\n' '{\"elapsed_ms\":19000}'",
+    );
     let body = body
         .replace("\"01J...\"", "\"01JC0000000000000000000000\"")
         .replace(
             "\"/var/lib/keryx-agent/wake/sara.star\"",
             &format!("{script:?}"),
         )
-        .replace("\"/var/lib/keryx-agent/skills\"", &format!("{skills:?}"));
+        .replace("\"/var/lib/keryx-agent/skills\"", &format!("{skills:?}"))
+        .replace("\"/usr/local/bin/keryx-stt\"", &format!("{stt:?}"))
+        .replace("\"/usr/local/bin/keryx-tts\"", &format!("{tts:?}"))
+        .replace(
+            "\"/usr/local/share/keryx/voice/taraneh/ggml-model-f16.bin\"",
+            &format!("{taraneh:?}"),
+        )
+        .replace(
+            "\"/usr/local/share/keryx/voice/cilla\"",
+            &format!("{cilla:?}"),
+        );
     let output = check(&body);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
         "agent.toml is fine: 2 wake rules, 0 skills\n"
     );
+}
+
+#[cfg(unix)]
+fn speech_cli(path: &std::path::Path, capabilities: &str, measure: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let body = format!(
+        "#!/bin/sh\ncase \"$1\" in\ncapabilities) printf '%s\\n' '{capabilities}' ;;\n\
+         measure) {measure} ;;\n*) exit 1 ;;\nesac\n"
+    );
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_speech_tools_must_be_available_and_compatible() {
+    let directory = TempDir::new().unwrap();
+    let binary = directory.path().join("keryx-stt");
+    let model = directory.path().join("taraneh.ggml");
+    speech_cli(
+        &binary,
+        r#"{"version":2,"sources":{"taraneh":{"model_files":["."],"languages":["fa"]}}}"#,
+        "exit 1",
+    );
+    let body = format!(
+        "{TEMPLATE}\n[voice.stt]\nbinary = {binary:?}\nsource = \"taraneh\"\nmodel = {model:?}\nlanguage = \"fa\"\n"
+    );
+    let output = check(&body);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("unsupported CLI version 2"));
+
+    let capabilities =
+        r#"{"version":1,"sources":{"taraneh":{"model_files":["."],"languages":["fa"]}}}"#;
+    speech_cli(&binary, capabilities, "exit 1");
+    let output = check(&body);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("voice.stt: model file"));
+    fs::write(&model, []).unwrap();
+    let output = check(&body);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("voice.stt: startup measurement failed"));
+
+    speech_cli(
+        &binary,
+        capabilities,
+        "printf '%s\\n' '{\"elapsed_ms\":\"fast\"}'",
+    );
+    let output = check(&body);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("voice.stt: invalid startup measurement result"));
+
+    speech_cli(
+        &binary,
+        capabilities,
+        "printf '%s\\n' '{\"elapsed_ms\":15000}'",
+    );
+    let output = check(&body);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+}
+
+#[test]
+fn speech_speed_cutoffs_include_two_and_ten_seconds() {
+    use std::time::Duration;
+
+    use keryx_agent::speech::Speed;
+
+    for (elapsed_ms, expected) in [
+        (2_000, "fast"),
+        (2_001, "normal"),
+        (10_000, "normal"),
+        (10_001, "slow"),
+    ] {
+        let speed = Speed::from(Duration::from_millis(elapsed_ms));
+        assert_eq!(serde_json::to_value(speed).unwrap(), expected);
+    }
 }
 
 #[test]

@@ -1995,13 +1995,14 @@ impl Rows {
 }
 
 /// What a tagged command asked that is answered later: a frame by its `ref`, a REST request or a
-/// save by its id, or a message by its local id.
+/// save by its id, an upload by its id, or a message by its local id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TagKey {
     Frame(Ulid),
     Request(u64),
     Save(u64),
     Rows(u64),
+    Upload(u64),
     Local(u64),
 }
 
@@ -5563,6 +5564,7 @@ impl Client {
         }
         let upload = self.next_upload;
         self.next_upload += 1;
+        self.tag_open(TagKey::Upload(upload));
         self.uploads.insert(
             upload,
             Upload {
@@ -5796,8 +5798,17 @@ impl Client {
         self.send_uploaded(upload);
     }
 
+    /// Restores the command's tag after chunk I/O, checkpoints or delayed retries.
+    fn take_upload(&mut self, upload: u64) -> Option<Upload> {
+        let going = self.uploads.remove(&upload)?;
+        if let Some(tag) = self.untag(TagKey::Upload(upload)) {
+            self.tagging = Some(tag);
+        }
+        Some(going)
+    }
+
     fn send_uploaded(&mut self, upload: u64) {
-        let Some(going) = self.uploads.remove(&upload) else {
+        let Some(going) = self.take_upload(upload) else {
             return;
         };
         let handles = going.files.iter().map(|up| up.handle).collect();
@@ -5823,7 +5834,7 @@ impl Client {
 
     /// An upload stopped for good: every file of its message is told, and the message is not sent.
     fn upload_stopped(&mut self, upload: u64, code: &str) {
-        let Some(going) = self.uploads.remove(&upload) else {
+        let Some(going) = self.take_upload(upload) else {
             return;
         };
         for up in going.files {
@@ -6629,7 +6640,14 @@ impl Client {
         self.in_flight.clear();
         self.chats.clear();
         self.later.clear();
-        self.uploads.clear();
+        for (upload, _) in std::mem::take(&mut self.uploads) {
+            if let Some(tag) = self.untag(TagKey::Upload(upload))
+                && let Some(state) = self.tagged.get_mut(&tag)
+                && state.code.is_none()
+            {
+                state.code = Some("device_ended".to_string());
+            }
+        }
         self.downloads.clear();
         self.out.push(Output::Wipe);
         self.out.push(Output::Disconnect);

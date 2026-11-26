@@ -1,0 +1,46 @@
+[package]
+name = "keryx-stt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Offline speech-to-text for Keryx"
+license = "MIT"
+publish = false
+
+[lib]
+name = "taraneh_stt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keryx-stt"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["whisper-rs/cuda"]
+metal = ["whisper-rs/metal"]
+vulkan = ["whisper-rs/vulkan"]
+openblas = ["whisper-rs/openblas"]
+gpu = ["cuda", "vulkan", "metal"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3.5"
+keryx-voice-audio = { path = "../audio" }
+log = "0.4"
+rubato = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+whisper-rs = { version = "0.16", features = ["tracing_backend", "raw-api"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

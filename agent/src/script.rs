@@ -40,6 +40,7 @@ use crate::connect::{
 use crate::index::{DocKind, Filter, directory_size};
 use crate::run::{ContextBudget, Settings};
 use crate::schedule::Cron;
+use crate::speech;
 use crate::store::{NoteRow, OutgoingRow, OutgoingState, OutputRow, Rows, ScheduleRow};
 
 /// How long a read waits for the server, within the script's own limit.
@@ -102,6 +103,11 @@ Unpack module calls as `value, err = module.function(...)`. If `err != None`, re
 can return `None` as its value. `print`, `secret` and standard Starlark functions return directly.
 List results have a named list and a `more` boolean. Pass options by name, like `limit=5`. Times use
 UTC ISO-8601, durations use strings like `"30s"`, and sizes use strings like `"64KiB"`.
+
+Use the server's refusal code and the attempted action to identify a permission restriction.
+`no_permission` means the server denied that operation. `not_member`, `topic_closed`, and
+`moderators_only` describe restrictions in the destination. For a queued write, read the refusal
+code from the matching `sent` event.
 
 ```starlark
 value, err = keryx.message_list(chat, before=seq, topic=topic, thread=thread, limit=10)
@@ -356,8 +362,8 @@ const BUILTIN_LIST: &[Builtin] = &[
         "{seq}",
     ),
     write(
-        "keryx.send_files(chat, path_list, caption=None, kind=None, description_list=None, topic=None, thread=None, reply=None)",
-        "{seq}; kind None: from each file's type; several images and videos become one media_bundle; music is MP3",
+        "keryx.send_files(chat, path_list, caption=None, kind=None, description_list=None, topic=None, thread=None, reply=None, voice_preview=None)",
+        "{seq}; kind None: from each file's type; several images and videos become one media_bundle; music is MP3; voice_preview supplies duration and waveform for a single voice file",
     ),
     write(
         "keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)",
@@ -521,16 +527,31 @@ const BUILTIN_LIST: &[Builtin] = &[
         "llm.attach(path)",
         "{path}; an image for the next LLM input",
     ),
+    change(
+        "speech.transcribe(path, language=None)",
+        "{text, segments: [{start_us, end_us, text}]}; reads a local Ogg Opus or WAV file",
+    ),
+    change(
+        "speech.synthesize(text, voice=None)",
+        "{path, voice_preview: {duration_ms, waveform}}; writes an Ogg Opus note under tmp/",
+    ),
     read("time.now()", "\"2026-11-15T09:12:00Z\""),
     read("time.add(time, duration)", "a time"),
     read("time.diff(a, b)", "a duration, b minus a"),
 ];
 
 /// The fixed system-prompt guide, including the signatures the script runtime uses.
-pub fn guide() -> String {
+pub fn guide(voice: &speech::Settings) -> String {
+    let stt_configured = voice.stt_configured();
+    let tts_configured = voice.tts_configured();
     let mut text = GUIDE.to_string();
     text.push_str("```text\n");
     for builtin in BUILTIN_LIST {
+        if (builtin.signature.starts_with("speech.transcribe(") && !stt_configured)
+            || (builtin.signature.starts_with("speech.synthesize(") && !tts_configured)
+        {
+            continue;
+        }
         if builtin.reach == Reach::Write
             && let Some(signature) = builtin.signature.strip_suffix(')')
         {
@@ -545,6 +566,46 @@ pub fn guide() -> String {
         text.push('\n');
     }
     text.push_str("secret(name) -> a secret handle\n```\n");
+    if stt_configured {
+        text.push_str(
+            r#"
+### Transcribe a voice note
+
+Pass the `path` from `keryx.download` to `speech.transcribe`. It returns the full `text` and
+segments timed in microseconds. Omit `language` to use the configured default.
+
+```starlark
+audio, err = keryx.download(chat, seq)
+if err != None:
+    print(err)
+else:
+    transcript, err = speech.transcribe(audio["path"])
+    print(err if err != None else transcript["text"])
+```
+"#,
+        );
+    }
+    if tts_configured {
+        text.push_str(
+            r#"
+### Make a voice reply
+
+`speech.synthesize` writes an Ogg Opus file under `tmp/`. The result includes its `path`
+and `voice_preview` metadata for the duration and waveform. Omit `voice` to use the configured
+default. Pass the preview when sending the voice note so the recipient can see it before downloading.
+
+```starlark
+note, err = speech.synthesize("سلام")
+if err != None:
+    print(err)
+else:
+    sent, err = keryx.send_files(chat, [note["path"]], kind="voice", topic=topic, thread=thread,
+                                 reply=seq, voice_preview=note["voice_preview"])
+    print(err if err != None else sent)
+```
+"#,
+        );
+    }
     text
 }
 
@@ -955,11 +1016,12 @@ impl Env {
         settings: Arc<Settings>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let globals = globals(&settings.voice);
         Self {
             shared,
             settings,
             runtime,
-            globals: globals(),
+            globals,
             owner: std::sync::Mutex::new(Value::Null),
         }
     }
@@ -980,7 +1042,7 @@ impl Env {
 }
 
 /// The built-ins, Starlark's own extras the model may want, and `print`.
-fn globals() -> Globals {
+fn globals(voice: &speech::Settings) -> Globals {
     let mut builder = GlobalsBuilder::extended_by(&[
         LibraryExtension::StructType,
         LibraryExtension::Map,
@@ -1001,6 +1063,18 @@ fn globals() -> Globals {
     builder.namespace("inbox", inbox_module);
     builder.namespace("llm", llm_module);
     builder.namespace("time", time_module);
+    let stt_configured = voice.stt_configured();
+    let tts_configured = voice.tts_configured();
+    if stt_configured || tts_configured {
+        builder.namespace("speech", |builder| {
+            if stt_configured {
+                speech_stt_module(builder);
+            }
+            if tts_configured {
+                speech_tts_module(builder);
+            }
+        });
+    }
     top_module(&mut builder);
     builder.build()
 }
@@ -1104,6 +1178,8 @@ module!(
 module!(inbox_module, "inbox", [defer]);
 module!(llm_module, "llm", [attach]);
 module!(time_module, "time", [now, add, diff]);
+module!(speech_stt_module, "speech", [transcribe]);
+module!(speech_tts_module, "speech", [synthesize]);
 
 #[starlark_module]
 fn top_module(builder: &mut GlobalsBuilder) {
@@ -1595,7 +1671,7 @@ pub(crate) fn run_wake(env: Arc<Env>, script: &str, event: &Value) -> Result<boo
 
 /// Checks a wake script for `check`: it parses, runs its top level and defines `wake`.
 pub fn check_wake(script: &str) -> Result<(), String> {
-    let globals = globals();
+    let globals = globals(&speech::Settings::default());
     Module::with_temp_heap(|module| {
         let ast = AstModule::parse("wake.star", script.to_string(), &Dialect::Extended)
             .map_err(|error| error.to_string())?;
@@ -1770,6 +1846,8 @@ fn call(context: &Context, name: &str, args: &Args) -> Result<Value, Fail> {
         Some(("inbox", _)) => inbox(context, args),
         Some(("llm", _)) => attach(context, args),
         Some(("time", function)) => time(function, args),
+        Some(("speech", "transcribe")) => transcribe(context, args),
+        Some(("speech", "synthesize")) => synthesize(context, args),
         _ => Err(bad(format!("{name} is not a built-in"))),
     }
 }
@@ -3221,6 +3299,19 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
     if path_list.is_empty() {
         return Err(bad("path_list names at least one file"));
     }
+    let mut preview = None;
+    if args.present("voice_preview") {
+        if path_list.len() != 1 {
+            return Err(bad("voice_preview is for a single voice file"));
+        }
+        let value = serde_json::from_value::<speech::Preview>(args.get("voice_preview").clone())
+            .ok()
+            .filter(speech::Preview::valid)
+            .ok_or_else(|| {
+                bad("voice_preview needs a positive duration_ms and 64 waveform bytes")
+            })?;
+        preview = Some(value);
+    }
     let mut files = Vec::new();
     let mut handles = Vec::new();
     for (at, text) in path_list.iter().enumerate() {
@@ -3233,11 +3324,19 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
         let (mime, guessed) = file_type(&name);
+        let kind = kind.unwrap_or(guessed);
+        let (duration, waveform) = match preview.take() {
+            Some(preview) if kind == ContentKind::Voice => {
+                (Some(preview.duration_ms), Some(preview.waveform))
+            }
+            Some(_) => return Err(bad("voice_preview is for a single voice file")),
+            None => (None, None),
+        };
         let handle = context.env.shared.handle();
         handles.push((handle, path));
         files.push(FileSpec {
             handle,
-            kind: kind.unwrap_or(guessed),
+            kind,
             name,
             mime: mime.to_string(),
             size,
@@ -3250,8 +3349,8 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
                 .map(str::to_string),
             title: None,
             artist: None,
-            duration: None,
-            waveform: None,
+            duration,
+            waveform,
         });
     }
     let command = Command::SendFiles {
@@ -4433,6 +4532,87 @@ fn file(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> {
             Ok(json!({"path": text}))
         }
         _ => Err(bad(format!("file.{function} is not a built-in"))),
+    }
+}
+
+fn speech_failure(error: speech::Error) -> Fail {
+    match error {
+        speech::Error::Timeout => fail("timeout", error.to_string()),
+        _ => fail("internal", error.to_string()),
+    }
+}
+
+fn transcribe(context: &Context, args: &Args) -> Result<Value, Fail> {
+    let tool = context
+        .env
+        .settings
+        .voice
+        .stt
+        .as_ref()
+        .ok_or_else(|| bad("speech.transcribe is unavailable"))?;
+    let language = args.opt_string("language")?;
+    let language = tool
+        .language(language.as_deref())
+        .ok_or_else(|| bad("language is unavailable for the configured speech source"))?;
+    let name = args.string("path")?;
+    let path = context.path(&name, false)?;
+    if !path.is_file() {
+        return Err(fail("not_found", format!("no file at {name}")));
+    }
+    let transcript = context
+        .env
+        .runtime
+        .block_on(tool.transcribe(&path, language, context.remaining()))
+        .map_err(speech_failure)?;
+    Ok(json!(transcript))
+}
+
+fn synthesize(context: &Context, args: &Args) -> Result<Value, Fail> {
+    let tool = context
+        .env
+        .settings
+        .voice
+        .tts
+        .as_ref()
+        .ok_or_else(|| bad("speech.synthesize is unavailable"))?;
+    let voice = args.opt_string("voice")?;
+    let voice = tool
+        .voice(voice.as_deref())
+        .ok_or_else(|| bad("voice is unavailable for the configured speech source"))?;
+    let text = args.string("text")?;
+    if text.trim().is_empty() {
+        return Err(bad("text is empty"));
+    }
+    context.room()?;
+    let name = format!("tmp/speech-{}.ogg", new_id());
+    let path = context.path(&name, true)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| fail("internal", error.to_string()))?;
+    }
+    if path.exists() {
+        return Err(fail(
+            "internal",
+            "could not allocate a path for the voice note",
+        ));
+    }
+    let result = context
+        .env
+        .runtime
+        .block_on(tool.synthesize(&text, &path, voice, context.remaining()))
+        .map_err(speech_failure)
+        .and_then(|preview| {
+            context.room()?;
+            Ok(preview)
+        });
+    match result {
+        Ok(preview) => {
+            context.action(json!({"action": "speech.synthesize", "path": name}));
+            Ok(json!({"path": name, "voice_preview": preview}))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(path);
+            Err(error)
+        }
     }
 }
 

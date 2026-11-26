@@ -97,6 +97,8 @@ moq/            A workspace crate, keryx-moq: the native MoQ client for calls, o
   AGENTS.md     keryx-moq's layout, dependencies and checks
 agent/          A workspace crate, keryx-agent: an LLM agent living in keryx as its own account. Planned
   AGENTS.md     keryx-agent's decisions, what is drafted for the author's approval, and its open questions
+voice/          A separate Cargo workspace for the keryx-stt and keryx-tts CLI tools
+  AGENTS.md     Speech CLI, audio formats, builds, benchmarks and open questions
 ```
 
 **`server/` and `core/` follow the strict rules.** The file lists are closed, code
@@ -120,7 +122,7 @@ and read the same MLS state. One implementation means one thing to audit.
 
 **The workspace is what keeps crypto versions identical** between the server and
 the WASM build, because there is one `Cargo.lock`. Make targets stay inside
-`server/`, `core/`, `web/`, `android/`, `moq/` and `agent/`.
+`server/`, `core/`, `web/`, `android/`, `moq/`, `agent/` and the separate `voice/` workspace.
 
 ## What has been decided
 
@@ -2783,6 +2785,7 @@ first, as everywhere.
 
 - The web client's open questions are in [web/AGENTS.md](web/AGENTS.md), and Android's in
   [android/AGENTS.md](android/AGENTS.md)
+- The speech tools' open questions are in [voice/AGENTS.md](voice/AGENTS.md)
 - CI, release targets and installers
 - Docker: how the web build reaches the image, once the web client is off hold; a health check and a
   compose file

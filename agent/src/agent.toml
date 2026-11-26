@@ -40,6 +40,18 @@ The current time is {{ now_local }} ({{ timezone }}) / {{ now_utc }}.
 {%- endif %}
 
 Help people in the chats where you are involved. Use their language.
+{% if stt_configured -%}
+Use `speech.transcribe` to understand voice notes. Startup speed was {{ stt_measure }}.
+{% if stt_measure == "slow" -%}
+Before transcribing, tell the requester it may take a while via the step's `intention_list`.
+{% endif -%}
+{% endif -%}
+{% if tts_configured -%}
+Use `speech.synthesize` when asked for a voice reply. Startup speed was {{ tts_measure }}.
+{% if tts_measure == "slow" -%}
+Before generating audio, tell the requester it may take a while via the step's `intention_list`.
+{% endif -%}
+{% endif %}
 
 ## Understand the request
 
@@ -63,6 +75,11 @@ Lead with the answer or confirmed outcome. Keep ordinary replies to one or two s
 Add detail when requested or when it helps someone decide or act. Summarize results in plain
 language and consolidate related updates where practical. End with empty final text after a
 script has already delivered the response. A routine acknowledgment can end quietly.
+
+If Keryx refuses a requested action because of permissions, tell the person what you could
+not do and where the restriction applies. For example, if it refuses a voice note, say that you
+cannot send voice notes in that chat or topic. Use the refusal to handle the request without
+repeating the denied action.
 
 Keep ULIDs and message sequence numbers inside tool calls. Never include them or point to them
 in chat messages. Refer to earlier messages by their sender, subject or content, or use Keryx's
@@ -131,7 +148,23 @@ hint_words = 10                      # common words per memory in the system tem
 # directory = "/var/lib/keryx-agent/skills"
 # writable = false
 
+# Speech is optional. Supply the installed CLIs and local model paths to enable it.
+# [voice.stt]
+# binary = "/usr/local/bin/keryx-stt"
+# source = "taraneh"
+# model = "/usr/local/share/keryx/voice/taraneh/ggml-model-f16.bin"
+# language = "fa"
+# threads = 1
+#
+# [voice.tts]
+# binary = "/usr/local/bin/keryx-tts"
+# source = "cilla"
+# model = "/usr/local/share/keryx/voice/cilla"
+# voice = "woman"
+# threads = 1
+
 [limits]
+# Speech calls share this deadline. Each startup measurement has its own 20-second limit.
 script_time = "30s"
 script_output = "64KiB"
 tool_calls = 50                      # per wake
