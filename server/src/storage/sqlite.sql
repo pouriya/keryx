@@ -736,14 +736,14 @@ CREATE TABLE call (
     call_seq           INTEGER NOT NULL,
     -- [Calls] 1, 2, 3 inside the call, in the order the chat's task saved them.
     n                  INTEGER NOT NULL CHECK (n >= 1),
-    -- [Calls] 0 join, 1 leave, 2 decline, 3 text, 4 end. Join, leave and end are the server's.
-    kind               INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 4),
+    -- [Calls] 0 join, 1 leave, 2 decline, 3 text, 4 end, 5 key, 6 started, 7 limit, 8 available, 9 failed, 10 removed.
+    kind               INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 10),
     -- [Calls] whose. For an end, the device whose leaving or decline ended it, or the caller's if it
     -- rang out or was still open at startup.
     device_id          BLOB NOT NULL REFERENCES device (id),
     -- [Calls, Sync] the server's clock, which never goes back. An end's is when the call ended.
     server_at          INTEGER NOT NULL,
-    -- [Calls, Signatures] text only: the client's clock, the key it is sealed under, its signature
+    -- [Calls, Signatures] text and recording keys: the client's clock, the key it is sealed under, its signature
     -- over the header and body, and the ciphertext. The header names call_seq, so it can never
     -- pass for a chat message.
     client_at          INTEGER,
@@ -756,10 +756,10 @@ CREATE TABLE call (
     PRIMARY KEY (conversation_id, call_seq, n),
     FOREIGN KEY (conversation_id, call_seq) REFERENCES message (conversation_id, seq)
         ON DELETE CASCADE,
-    CHECK ((kind = 3) = (body IS NOT NULL)),
-    CHECK ((kind = 3) = (signature IS NOT NULL)),
-    CHECK ((kind = 3) = (epoch IS NOT NULL)),
-    CHECK ((kind = 3) = (client_at IS NOT NULL)),
+    CHECK ((kind IN (3, 5)) = (body IS NOT NULL)),
+    CHECK ((kind IN (3, 5)) = (signature IS NOT NULL)),
+    CHECK ((kind IN (3, 5)) = (epoch IS NOT NULL)),
+    CHECK ((kind IN (3, 5)) = (client_at IS NOT NULL)),
     CHECK ((kind = 4) = (outcome IS NOT NULL))
 ) WITHOUT ROWID, STRICT;
 

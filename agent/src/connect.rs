@@ -1034,7 +1034,10 @@ impl Driver {
                     command: Command::LeaveCall { chat },
                 })
             }
-            Output::CallKey { .. } | Output::LeaveCall { .. } | Output::CallText { .. } => None,
+            Output::CallKey { .. }
+            | Output::LeaveCall { .. }
+            | Output::CallText { .. }
+            | Output::RecordingKeys { .. } => None,
             Output::SaveRows {
                 id,
                 message_list,

@@ -53,6 +53,23 @@ fn path(directory: &Path, chat: Ulid, file: Ulid) -> PathBuf {
     directory.join(chat.to_string()).join(file.to_string())
 }
 
+/// The encrypted relay recording lives with its conversation's other files.
+pub fn recording_path(app: &App, chat: Ulid, call_seq: u64) -> PathBuf {
+    app.settings
+        .files
+        .directory
+        .join(chat.to_string())
+        .join(format!("call-{call_seq}.kcr"))
+}
+
+pub async fn remove_recording(app: &App, chat: Ulid, call_seq: u64) {
+    if let Err(error) = tokio::fs::remove_file(recording_path(app, chat, call_seq)).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(msg = "Could not remove a call recording", error = %error);
+    }
+}
+
 fn failed(error: std::io::Error) -> Refused {
     tracing::error!(msg = "A file's bytes failed", error = %error);
     refused(500, "internal", "Something failed on the server")
@@ -125,6 +142,48 @@ pub async fn sweep(app: &App, chat: Option<Ulid>) -> Result<(), Refused> {
         .await?;
     for (chat, file) in gone {
         remove(app, chat, file).await;
+    }
+    if let Some(chat) = chat {
+        sweep_recordings(app, chat).await?;
+    } else {
+        let mut root = match tokio::fs::read_dir(&app.settings.files.directory).await {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(failed(error)),
+        };
+        while let Some(entry) = root.next_entry().await.map_err(failed)? {
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(chat) = Ulid::parse(name)
+                && entry.file_type().await.map_err(failed)?.is_dir()
+            {
+                sweep_recordings(app, chat).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// When no call is open in a chat, discard its expired or unfinished relay files.
+async fn sweep_recordings(app: &App, chat: Ulid) -> Result<(), Refused> {
+    let mut folder =
+        match tokio::fs::read_dir(app.settings.files.directory.join(chat.to_string())).await {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(failed(error)),
+        };
+    while let Some(entry) = folder.next_entry().await.map_err(failed)? {
+        let name = entry.file_name();
+        let Some(seq) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("call-"))
+            .and_then(|name| name.strip_suffix(".kcr"))
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if !app.storage.recording_available(chat, seq).await? {
+            remove_recording(app, chat, seq).await;
+        }
     }
     Ok(())
 }

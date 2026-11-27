@@ -7,7 +7,7 @@
 //! call does not idle out: it holds the call's state, and nothing about a call is rebuilt from the
 //! database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -95,21 +95,32 @@ pub struct Job {
     pub reply: Option<oneshot::Sender<ServerFrame>>,
 }
 
+/// Why an admitted call socket went away.
+pub enum CallDeparture {
+    HangUp,
+    Forced,
+    Dropped,
+}
+
 /// What a chat's task is asked to do: a frame from the chat's socket, or what the call relay saw.
 pub enum Work {
     Frame(ClientFrame),
     /// A device's call socket asks to be admitted. `close` is how the task closes it later.
     Join {
         call_seq: u64,
+        record: bool,
         close: Closer,
         reply: oneshot::Sender<Result<Joined, Refused>>,
     },
-    /// A device's call socket ended. `clean` is a close on purpose, a leave at once; otherwise the
-    /// device gets the drop grace.
+    /// A device's call socket ended.
     Gone {
         call_seq: u64,
         connection: u64,
-        clean: bool,
+        departure: CallDeparture,
+    },
+    RecordingState {
+        call_seq: u64,
+        kind: CallEventKind,
     },
     /// Text a device sent on its call's `text` track.
     Text {
@@ -429,6 +440,10 @@ struct OpenCall {
     /// When it ends as missed, unless a device of the other account joined first.
     ring_until: Instant,
     answered: bool,
+    recording: Option<Arc<moq::Recorder>>,
+    recording_started: bool,
+    recording_status: Option<CallEventKind>,
+    recording_keys: HashSet<u64>,
     room: Room,
 }
 
@@ -593,6 +608,7 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
         Work::Frame(frame) => frame,
         Work::Join {
             call_seq,
+            record,
             close,
             reply,
         } => {
@@ -601,7 +617,7 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                     operation!(
                         "CallJoin",
                         "call_join",
-                        run_join(app, state, session, call_seq, close)
+                        run_join(app, state, session, call_seq, record, close)
                     )
                 })
                 .await;
@@ -613,20 +629,38 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
         Work::Gone {
             call_seq,
             connection,
-            clean,
+            departure,
         } => {
             let result = TRACE
                 .scope(trace, async {
                     operation!(
                         "CallGone",
                         "call_gone",
-                        run_gone(app, state, session, call_seq, connection, clean)
+                        run_gone(app, state, session, call_seq, connection, departure)
                     )
                 })
                 .await;
             if let Err(refusal) = result {
                 tracing::error!(
                     msg = "Could not record a call socket's end",
+                    code = refusal.code
+                );
+            }
+            return;
+        }
+        Work::RecordingState { call_seq, kind } => {
+            let result = TRACE
+                .scope(trace, async {
+                    operation!(
+                        "CallRecording",
+                        "call_recording",
+                        record_call_state(app, state, session, call_seq, kind)
+                    )
+                })
+                .await;
+            if let Err(refusal) = result {
+                tracing::warn!(
+                    msg = "Could not save a call recording state",
                     code = refusal.code
                 );
             }
@@ -777,15 +811,17 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 }
                 ClientFrame::CallEvent {
                     reference,
-                    chat,
                     call_seq,
                     kind,
+                    sealed,
+                    ..
                 } => {
                     let result = operation!(
                         "CallEvent",
                         "call_event",
-                        run_call_event(app, state, session, reference, chat, call_seq, kind)
-                    );
+                        run_call_event(app, state, session, call_seq, kind, sealed)
+                    )
+                    .map(|()| ServerFrame::Done { reference });
                     Some(answer_of(reference, result))
                 }
                 // Never reaches a chat's task, and an event has no answer to refuse with.
@@ -868,6 +904,13 @@ async fn run_send(
     };
     let device = session.device()?;
     let mut frame = *frame;
+    if frame.record
+        && (frame.kind != Kind::Content
+            || frame.content_kind != Some(ContentKind::Call)
+            || !frame.encrypted)
+    {
+        return Err(bad("Only an encrypted call start can request recording"));
+    }
     let grouped = matches!(access.chat_type, ChatType::Group | ChatType::Channel);
 
     // What the schema's checks would refuse is refused here first, with a reason.
@@ -999,6 +1042,7 @@ async fn run_send(
     let mut body_limit = None;
     let mut others = false;
     let mut history = None;
+    let mut removed_call = None;
     match frame.kind {
         Kind::Content => {
             if let Some(content_kind) = frame.content_kind {
@@ -1040,6 +1084,9 @@ async fn run_send(
                     "That message does not exist",
                 ));
             };
+            if frame.kind == Kind::Delete && target.content_kind == Some(ContentKind::Call) {
+                removed_call = frame.pointer_seq;
+            }
             // Only the sender edits, so nobody's words can be made to look like theirs. In a group
             // or channel a role may delete others' messages, but a moderator never an owner's. A
             // membership line is nobody's own, so owners and moderators remove it, whoever acted.
@@ -1542,6 +1589,15 @@ async fn run_send(
                 next_n: 1,
                 ring_until: Instant::now() + ring,
                 answered: false,
+                recording: frame.record.then(|| {
+                    Arc::new(moq::Recorder::new(
+                        file::recording_path(app, chat, seq),
+                        app.settings.limits.call_recording,
+                    ))
+                }),
+                recording_started: false,
+                recording_status: None,
+                recording_keys: HashSet::new(),
                 room,
             });
         }
@@ -1601,6 +1657,15 @@ async fn run_send(
         .collect();
     push_lines(app, &line_to, line_list);
     push_folders(app, &gone_list).await?;
+    if let Some(call_seq) = removed_call {
+        if let Some(call) = state.call.as_mut().filter(|call| call.seq == call_seq)
+            && let Some(recording) = call.recording.take()
+        {
+            recording.finish(false).await;
+            call.recording_started = false;
+        }
+        file::remove_recording(app, chat, call_seq).await;
+    }
     for file in frame.remove {
         file::remove(app, chat, file).await;
     }
@@ -1712,40 +1777,121 @@ pub async fn push_folders(app: &App, account_list: &[Ulid]) -> Result<(), Refuse
     Ok(())
 }
 
-/// A decline, from the other account's device, while the call rings. In a direct chat it ends the call
-/// at once as missed.
+/// A decline while ringing or a joined device's signed, sealed replay key.
 async fn run_call_event(
     app: &Arc<App>,
     state: &mut ChatState,
     session: Session,
-    reference: Ulid,
-    chat: Ulid,
     call_seq: u64,
     kind: CallEventKind,
-) -> Result<ServerFrame, Refused> {
+    sealed: Option<CallText>,
+) -> Result<(), Refused> {
+    let chat = state.chat;
     check(app, &Caller::Session(session), Need::Member(chat)).await?;
     let device = session.device()?;
-    if kind != CallEventKind::Decline {
-        return Err(bad("Only a decline comes over the chat's socket"));
-    }
-    let Some(call) = state.call.as_ref().filter(|call| call.seq == call_seq) else {
+    let Some(call) = state.call.as_mut().filter(|call| call.seq == call_seq) else {
         return Err(refused(409, "call_ended", "That call has ended"));
     };
-    if call.caller == session.account {
-        return Err(bad("Only the other account declines a call"));
+    match (kind, sealed) {
+        (CallEventKind::Decline, None) => {
+            if call.caller == session.account {
+                return Err(bad("Only the other account declines a call"));
+            }
+            if call.answered {
+                return Err(refused(409, "call_answered", "That call was answered"));
+            }
+            end_call(
+                app,
+                chat,
+                state,
+                Some((CallEventKind::Decline, device)),
+                device,
+            )
+            .await
+        }
+        (CallEventKind::RecordingKey, Some(sealed)) => {
+            if !call.recording_started || !call.room.sockets.contains_key(&device) {
+                return Err(bad("Join the recorded call before saving a recording key"));
+            }
+            if sealed.body.0.len() as u64 > app.settings.limits.body.call {
+                return Err(refused(
+                    413,
+                    "body_too_large",
+                    "That recording key is too large",
+                ));
+            }
+            let epoch = sealed.epoch;
+            if call.recording_keys.contains(&epoch) {
+                return Ok(());
+            }
+            let mut events = call.events(chat, &[(kind, device)], app.storage.saved_now());
+            let Some(event) = events.first_mut() else {
+                return Err(bad("A recording key needs a call event"));
+            };
+            event.client_at = Some(sealed.client_at);
+            event.epoch = Some(epoch);
+            event.signature = Some(sealed.signature.clone());
+            event.body = Some(sealed.body.clone());
+            let Some(device_key) = app.storage.device_key(device).await? else {
+                return Err(bad("The recording device is unknown"));
+            };
+            let (Some(header), Ok(signature), Ok(public)) = (
+                event.header(),
+                sealed.signature.0.as_slice().try_into(),
+                device_key.public_key.as_slice().try_into(),
+            ) else {
+                return Err(bad("A recording key needs a device signature"));
+            };
+            if keryx_core::mls::verify_message(&header, &sealed.body.0, signature, public).is_err()
+            {
+                return Err(bad("That recording key's signature is invalid"));
+            }
+            save_recording_events(app, chat, call, events).await?;
+            call.recording_keys.insert(epoch);
+            Ok(())
+        }
+        _ => Err(bad(
+            "Only a decline or recording key comes over the chat socket",
+        )),
     }
-    if call.answered {
-        return Err(refused(409, "call_answered", "That call was answered"));
+}
+
+async fn save_recording_events(
+    app: &Arc<App>,
+    chat: Ulid,
+    call: &mut OpenCall,
+    events: Vec<CallEvent>,
+) -> Result<(), Refused> {
+    app.storage.save_call(events.clone()).await?;
+    call.next_n += events.len() as u64;
+    publish(&mut call.room.events, &events);
+    let member_list = app.storage.member_accounts(chat).await?;
+    for event in events {
+        app.hub
+            .deliver(&member_list, None, &ServerFrame::CallEvent(Box::new(event)));
     }
-    end_call(
-        app,
-        chat,
-        state,
-        Some((CallEventKind::Decline, device)),
-        device,
-    )
-    .await?;
-    Ok(ServerFrame::Done { reference })
+    Ok(())
+}
+
+async fn record_call_state(
+    app: &Arc<App>,
+    state: &mut ChatState,
+    session: Session,
+    call_seq: u64,
+    kind: CallEventKind,
+) -> Result<(), Refused> {
+    let device = session.device()?;
+    let chat = state.chat;
+    let Some(call) = state.call.as_mut().filter(|call| call.seq == call_seq) else {
+        return Ok(());
+    };
+    if call.recording_status == Some(kind) {
+        return Ok(());
+    }
+    let events = call.events(chat, &[(kind, device)], app.storage.saved_now());
+    save_recording_events(app, chat, call, events).await?;
+    call.recording_status = Some(kind);
+    Ok(())
 }
 
 /// The ring or a dropped device's grace ran out. Nobody else joined in time: the call ends as missed,
@@ -1782,6 +1928,7 @@ async fn run_join(
     state: &mut ChatState,
     session: Session,
     call_seq: u64,
+    record: bool,
     close: Closer,
 ) -> Result<Joined, Refused> {
     let device = session.device()?;
@@ -1789,11 +1936,19 @@ async fn run_join(
     let Some(call) = state.call.as_mut().filter(|call| call.seq == call_seq) else {
         return Err(refused(409, "call_ended", "That call has ended"));
     };
+    if call.recording.is_some() && session.account != call.caller && !record {
+        return Err(refused(
+            403,
+            "recording_consent_required",
+            "Accept recording before joining this call",
+        ));
+    }
     call.room.next_connection += 1;
     let connection = call.room.next_connection;
     let joined = Joined {
         shared: call.room.shared.clone(),
         connection,
+        recording: call.recording.clone(),
     };
     let socket = Socket { connection, close };
     if let Some(old) = call.room.sockets.insert(device, socket) {
@@ -1806,17 +1961,39 @@ async fn run_join(
         return Ok(joined);
     }
     let answers = session.account != call.caller && !call.answered;
-    let event_list = call.events(
-        chat,
-        &[(CallEventKind::Join, device)],
-        app.storage.saved_now(),
-    );
+    let mut kinds = vec![(CallEventKind::Join, device)];
+    let recording_status = if answers {
+        match &call.recording {
+            Some(recording) => Some(recording.start().await),
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(status) = recording_status {
+        kinds.push((status, device));
+    }
+    let event_list = call.events(chat, &kinds, app.storage.saved_now());
     let saved = app.storage.save_call(event_list.clone()).await;
     if let Err(error) = saved {
         call.room.sockets.remove(&device);
+        if recording_status.is_some()
+            && let Some(recording) = &call.recording
+        {
+            recording.finish(false).await;
+        }
         return Err(error.into());
     }
-    call.next_n += 1;
+    call.next_n += event_list.len() as u64;
+    if let Some(status) = recording_status {
+        call.recording_started = status == CallEventKind::RecordingStarted;
+        if call.recording_started
+            && let Some(recording) = &call.recording
+        {
+            recording.admit();
+        }
+        call.recording_status = Some(status);
+    }
     if answers {
         call.answered = true;
     }
@@ -1825,7 +2002,11 @@ async fn run_join(
     for event in event_list {
         app.hub.deliver(
             &member_list,
-            Some(device),
+            if event.kind == CallEventKind::Join {
+                Some(device)
+            } else {
+                None
+            },
             &ServerFrame::CallEvent(Box::new(event)),
         );
     }
@@ -1835,15 +2016,15 @@ async fn run_join(
     Ok(joined)
 }
 
-/// A device's call socket ended. A clean close is a leave at once; a drop gets the grace, and a
-/// socket a newer one replaced writes nothing.
+/// Hanging up ends a direct call for both accounts. A relay refusal leaves at once, a drop gets
+/// the grace, and a socket a newer one replaced writes nothing.
 async fn run_gone(
     app: &Arc<App>,
     state: &mut ChatState,
     session: Session,
     call_seq: u64,
     connection: u64,
-    clean: bool,
+    departure: CallDeparture,
 ) -> Result<(), Refused> {
     let device = session.device()?;
     let Some(call) = &mut state.call else {
@@ -1857,8 +2038,20 @@ async fn run_gone(
         _ => return Ok(()),
     }
     call.room.sockets.remove(&device);
-    if clean {
-        return leave(app, state.chat, state, device).await;
+    let chat = state.chat;
+    match departure {
+        CallDeparture::HangUp => {
+            return end_call(
+                app,
+                chat,
+                state,
+                Some((CallEventKind::Leave, device)),
+                device,
+            )
+            .await;
+        }
+        CallDeparture::Forced => return leave(app, chat, state, device).await,
+        CallDeparture::Dropped => {}
     }
     let grace = match app.settings.calls.test_grace {
         Some(seconds) => Duration::from_secs(seconds),
@@ -1963,7 +2156,7 @@ async fn run_call_text(
 
 /// Ends the open call, after `first` if given, as missed unless it was answered. It tells the chat's
 /// online devices and everyone in the call, then closes every call socket still open with
-/// `call_ended`. `first`'s own device is left out on the chat's socket, as it knows already.
+/// `call_ended`. Deliver a decline to its own device too, so its archive can show the outcome.
 async fn end_call(
     app: &Arc<App>,
     chat: Ulid,
@@ -1974,8 +2167,17 @@ async fn end_call(
     let Some(call) = &state.call else {
         return Ok(());
     };
-    let mut kind_list = Vec::with_capacity(2);
+    let mut kind_list = Vec::with_capacity(4);
     kind_list.extend(first);
+    if let Some(recording) = &call.recording {
+        let (limited, finished) = recording.finish(!call.recording_keys.is_empty()).await;
+        if limited && call.recording_status != Some(CallEventKind::RecordingLimit) {
+            kind_list.push((CallEventKind::RecordingLimit, ender));
+        }
+        if let Some(status) = finished.filter(|status| Some(*status) != call.recording_status) {
+            kind_list.push((status, ender));
+        }
+    }
     kind_list.push((CallEventKind::End, ender));
     let mut event_list = call.events(chat, &kind_list, app.storage.saved_now());
     // The end carries the outcome, so the call's rows hold everything about it.
@@ -2000,10 +2202,7 @@ async fn end_call(
     }
     let member_list = app.storage.member_accounts(chat).await?;
     for event in event_list {
-        let except = match event.kind {
-            CallEventKind::End => None,
-            _ => Some(event.device),
-        };
+        let except = (event.kind == CallEventKind::Leave).then_some(event.device);
         app.hub.deliver(
             &member_list,
             except,

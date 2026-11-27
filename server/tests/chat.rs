@@ -251,6 +251,7 @@ fn sealed_as(
         thread_seq: None,
         action: None,
         chat_key: None,
+        record: false,
     }
 }
 
@@ -308,6 +309,7 @@ fn commit_frame(
         thread_seq: None,
         action: None,
         chat_key: None,
+        record: false,
     }
 }
 
@@ -785,6 +787,7 @@ fn a_new_device_cannot_remove_its_notice_but_an_older_one_can() {
             thread_seq: None,
             action: None,
             chat_key: None,
+            record: false,
         }
     };
 
@@ -3883,6 +3886,7 @@ fn call_event_frame(chat: Ulid, call_seq: u64, kind: CallEventKind) -> (ClientFr
         chat,
         call_seq,
         kind,
+        sealed: None,
     };
     (frame, wanted)
 }
@@ -3980,7 +3984,8 @@ fn a_chat_has_one_open_call_and_a_decline_ends_it_as_missed() {
         (ended.kind, ended.n, ended.device),
         (CallEventKind::End, 2, babak_device)
     );
-    // The decliner's own device has its answer, so the end is the first event it gets.
+    // The declining device needs the saved row for its own history as well.
+    assert_eq!(call_event(&mut pair.babak_socket), declined);
     let ended = call_event(&mut pair.babak_socket);
     assert_eq!((ended.kind, ended.n), (CallEventKind::End, 2));
 
@@ -4051,7 +4056,7 @@ fn deleting_an_open_call_ends_it_first() {
 
 /// Joins a call's MoQ as this person's device, through keryx-moq, the tests' call client.
 fn join_call(server: &Server, person: &Person, chat: Ulid, call_seq: u64) -> keryx_moq::Call {
-    let (key, index_list) = person.device.call_key(chat).unwrap();
+    let (key, index_list) = person.device.call_key(chat, call_seq).unwrap();
     let url = format!(
         "{}/api/v1/calls/{chat}/{call_seq}/moq",
         server.origin.replace("http://", "ws://")
@@ -4208,19 +4213,19 @@ fn joining_answers_a_call_and_media_and_text_flow_through_the_relay() {
     );
     on_call(&babak_call, is_event(CallEventKind::Text, 3));
 
-    // A clean close is a leave at once, and the last one to leave ends the call.
+    // One participant hanging up ends the direct call, while the other one's socket is still open.
     drop(sara_call);
-    let left = moq_event(on_call(&babak_call, is_event(CallEventKind::Leave, 4)));
-    assert_eq!(left.device, sara_device);
-    drop(babak_call);
-    // Sara's chat socket gets every event but her own leave.
+    let left = call_event(&mut pair.babak_socket);
+    assert_eq!(
+        (left.kind, left.n, left.device),
+        (CallEventKind::Leave, 4, sara_device)
+    );
     let ended = call_event(&mut pair.sara_socket);
     assert_eq!(
         (ended.kind, ended.n, ended.device),
-        (CallEventKind::Leave, 5, babak_device)
+        (CallEventKind::End, 5, sara_device)
     );
-    let ended = call_event(&mut pair.sara_socket);
-    assert_eq!((ended.kind, ended.n), (CallEventKind::End, 6));
+    assert_eq!(call_closed(&babak_call), (1000, "call_ended".to_string()));
     let end = call_end(&mut pair.babak_socket, chat, call_seq).unwrap();
     assert_eq!(end.outcome, Some(CallOutcome::Answered));
     let mut kind_list = Vec::new();
@@ -4233,7 +4238,6 @@ fn joining_answers_a_call_and_media_and_text_flow_through_the_relay() {
             CallEventKind::Join,
             CallEventKind::Join,
             CallEventKind::Text,
-            CallEventKind::Leave,
             CallEventKind::Leave,
             CallEventKind::End
         ]

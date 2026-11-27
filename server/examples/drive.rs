@@ -445,7 +445,8 @@ impl App {
                 Output::JoinCall { .. }
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }
-                | Output::CallText { .. } => None,
+                | Output::CallText { .. }
+                | Output::RecordingKeys { .. } => None,
                 // Nothing here shows a chat's history, so its call rows and events are not kept.
                 Output::SaveRows {
                     id, message_list, ..
@@ -925,6 +926,7 @@ fn main() {
                     chat,
                     video: false,
                     voice: true,
+                    record: false,
                 });
                 app.wait(|event| matches!(event, Event::Sent { .. } | Event::Message { .. }));
                 println!("ringing");

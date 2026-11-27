@@ -138,6 +138,8 @@ and photo are yours to set, through the routes below, signed by your own device.
     GET  /files/{id}                      -> size, chunks, received
     GET  /files/{id}/chunks/{n}           -> the encrypted chunk's raw bytes
     GET  /calls/{chat}/{seq}/moq          a WebSocket: the call's MoQ, while the call is open
+    GET  /calls/{chat}/{seq}/recording    the ended call's encrypted relay file
+    DELETE /calls/{chat}/{seq}/recording  remove only the recording
     GET  /stickers                        -> pack_list{id, name, sticker_list{id, emoji?, width, height,
                                              size}}, also with sticker.manage
     GET  /stickers/{id}                   -> the sticker's WebP, which never changes
@@ -384,12 +386,30 @@ comes after the upgrade, as close code 4403 with the refusal's code as the reaso
 `call_ended`. A device publishes the broadcast named by its device id, with `state`, `audio`, `video`
 and `text` tracks, every frame sealed with SFrame and every MoQ timestamp zero. It reads the others'
 broadcasts and the broadcast `server`, whose `events` track carries each call event's JSON, text
-included. A join by the other account answers the call. A clean close is a leave at once; a socket
-that drops gets 10 seconds to come back before it counts as a leave, and the last device to leave
-ends the call. A frame over the server's limit closes the socket with 4403 `frame_too_large`, and
+included. A join by the other account answers the call. A clean client close ends the direct call
+for both accounts. A socket that drops gets 10 seconds to come back before it counts as a leave.
+A dropped or refused socket ends the call if no device remains. A frame over the server's limit
+closes the socket with 4403 `frame_too_large`, and
 text that is not `{client_at, epoch, signature, body}` with 4403 `bad_frame`. When the call ends, open
 call sockets close with 1000 `call_ended`, and a newer socket from the same device closes the older
 one with 1000 `replaced`. A decline after the call was answered is refused with `call_answered`.
+
+A call start may request recording with `record: true` in its encrypted body and its send envelope.
+The other account must join with `?record=true` for those calls. Once it does, the relay saves a
+`recording_started` call event (kind 6). A joined device submits one epoch's signed and sealed
+replay key as `call_event` with kind 5 and `sealed` containing the same fields as call text. Its
+encrypted body is `{secret, index_list}`, bound to the chat, call sequence and MLS epoch.
+The participant's current and restored devices recover replay keys through sync.
+
+The relay keeps one encrypted recording file, capped by `[limits] call_recording` (10 MiB by default).
+At the limit, kind 7 is saved and the call continues. At hang-up kind 8 makes the finished file
+available to conversation members. Kind 9 reports failure. The binary file starts with `KCR1`.
+Each frame has one track byte (0 audio, 1 video, 2 state), a 16-byte sender id, an 8-byte
+big-endian relay time in milliseconds, a 4-byte big-endian frame length and the original SFrame
+bytes with their key id. The relay has none of the media keys. The recording follows the original
+call message's retention. Either participant can DELETE a finished recording at the same URL.
+Kind 10 records its removal and syncs to both accounts. The call message and text stay in the
+archive.
 
 ## Common refusal codes
 

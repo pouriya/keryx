@@ -474,6 +474,7 @@ pub struct Limits {
     pub key_packages: u64,
     pub call_frame: usize,
     pub call_cache: usize,
+    pub call_recording: usize,
     /// An account's folders, not counting `all`.
     pub folders: usize,
     /// How many settings an account may keep.
@@ -505,6 +506,7 @@ impl Default for Limits {
             key_packages: 100,
             call_frame: 256 * 1024,
             call_cache: 16 * 1024 * 1024,
+            call_recording: 10 * 1024 * 1024,
             folders: 20,
             kv_keys: 64,
             group_members: 200,
@@ -6242,11 +6244,83 @@ async fn upgrade_of(
     Ok((upgrade, caller))
 }
 
+#[derive(Deserialize)]
+struct CallQuery {
+    #[serde(default)]
+    record: bool,
+}
+
+async fn get_recording(
+    State(app): Shared,
+    headers: HeaderMap,
+    Path((chat, seq)): Path<(String, String)>,
+) -> Response {
+    let result = operation!("GetRecording", "get_recording", async {
+        let chat = path_id(&chat)?;
+        let seq = chunk_number(&seq)?;
+        let caller = caller_of(&app, &headers).await?;
+        check(&app, &caller, Need::Member(chat)).await?;
+        if !app.storage.recording_available(chat, seq).await? {
+            return Err(refused(
+                404,
+                "not_found",
+                "There is no recording of that call",
+            ));
+        }
+        let bytes = tokio::fs::read(file::recording_path(&app, chat, seq))
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    refused(404, "not_found", "There is no recording of that call")
+                } else {
+                    tracing::warn!(msg = "Could not read a call recording", error = %error);
+                    refused(500, "internal", "Something failed on the server")
+                }
+            })?;
+        Ok(bytes)
+    });
+    match result {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn delete_recording(
+    State(app): Shared,
+    headers: HeaderMap,
+    Path((chat, seq)): Path<(String, String)>,
+) -> Response {
+    respond(operation!("DeleteRecording", "delete_recording", async {
+        let chat = path_id(&chat)?;
+        let call_seq = chunk_number(&seq)?;
+        let caller = caller_of(&app, &headers).await?;
+        check(&app, &caller, Need::Member(chat)).await?;
+        let device = caller.session()?.device()?;
+        if let Some(event) = app
+            .storage
+            .remove_recording(chat, call_seq, device, app.storage.saved_now())
+            .await?
+        {
+            let members = app.storage.member_accounts(chat).await?;
+            app.hub
+                .deliver(&members, None, &ServerFrame::CallEvent(Box::new(event)));
+            file::remove_recording(&app, chat, call_seq).await;
+        }
+        Ok(())
+    }))
+}
+
 /// A device's socket to a call's MoQ. Admission and refusals happen after the upgrade, in the relay.
 async fn call_socket(
     State(app): Shared,
     headers: HeaderMap,
     Path((chat, seq)): Path<(String, String)>,
+    Query(query): Query<CallQuery>,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let chat = match path_id(&chat) {
@@ -6267,7 +6341,15 @@ async fn call_socket(
         .max_frame_size(frame_limit);
     let spoke_version = upgrade.selected_protocol().is_some();
     upgrade.on_upgrade(move |socket| {
-        moq::connection(app, socket, caller, spoke_version, chat, call_seq)
+        moq::connection(
+            app,
+            socket,
+            caller,
+            spoke_version,
+            chat,
+            call_seq,
+            query.record,
+        )
     })
 }
 
@@ -6558,6 +6640,10 @@ fn router(app: Arc<App>, www: &FilePath) -> Router {
         .route("/api/v1", get(guide))
         .route("/api/v1/ws", get(websocket))
         .route("/api/v1/calls/{chat}/{seq}/moq", get(call_socket))
+        .route(
+            "/api/v1/calls/{chat}/{seq}/recording",
+            get(get_recording).delete(delete_recording),
+        )
         .route("/api/v1/captcha", get(captcha_route))
         .route("/api/v1/public/features", get(features))
         .route("/api/v1/register", post(register))

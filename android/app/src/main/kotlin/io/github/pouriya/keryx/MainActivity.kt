@@ -43,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -62,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -236,7 +236,12 @@ class MainActivity : ComponentActivity() {
     private var starting: String? = null
     private var startingLocal: Long? = null
     private val sendingAttachments = HashMap<Long, Event.Pending>()
-    private var wantVideo = false
+    private val callPreview = mutableStateOf<CallPreview?>(null)
+    private val callDetail = mutableStateOf<Pair<String, Long>?>(null)
+    private val callArchive = mutableStateOf<List<ShownCallEvent>?>(null)
+    private var playCallOnOpen = false
+    private var callDevices = CallDevices()
+    private var outgoingCall: String? = null
     private var granted: (() -> Unit)? = null
 
     /** Each file asked for by its id, its download's handle, and each handle's progress as shown. */
@@ -325,10 +330,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 },
-                { chat, seq, outcome ->
+                { chat, seq, status ->
                     runOnUiThread {
-                        val video = list.rows.firstOrNull { it.id == chat }?.callVideo ?: return@runOnUiThread
-                        list.callStatus(chat, seq, callLabel(video, outcome == 0))
+                        updateCallOutcome(chat, seq, status.outcome, status)
                     }
                 },
                 { runOnUiThread { blink() } },
@@ -374,7 +378,48 @@ class MainActivity : ComponentActivity() {
                 LocalTrying provides trying.value,
             ) {
                 MaterialTheme(colorScheme = if (isDark()) darkColorScheme() else lightColorScheme()) {
-                    CompositionLocalProvider(LocalProfiles provides profiles, LocalGroups provides groupHost) { Screen(joined) }
+                    CompositionLocalProvider(LocalProfiles provides profiles, LocalGroups provides groupHost) {
+                        Box(Modifier.fillMaxSize()) {
+                            val detail = callDetail.value?.takeIf { it.first == talk.chat }
+                            val bubble =
+                                detail?.let { talk.bySeq(it.second) }
+                                    ?.takeIf { joined == null && callPreview.value == null }
+                            Box(
+                                Modifier.fillMaxSize().then(
+                                    if (bubble == null) Modifier else Modifier.clearAndSetSemantics {},
+                                ),
+                            ) { Screen(joined) }
+                            if (joined == null && callPreview.value == null) {
+                                if (detail != null && bubble != null) {
+                                    val (chat, seq) = detail
+                                    val (peer, name) = callPeer(chat)
+                                    CallDetailScreen(
+                                        bubble = bubble,
+                                        peer = peer,
+                                        name = name,
+                                        events = callArchive.value,
+                                        autoPlay = playCallOnOpen,
+                                        loadRecording = { engine.replay(chat, seq) },
+                                        removeRecording = { engine.removeRecording(chat, seq) },
+                                        onBack = ::closeCallDetail,
+                                    )
+                                }
+                                ringing.value?.let { call ->
+                                    val (peer, name) = callPeer(call.chat, call.account)
+                                    IncomingCall(
+                                        peer = peer,
+                                        name = name,
+                                        recordingRequested = call.call?.record == true,
+                                        onAnswer = { answer(call) },
+                                        onDecline = {
+                                            ringing.value = null
+                                            engine.send(Command.DeclineCall(call.chat, call.seq))
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -382,24 +427,48 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Screen(joined: CallSession?) {
+        val preview = callPreview.value
         if (joined != null) {
-            Surface(Modifier.fillMaxSize()) {
-                CallScreen(
-                    joined,
-                    {
-                            on ->
-                        if (on) {
-                            withPermissions(
-                                Manifest.permission.CAMERA,
-                            ) { joined.video(has(Manifest.permission.CAMERA)) }
-                        } else {
-                            joined.video(false)
-                        }
-                    },
-                    { said -> if (said.isNotBlank()) engine.send(Command.CallText(joined.chat, joined.callSeq, said)) },
-                    { engine.send(Command.LeaveCall(joined.chat)) },
-                )
-            }
+            val (peer, name) = callPeer(joined.chat)
+            CallScreen(
+                session = joined,
+                peer = peer,
+                name = name,
+                microphone = { on ->
+                    callPermission(Manifest.permission.RECORD_AUDIO, on) {
+                        if (session.value === joined) joined.microphone(it)
+                    }
+                },
+                video = { on ->
+                    callPermission(Manifest.permission.CAMERA, on) {
+                        if (session.value === joined) joined.video(it)
+                    }
+                },
+                say = { said -> engine.send(Command.CallText(joined.chat, joined.callSeq, said)) },
+                hangUp = { engine.send(Command.LeaveCall(joined.chat)) },
+            )
+        } else if (preview != null) {
+            val (_, name) = callPeer(preview.chat)
+            val local = me.value
+            val ownName = local?.let { people[it]?.display_name ?: people[it]?.username } ?: username.value
+            CallPreviewScreen(
+                preview = preview,
+                name = name,
+                local = local,
+                ownName = ownName,
+                onBack = { callPreview.value = null },
+                onMicrophone = { on ->
+                    callPermission(Manifest.permission.RECORD_AUDIO, on) {
+                        if (callPreview.value === preview) preview.microphone = it
+                    }
+                },
+                onCamera = { on ->
+                    callPermission(Manifest.permission.CAMERA, on) {
+                        if (callPreview.value === preview) preview.camera = it
+                    }
+                },
+                onJoin = { joinFromPreview(preview) },
+            )
         } else {
             when (place.value) {
                 Place.Welcome -> Welcome(language.value, ::chooseLanguage) { place.value = Place.Setup }
@@ -472,7 +541,6 @@ class MainActivity : ComponentActivity() {
                                 me = me.value,
                                 unread = unreadCounts,
                                 rows = list.rows,
-                                ringing = ringing.value,
                                 found = found,
                                 foundFor = foundFor.value,
                                 folders = folders,
@@ -489,11 +557,6 @@ class MainActivity : ComponentActivity() {
                                 onPerson = { account -> engine.send(Command.StartChat(account.id)) },
                                 onOpen = { row -> openChat(row.id) },
                                 onProfile = { profileOf.value = it },
-                                onAnswer = ::answer,
-                                onDecline = { call ->
-                                    engine.send(Command.DeclineCall(call.chat, call.seq))
-                                    ringing.value = null
-                                },
                                 onNew = { newMenu.value = true },
                                 newOpen = newMenu.value,
                                 onRequests = { chat -> groupOpen.value = chat to GroupSub.Requests },
@@ -884,7 +947,7 @@ class MainActivity : ComponentActivity() {
             5 -> text ?: getString(R.string.kind_video)
             6 -> text ?: getString(R.string.kind_doc)
             7 -> text ?: getString(R.string.kind_file)
-            8 -> callLabel(bubble.call?.video == true, bubble.callOutcome == 0)
+            8 -> callLabel(bubble.callOutcome == 0)
             9 -> text ?: getString(R.string.kind_bundle)
             CONTENT_QUESTION -> text ?: bubble.question?.let(::firstQuestion).orEmpty()
             CONTENT_ANSWER -> getString(R.string.kind_answered)
@@ -906,7 +969,7 @@ class MainActivity : ComponentActivity() {
             5 -> text ?: getString(R.string.kind_video)
             6 -> text ?: getString(R.string.kind_doc)
             7 -> text ?: getString(R.string.kind_file)
-            8 -> callLabel(message.call?.video == true, message.call_outcome == 0)
+            8 -> callLabel(message.call_outcome == 0)
             9 -> text ?: getString(R.string.kind_bundle)
             CONTENT_QUESTION -> text ?: message.question?.let(::firstQuestion).orEmpty()
             CONTENT_ANSWER -> getString(R.string.kind_answered)
@@ -924,17 +987,7 @@ class MainActivity : ComponentActivity() {
     private fun suggestionPreview(suggestion: Suggestion?): String =
         suggestion?.folder?.let { getString(R.string.suggestion_preview, it.name.trim()) } ?: getString(R.string.suggestion_unknown)
 
-    /** A call's preview: missed or not, and video when the caller had it on. */
-    private fun callLabel(
-        video: Boolean,
-        missed: Boolean,
-    ): String =
-        when {
-            missed && video -> getString(R.string.call_missed_video)
-            missed -> getString(R.string.call_missed_voice)
-            video -> getString(R.string.call_video)
-            else -> getString(R.string.call_voice)
-        }
+    private fun callLabel(missed: Boolean) = getString(if (missed) R.string.call_missed else R.string.call_title)
 
     private fun onAddress(value: String) {
         address.value = value
@@ -1470,10 +1523,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 talk.sent(event)
-                list.sent(event.chat, event.seq, event.saved_at)
                 if (event.local == startingLocal) {
                     startingLocal = null
-                    engine.send(Command.JoinCall(event.chat, event.seq))
+                    list.showCall(event.chat, event.seq, event.saved_at, mine = true, preview = callLabel(false))
+                    engine.send(Command.JoinCall(event.chat, event.seq, record = callDevices.record))
+                } else {
+                    list.sent(event.chat, event.seq, event.saved_at)
                 }
                 if (event.chat == chosen.value && place.value == Place.Test) choose(event.chat)
                 list.walkBack(event.chat, talk, ::walkedPreview)
@@ -1484,6 +1539,7 @@ class MainActivity : ComponentActivity() {
                 // The server already walked this chat's preview and time back, and its list says how
                 // far, for a chat that is not open too.
                 val last = list.rows.any { it.id == event.chat && it.lastSeq == event.target_seq }
+                if (callDetail.value == (event.chat to event.target_seq)) closeCallDetail()
                 talk.deleted(event.chat, event.target_seq)
                 talk.chat?.let { list.walkBack(it, talk, ::walkedPreview) }
                 if (last) engine.send(Command.ChatList)
@@ -1492,6 +1548,7 @@ class MainActivity : ComponentActivity() {
                 // A removed topic's rows come only as these, so a chat not open asks for the list,
                 // whose preview the server already walked back.
                 val last = list.rows.any { it.id == event.chat && it.lastSeq == event.seq }
+                if (callDetail.value == (event.chat to event.seq)) closeCallDetail()
                 talk.deleted(event.chat, event.seq)
                 talk.chat?.let { list.walkBack(it, talk, ::walkedPreview) }
                 if (last && talk.chat != event.chat) engine.send(Command.ChatList)
@@ -1515,9 +1572,16 @@ class MainActivity : ComponentActivity() {
                 sendingAttachments.remove(event.local)
                 talk.failed(event)
                 happened[0] = "Failed: ${event.code}"
-                if (event.local == startingLocal) startingLocal = null
+                if (event.local == startingLocal) {
+                    startingLocal = null
+                    outgoingCall = null
+                    callDevices = CallDevices()
+                }
             }
             is Event.CallEvent -> callEvent(event.event)
+            is Event.CallArchive -> {
+                if (callDetail.value == (event.chat to event.call_seq)) callArchive.value = event.event_list
+            }
             is Event.Downloaded -> {
                 transfers[event.handle] = "downloaded"
                 opening.remove(event.handle)?.let { mime -> open(event.handle, mime) }
@@ -1561,6 +1625,12 @@ class MainActivity : ComponentActivity() {
             }
             is Event.Error -> {
                 happened[0] = "Error: ${event.code}"
+                if (event.code == "not_joined" || event.code == "no_device") {
+                    starting = null
+                    startingLocal = null
+                    outgoingCall = null
+                    callDevices = CallDevices()
+                }
                 talk.refused(event.code)
                 timesAnswer.value?.let {
                     if (it.member_list == null) timesAnswer.value = it.copy(member_list = emptyList())
@@ -1584,6 +1654,14 @@ class MainActivity : ComponentActivity() {
             }
             is Event.LoggedOut -> {
                 sendingAttachments.clear()
+                ringing.value = null
+                callPreview.value = null
+                starting = null
+                startingLocal = null
+                outgoingCall = null
+                callDevices = CallDevices()
+                callDetail.value = null
+                callArchive.value = null
                 profileOf.value = null
                 ownerProfileOf.value = null
                 agentsOpen.value = false
@@ -1622,51 +1700,80 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun closeCallDetail() {
+        callDetail.value = null
+        callArchive.value = null
+        engine.callDetail(null)
+    }
+
+    private fun updateCallOutcome(
+        chat: String,
+        seq: Long,
+        outcome: Int,
+        status: CallArchiveStatus? = null,
+    ) {
+        list.callStatus(chat, seq, callLabel(outcome == 0))
+        talk.callEnded(chat, seq, outcome, status)
+    }
+
     private fun callEvent(event: ShownCallEvent) {
         val outcome = event.outcome
         if (event.kind == 4 && outcome != null) {
-            val video = list.rows.firstOrNull { it.id == event.chat }?.callVideo
-            if (video != null) list.callStatus(event.chat, event.call_seq, callLabel(video, outcome == 0))
+            updateCallOutcome(event.chat, event.call_seq, outcome)
         }
         ringing.value?.let {
             // An end or a decline stops the ring, and so does a join from this account's other device.
             val stops = event.kind == 4 || event.kind == 2 || (event.kind == 0 && event.mine)
             if (event.chat == it.chat && event.call_seq == it.seq && stops) {
                 ringing.value = null
+                if (callPreview.value?.incoming?.seq == it.seq && callPreview.value?.chat == it.chat) callPreview.value = null
             }
         }
         val joined = session.value ?: return
         if (event.chat != joined.chat || event.call_seq != joined.callSeq) {
             return
         }
-        val who = if (event.mine) "me" else "them"
-        when (event.kind) {
-            0 -> {
-                joined.texts.add("$who joined")
-                joined.keyframe()
-            }
-            1 -> joined.texts.add("$who left")
-            3 -> joined.texts.add("$who: ${event.text ?: "(${event.problem ?: "no key"})"}")
-            4 -> joined.texts.add("the call ended")
+        if (event.kind == 4) {
+            engine.send(Command.LeaveCall(joined.chat))
+        } else {
+            joined.event(event)
         }
     }
 
     private fun call(output: Output) {
         when (output) {
             is Output.JoinCall -> {
+                if (callDetail.value != null) closeCallDetail()
                 session.value?.close()
                 ringing.value = null
+                callPreview.value = null
+                val waiting = outgoingCall == output.chat
+                outgoingCall = null
+                val devices = callDevices
+                callDevices = CallDevices()
                 val degrees = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) (display?.rotation ?: 0) * 90 else 0
                 session.value =
-                    CallSession(applicationContext, engine, output.chat, output.call_seq, wantVideo, degrees) { reason ->
+                    CallSession(applicationContext, engine, output.chat, output.call_seq, devices, waiting, degrees) { reason ->
                         runOnUiThread { happened.add(0, "Call closed: $reason") }
                     }.also { it.start() }
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
             is Output.LeaveCall -> {
-                session.value?.close()
+                val joined = session.value?.takeIf { it.chat == output.chat } ?: return
+                joined.close()
                 session.value = null
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (place.value == Place.Chats) {
+                    profileOf.value = null
+                    ownerProfileOf.value = null
+                    agentsOpen.value = false
+                    newMenu.value = false
+                    creatingType.value = null
+                    groupOpen.value = null
+                    invitationOpen.value = null
+                    foundOpen.value = null
+                    if (talk.chat != output.chat) openChat(output.chat)
+                }
                 pendingLanguage?.let(::switchLanguage)
             }
             else -> Unit
@@ -1786,40 +1893,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCall(
-        chat: String,
-        video: Boolean,
+    private fun callPermission(
+        permission: String,
+        on: Boolean,
+        then: (Boolean) -> Unit,
     ) {
-        val needs =
-            if (video) {
-                arrayOf(
-                    Manifest.permission.RECORD_AUDIO,
-                    Manifest.permission.CAMERA,
-                )
+        val feature =
+            if (permission == Manifest.permission.CAMERA) {
+                PackageManager.FEATURE_CAMERA_ANY
             } else {
-                arrayOf(Manifest.permission.RECORD_AUDIO)
+                PackageManager.FEATURE_MICROPHONE
             }
-        withPermissions(*needs) {
-            wantVideo = video && has(Manifest.permission.CAMERA)
-            starting = chat
-            engine.send(Command.StartCall(chat, wantVideo, has(Manifest.permission.RECORD_AUDIO)))
-        }
+        if (on && packageManager.hasSystemFeature(feature)) withPermissions(permission) { then(has(permission)) } else then(false)
+    }
+
+    private fun callPeer(
+        chat: String,
+        incoming: String? = null,
+    ): Pair<String?, String> {
+        val account = incoming ?: list.rows.firstOrNull { it.id == chat }?.marks?.firstOrNull { it.account != me.value }?.account
+        val person = account?.let { people[it] }
+        return account to (person?.display_name?.takeIf { it.isNotBlank() } ?: person?.username ?: getString(R.string.call_title))
+    }
+
+    private fun startCall(chat: String) {
+        if (outgoingCall == null && session.value == null) callPreview.value = CallPreview(chat)
     }
 
     private fun answer(call: Shown) {
-        val video = call.call?.video == true
-        val needs =
-            if (video) {
-                arrayOf(
-                    Manifest.permission.RECORD_AUDIO,
-                    Manifest.permission.CAMERA,
-                )
-            } else {
-                arrayOf(Manifest.permission.RECORD_AUDIO)
-            }
-        withPermissions(*needs) {
-            wantVideo = video && has(Manifest.permission.CAMERA)
-            engine.send(Command.JoinCall(call.chat, call.seq))
+        if (outgoingCall == null) callPreview.value = CallPreview(call.chat, call)
+    }
+
+    private fun joinFromPreview(preview: CallPreview) {
+        if (callPreview.value !== preview) return
+        val incoming = preview.incoming
+        callPreview.value = null
+        if (incoming != null && ringing.value?.let { it.chat == incoming.chat && it.seq == incoming.seq } != true) return
+        callDevices = CallDevices(preview.microphone, preview.camera, preview.record || preview.recordingRequested)
+        if (incoming == null) {
+            outgoingCall = preview.chat
+            starting = preview.chat
+            engine.send(Command.StartCall(preview.chat, callDevices.camera, callDevices.microphone, record = callDevices.record))
+        } else {
+            ringing.value = null
+            engine.send(Command.JoinCall(incoming.chat, incoming.seq, record = callDevices.record))
         }
     }
 
@@ -1839,7 +1956,7 @@ class MainActivity : ComponentActivity() {
                     talk.chat != direct -> openChat(direct)
                 }
             },
-            onCall = direct?.let { chat -> { video -> startCall(chat, video) } },
+            onCall = direct?.let { chat -> { startCall(chat) } },
         )
     }
 
@@ -2108,6 +2225,12 @@ class MainActivity : ComponentActivity() {
             attachmentPlace = AttachmentPlace(chat, placeTopic(chat, thread), thread, null),
             foreground = foreground.value,
             onOpenAttachment = ::openAttachment,
+            onCallDetail = { seq, play ->
+                playCallOnOpen = play
+                callArchive.value = null
+                callDetail.value = chat to seq
+                engine.callDetail(chat, seq)
+            },
             onGraph = { seq, graph, dark -> engine.graphImage(chat, seq, graph, dark) },
             stickers =
                 Stickers(
@@ -2269,21 +2392,6 @@ class MainActivity : ComponentActivity() {
                     engine.send(Command.Search(other.value.trim()))
                 }) { Text("Start") }
             }
-            ringing.value?.let { call ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val kind = if (call.call?.video == true) "video" else "voice"
-                        Text("Incoming $kind call from ${call.account ?: "someone"}")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button({ answer(call) }) { Text("Answer") }
-                            Button({
-                                engine.send(Command.DeclineCall(call.chat, call.seq))
-                                ringing.value = null
-                            }) { Text("Decline") }
-                        }
-                    }
-                }
-            }
             Text("Chats", style = MaterialTheme.typography.titleMedium)
             for (chat in chats) {
                 val mark = if (chat.chat == chosen.value) "▶ " else ""
@@ -2313,13 +2421,12 @@ class MainActivity : ComponentActivity() {
                     if (handle !in fetching.values) Text("Sending $handle: $state", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button({ startCall(chat, true) }) { Text("Video call") }
-                    Button({ startCall(chat, false) }) { Text("Voice call") }
+                    Button({ startCall(chat) }) { Text(getString(R.string.call_title)) }
                 }
                 for (message in messages) {
                     val who = if (message.mine) "me" else "them"
                     val shown =
-                        message.call?.let { "${if (it.video) "video" else "voice"} call" }
+                        message.call?.let { callLabel(message.call_outcome == 0) }
                             ?: message.text
                             ?: if (message.files.isNotEmpty()) "" else "(${message.problem ?: "no key"})"
                     Text("${message.seq} $who: $shown")

@@ -72,6 +72,7 @@ ping_timeout = "5s"       # each ping's time to answer, or the connection closes
 key_packages = 100        # the most one device may keep on the server
 call_frame = "256KiB"     # one frame on a call's state, audio or video track. Larger: that device leaves
 call_cache = "16MiB"      # the relay's room for older groups. Newest groups are always kept
+call_recording = "10MiB" # encrypted recording bytes kept per call
 folders = 20              # an account's folders, not counting all
 kv_keys = 64              # how many settings an account may keep
 group_members = 200       # a group's member accounts

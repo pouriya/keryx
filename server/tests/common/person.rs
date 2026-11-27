@@ -301,7 +301,8 @@ impl App {
                 call @ (Output::JoinCall { .. }
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }
-                | Output::CallText { .. }) => {
+                | Output::CallText { .. }
+                | Output::RecordingKeys { .. }) => {
                     self.call_outputs.push_back(call);
                     None
                 }

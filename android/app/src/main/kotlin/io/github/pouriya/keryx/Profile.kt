@@ -513,7 +513,7 @@ internal fun ProfileScreen(
 /** What someone else's page can start from it: their chat, and a call in it. Null hides the button. */
 internal class ProfileActions(
     val onMessage: (() -> Unit)?,
-    val onCall: ((Boolean) -> Unit)?,
+    val onCall: (() -> Unit)?,
 )
 
 /** The big photo's height under the status bar, from `tmp/design/profile-redesign.html`'s B, chosen by the author. */
@@ -980,10 +980,7 @@ private fun Actions(
     val shown =
         buildList<Triple<List<String>, Int, () -> Unit>> {
             actions.onMessage?.let { add(Triple(Glyphs.chat, R.string.profile_message, it)) }
-            actions.onCall?.let { call ->
-                add(Triple(Glyphs.phone, R.string.profile_voice_call, { call(false) }))
-                add(Triple(Glyphs.video, R.string.profile_video_call, { call(true) }))
-            }
+            actions.onCall?.let { add(Triple(Glyphs.phone, R.string.call_title, it)) }
         }
     if (shown.isEmpty()) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

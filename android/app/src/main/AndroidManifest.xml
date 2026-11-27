@@ -5,11 +5,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Calls: asked for when first needed, and a refused one keeps that sense off. The speaker is
-         chosen for the call, which needs MODIFY_AUDIO_SETTINGS. -->
+    <!-- Call capture is requested when enabled. The output picker uses MODIFY_AUDIO_SETTINGS.
+         Android 10 and 11 additionally use Bluetooth SCO for a connected headset. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 

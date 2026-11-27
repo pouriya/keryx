@@ -9,7 +9,14 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteStatement
 import java.io.File
 
-class Archive private constructor(
+data class CallArchiveStatus(
+    val outcome: Int,
+    val declined: Boolean,
+    val durationMillis: Long?,
+    val recordedMillis: Long?,
+)
+
+internal class Archive private constructor(
     private val db: SQLiteDatabase,
 ) {
     fun close() = db.close()
@@ -270,18 +277,77 @@ class Archive private constructor(
         }
     }
 
-    /** The call's end, when this archive has it: 0 missed, 1 answered. */
-    fun callOutcome(
+    /** A detail reads exactly one call and only while its message is still in the archive. */
+    fun call(
         chat: String,
         seq: Long,
-    ): Int? {
+    ): List<CallRow> {
+        val rows = ArrayList<CallRow>()
         db.rawQuery(
-            "SELECT outcome FROM call_row WHERE chat = ? AND call_seq = ? AND kind = 4 ORDER BY n DESC LIMIT 1",
+            """
+            SELECT event.frame FROM call_row AS event
+            JOIN message ON message.chat = event.chat AND message.seq = event.call_seq
+            WHERE event.chat = ? AND event.call_seq = ? AND message.content_kind = 8
+            ORDER BY event.n
+            """.trimIndent(),
             arrayOf(chat, seq.toString()),
         ).use { cursor ->
-            if (!cursor.moveToFirst() || cursor.isNull(0)) return null
-            return cursor.getInt(0)
+            while (cursor.moveToNext()) rows.add(wire.decodeFromString(CallRow.serializer(), cursor.getString(0)))
         }
+        return rows
+    }
+
+    /** Project the original bubble from the sparse status rows of its call archive. */
+    fun callStatus(
+        chat: String,
+        seq: Long,
+    ): CallArchiveStatus? {
+        val args = arrayOf(chat, seq.toString())
+        val starter =
+            db.rawQuery("SELECT device FROM message WHERE chat = ? AND seq = ?", args).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        val own = HashSet<String>()
+        db.rawQuery("SELECT device FROM own_device", null).use { cursor ->
+            while (cursor.moveToNext()) own.add(cursor.getString(0))
+        }
+        val callerMine = starter in own
+        var answeredAt: Long? = null
+        var declined = false
+        var available = false
+        var started: Long? = null
+        var capped: Long? = null
+        var ended: CallRow? = null
+        db.rawQuery(
+            """
+            SELECT kind, frame FROM call_row WHERE chat = ? AND call_seq = ? AND kind IN (0, 2, 4, 6, 7, 8, 9, 10)
+            ORDER BY n
+            """.trimIndent(),
+            args,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val kind = cursor.getInt(0)
+                val frame = cursor.getString(1)
+                when (kind) {
+                    0 ->
+                        if (answeredAt == null && starter != null && own.isNotEmpty()) {
+                            val join = wire.decodeFromString(CallRow.serializer(), frame)
+                            if ((join.device in own) != callerMine) answeredAt = join.server_at
+                        }
+                    2 -> declined = true
+                    4 -> ended = wire.decodeFromString(CallRow.serializer(), frame)
+                    6 -> started = wire.decodeFromString(CallRow.serializer(), frame).server_at
+                    7 -> capped = wire.decodeFromString(CallRow.serializer(), frame).server_at
+                    8 -> available = true
+                    9, 10 -> available = false
+                }
+            }
+        }
+        val end = ended ?: return null
+        val outcome = end.outcome ?: return null
+        val recorded = started?.takeIf { available }?.let { ((capped ?: end.server_at) - it).coerceAtLeast(0) }
+        val duration = (answeredAt ?: started)?.let { (end.server_at - it).coerceAtLeast(0) }
+        return CallArchiveStatus(outcome, declined, duration, recorded)
     }
 
     /**

@@ -129,13 +129,19 @@ numbered!(
 
 numbered!(
     /// The numbers are the `call.kind` column's. The server writes join, leave and end, and
-    /// clients send decline and text.
+    /// clients send decline, text and sealed recording keys.
     CallEventKind {
         Join = 0,
         Leave = 1,
         Decline = 2,
         Text = 3,
         End = 4,
+        RecordingKey = 5,
+        RecordingStarted = 6,
+        RecordingLimit = 7,
+        RecordingAvailable = 8,
+        RecordingFailed = 9,
+        RecordingRemoved = 10,
     }
 );
 
@@ -237,6 +243,9 @@ pub struct SendFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_kind: Option<ContentKind>,
     pub encrypted: bool,
+    /// A call start's request for the relay to retain its ciphertext, subject to the other person's consent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,14 +441,16 @@ pub enum ClientFrame {
         epoch: u64,
         profile_key_list: Vec<ProfileKeyShare>,
     },
-    /// Declining a call, from a device not in its MoQ. Saved inside the call and answered with
-    /// `done`. Text in a call goes up on MoQ instead.
+    /// A decline or sealed recording key. Saved inside the call and answered with `done`.
+    /// Text in a call goes up on MoQ instead.
     CallEvent {
         #[serde(rename = "ref")]
         reference: Ulid,
         chat: Ulid,
         call_seq: u64,
         kind: CallEventKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed: Option<CallText>,
     },
     /// This device's presence, XMPP's way: a connection counts for nothing to others until its
     /// first one. Sent on connecting and on every app open and close. An event, like `typing`, so
@@ -718,18 +729,21 @@ pub struct CallEvent {
 }
 
 impl CallEvent {
-    /// Text's signed header. `None` for any other kind, or text missing a field it always has.
+    /// The signed header of a text or recording-key row.
     pub fn header(&self) -> Option<Header> {
-        if self.kind != CallEventKind::Text {
-            return None;
-        }
-        Some(call_text_header(
+        let mut header = call_text_header(
             self.chat,
             self.device,
             self.call_seq,
             self.epoch?,
             self.client_at?,
-        ))
+        );
+        match self.kind {
+            CallEventKind::Text => {}
+            CallEventKind::RecordingKey => header.content_kind = Some(ContentKind::Call),
+            _ => return None,
+        }
+        Some(header)
     }
 }
 
@@ -772,6 +786,8 @@ pub struct CallText {
 pub struct CallBody {
     pub video: bool,
     pub voice: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
 }
 
 /// The longest a question's or an option's text may be, in characters, fixed by the author.

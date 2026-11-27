@@ -1142,6 +1142,20 @@ pub trait Storage: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<(Ulid, Vec<u8>)>>> + Send;
 
     /// Call rows, saved in one step.
+    /// Whether a call still has an available recording and a retained archive message.
+    fn recording_available(
+        &self,
+        chat: Ulid,
+        seq: u64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Marks the recording removed while keeping the call's message, text and sequence ids.
+    fn remove_recording(
+        &self,
+        chat: Ulid,
+        call_seq: u64,
+        device: Ulid,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<CallEvent>>> + Send;
     fn save_call(&self, event_list: Vec<CallEvent>) -> impl Future<Output = Result<()>> + Send;
     /// Ends every call still open, one with no `end` row, as missed unless the other account joined,
     /// with an `end` from the caller's device. Nobody can be in one after a restart.

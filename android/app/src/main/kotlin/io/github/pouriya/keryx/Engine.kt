@@ -149,6 +149,13 @@ object Core {
     @JvmStatic external fun drop(handle: Long)
 
     /** Connects the call the last `join_call` named. Blocks for up to 10 seconds. */
+    @JvmStatic external fun openRecording(
+        handle: Long,
+        chat: String,
+        callSeq: Long,
+        bytes: ByteArray,
+    ): ByteArray?
+
     @JvmStatic external fun callConnect(
         handle: Long,
         server: String,
@@ -210,7 +217,7 @@ class Engine(
     private val show: (Event) -> Unit,
     private val calls: (Output) -> Unit,
     private val unread: (Unread) -> Unit,
-    private val callEnded: (String, Long, Int) -> Unit,
+    private val callEnded: (String, Long, CallArchiveStatus) -> Unit,
     private val trying: () -> Unit,
 ) {
     private val thread = Executors.newSingleThreadScheduledExecutor()
@@ -234,6 +241,7 @@ class Engine(
 
     @Volatile private var bound: String? = null
     private var archive: Archive? = null
+    private var openCallDetail: Pair<String, Long>? = null
     private var socket: WebSocket? = null
     private var timer: ScheduledFuture<*>? = null
 
@@ -955,6 +963,121 @@ class Engine(
         then(events)
         val copied = events.filter { it.copy_list.isNotEmpty() }
         if (copied.isNotEmpty()) handle(Command.OpenHistory(chat, copied))
+    }
+
+    /** Opens one call for the detail and drops the selection when the detail closes. */
+    fun callDetail(
+        chat: String?,
+        seq: Long? = null,
+    ) = thread.execute {
+        openCallDetail = if (chat != null && seq != null) chat to seq else null
+        val looking = openCallDetail
+        if (looking == null) handle(Command.CloseCallArchive) else openCallArchive(looking.first, looking.second)
+    }
+
+    private fun openCallArchive(
+        chat: String,
+        seq: Long,
+    ) {
+        val rows =
+            try {
+                archive?.call(chat, seq).orEmpty()
+            } catch (_: android.database.SQLException) {
+                emptyList()
+            }
+        handle(Command.OpenCallArchive(chat, seq, rows))
+    }
+
+    /** Download sealed bytes only once the archive has supplied its verified replay keys. */
+    suspend fun replay(
+        chat: String,
+        callSeq: Long,
+    ): ByteArray? =
+        suspendCancellableCoroutine { waiting ->
+            thread.execute {
+                if (!waiting.isActive) return@execute
+                val builder = recordingRequest(chat, callSeq)
+                if (builder == null) {
+                    waiting.resume(null)
+                    return@execute
+                }
+                val handle = client
+                val request = http.newCall(builder.build())
+                waiting.invokeOnCancellation { request.cancel() }
+                request.enqueue(
+                    object : Callback {
+                        override fun onFailure(
+                            call: Call,
+                            e: IOException,
+                        ) {
+                            if (waiting.isActive) waiting.resume(null)
+                        }
+
+                        override fun onResponse(
+                            call: Call,
+                            response: Response,
+                        ) {
+                            val opened =
+                                runCatching {
+                                    response.use {
+                                        if (it.isSuccessful && waiting.isActive) {
+                                            it.body?.bytes()?.let { file -> Core.openRecording(handle, chat, callSeq, file) }
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                }.getOrNull()
+                            if (waiting.isActive) waiting.resume(opened)
+                        }
+                    },
+                )
+            }
+        }
+
+    suspend fun removeRecording(
+        chat: String,
+        callSeq: Long,
+    ): Boolean =
+        suspendCancellableCoroutine { waiting ->
+            thread.execute {
+                if (!waiting.isActive) return@execute
+                val builder = recordingRequest(chat, callSeq)
+                if (builder == null) {
+                    waiting.resume(false)
+                    return@execute
+                }
+                val request = http.newCall(builder.delete().build())
+                waiting.invokeOnCancellation { request.cancel() }
+                request.enqueue(
+                    object : Callback {
+                        override fun onFailure(
+                            call: Call,
+                            e: IOException,
+                        ) {
+                            if (waiting.isActive) waiting.resume(false)
+                        }
+
+                        override fun onResponse(
+                            call: Call,
+                            response: Response,
+                        ) {
+                            val removed = response.use { it.isSuccessful }
+                            if (waiting.isActive) waiting.resume(removed)
+                        }
+                    },
+                )
+            }
+        }
+
+    private fun recordingRequest(
+        chat: String,
+        callSeq: Long,
+    ): Request.Builder? {
+        val base = server ?: return null
+        val account = bound ?: return null
+        if (openCallDetail != (chat to callSeq)) return null
+        val token = vault.get(base, account, "token")?.toString(Charsets.UTF_8) ?: return null
+        return Request.Builder().url("$base/api/v1/calls/$chat/$callSeq/recording").header("Authorization", "Bearer $token")
     }
 
     /** Opens or renders the current account's graph. The private cache holds only sealed bytes. */
@@ -1821,6 +1944,7 @@ class Engine(
     }
 
     private fun closeArchive() {
+        openCallDetail = null
         archive?.close()
         archive = null
         unread(Unread())
@@ -1849,22 +1973,35 @@ class Engine(
             return
         }
         reportUnread()
-        for (row in asked.call_list) {
-            val outcome = row.outcome
-            if (row.kind == 4 && outcome != null) callEnded(row.chat, row.call_seq, outcome)
+        for ((chat, seq) in asked.call_list.filter {
+            it.kind == 2 || it.kind == 4 || it.kind == 8 || it.kind == 10
+        }.map { it.chat to it.call_seq }.distinct()) {
+            val status = storedCall(chat, seq) ?: continue
+            callEnded(chat, seq, status)
         }
         feed(Input.RowsSaved(asked.id))
+        openCallDetail?.let { (chat, seq) ->
+            if (asked.call_list.any { it.chat == chat && it.call_seq == seq }) openCallArchive(chat, seq)
+        }
     }
 
     /** A call opened before its end was noticed keeps the end this archive already has. */
     private fun rememberedCall(event: Event): Event {
-        if (event is Event.Message && event.message.content_kind == 8 && event.message.call_outcome == null) {
-            val outcome = storedCall(event.message.chat, event.message.seq) ?: return event
-            return event.copy(message = event.message.copy(call_outcome = outcome))
+        if (event is Event.Message && event.message.content_kind == CONTENT_CALL) {
+            val status = storedCall(event.message.chat, event.message.seq) ?: return event
+            return event.copy(
+                message =
+                    event.message.copy(
+                        call_outcome = status.outcome,
+                        callDeclined = status.declined,
+                        callDurationMillis = status.durationMillis,
+                        callRecordingMillis = status.recordedMillis,
+                    ),
+            )
         }
         if (event is Event.CallEvent && event.event.kind == 4 && event.event.outcome == null) {
-            val outcome = storedCall(event.event.chat, event.event.call_seq) ?: return event
-            return event.copy(event = event.event.copy(outcome = outcome))
+            val status = storedCall(event.event.chat, event.event.call_seq) ?: return event
+            return event.copy(event = event.event.copy(outcome = status.outcome))
         }
         return event
     }
@@ -1872,9 +2009,9 @@ class Engine(
     private fun storedCall(
         chat: String,
         seq: Long,
-    ): Int? =
+    ): CallArchiveStatus? =
         try {
-            archive?.callOutcome(chat, seq)
+            archive?.callStatus(chat, seq)
         } catch (_: android.database.SQLException) {
             null
         }

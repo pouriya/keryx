@@ -22,6 +22,9 @@ internal data class Bubble(
     val files: List<FileInfo> = emptyList(),
     val call: CallBody? = null,
     val callOutcome: Int? = null,
+    val callDeclined: Boolean = false,
+    val callDurationMillis: Long? = null,
+    val callRecordingMillis: Long? = null,
     val problem: String? = null,
     val at: Long,
     val edited: Boolean = false,
@@ -266,6 +269,9 @@ internal class Talk {
                 files = shown.files,
                 call = shown.call,
                 callOutcome = shown.call_outcome,
+                callDeclined = shown.callDeclined,
+                callDurationMillis = shown.callDurationMillis,
+                callRecordingMillis = shown.callRecordingMillis,
                 problem = shown.problem,
                 at = if (shown.saved_at > 0) shown.saved_at else shown.sent_at,
                 sticker = shown.sticker,
@@ -279,13 +285,42 @@ internal class Talk {
             )
         val at = bubbles.indexOfFirst { it.seq == shown.seq }
         if (at >= 0) {
-            bubbles[at] = bubble.copy(edited = bubbles[at].edited)
+            val kept = bubbles[at]
+            bubbles[at] =
+                bubble.copy(
+                    edited = kept.edited,
+                    callOutcome = bubble.callOutcome ?: kept.callOutcome,
+                    callDeclined = bubble.callDeclined || kept.callDeclined,
+                    callDurationMillis = bubble.callDurationMillis ?: kept.callDurationMillis,
+                    callRecordingMillis = bubble.callRecordingMillis ?: kept.callRecordingMillis,
+                )
             return
         }
         if (gone[shown.seq] == true) return
         var index = bubbles.indexOfFirst { it.seq == null || it.seq > shown.seq }
         if (index < 0) index = bubbles.size
         bubbles.add(index, bubble)
+    }
+
+    /** The call's end updates its original bubble at the same sequence. */
+    fun callEnded(
+        chat: String,
+        seq: Long,
+        outcome: Int,
+        status: CallArchiveStatus? = null,
+    ) {
+        if (chat != this.chat) return
+        val index = bubbles.indexOfFirst { it.seq == seq && it.kind == CONTENT_CALL }
+        if (index < 0) return
+        val bubble = bubbles[index]
+        val next =
+            bubble.copy(
+                callOutcome = outcome,
+                callDeclined = status?.declined ?: bubble.callDeclined,
+                callDurationMillis = status?.durationMillis ?: bubble.callDurationMillis,
+                callRecordingMillis = if (status == null) bubble.callRecordingMillis else status.recordedMillis,
+            )
+        if (next != bubble) bubbles[index] = next
     }
 
     /** A new device's notice, as a line in the self chat, chosen by the author; shown again when its device's name is known. */
@@ -375,7 +410,7 @@ internal class Talk {
             reactions.add(Reaction(null, event.local, event.target?.seq, event.target?.local, emoji, true))
             return
         }
-        if (event.text == null && event.sticker == null && event.answer == null) return
+        if (event.text == null && event.sticker == null && event.answer == null && event.content_kind != CONTENT_CALL) return
         bubbles.add(
             Bubble(
                 seq = null,
@@ -386,6 +421,7 @@ internal class Talk {
                     when {
                         event.sticker != null -> CONTENT_STICKER
                         event.answer != null -> CONTENT_ANSWER
+                        event.content_kind == CONTENT_CALL -> CONTENT_CALL
                         else -> CONTENT_TEXT
                     },
                 text = event.text,

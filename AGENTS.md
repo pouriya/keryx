@@ -218,24 +218,11 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   ack 14, activity 15 and graph 16.
 - **A reaction is content.** It does not affect the unread count, but it brings the chat up in
   the sorted list and shows as the preview, like "Sara reacted 👍", until the next message.
-- **A recording, when it is built, is saved at the lowest quality for now:**
-  360p and 12 fps, with a voice codec every device supports. The server cannot decode encrypted
-  media, so clients produce it. **Both ways exist:** each participant records their own stream,
-  or one device records everyone.
-- **Recorded video is H.264**, because a stored recording cannot be converted later and has to
-  play on any device. AV1 would be about 30% smaller, but cannot play on most iPhones and Macs.
-- **Recorded video targets about 200 kbps**, about 1.5 MB per minute. This is an estimate, to be
-  checked on a real talking-head clip before it is fixed.
-- **A device that cannot encode H.264 does not record**, and the other person's device does.
-  This avoids the patent question of bundling a software encoder.
-- **Recorded voice is Opus for now:** mono at about 24 kbps, with libopus bundled for devices that
-  cannot encode it natively (Firefox for Android, Safari before 26, Firefox before 130, Android 9
-  and below).
-- **After a call, clients show the recordings that exist, and both people can remove one or two
-  of them.** This is the one case where someone can remove what another device uploaded.
+- **After a call, clients show the recording if it exists, and either person can remove it.** How the
+  relay stores media for replay is under Calls.
 - **The ringing screen says the call will be recorded**, and the person can answer or decline.
 - **A call's outcome (missed or answered) is readable**, so the list can show which. A call does not
-  count in the unread number. Any recording's file key stays encrypted.
+  count in the unread number. The server has no keys for the recording's media.
 - **The server can read delete and edit pointers only**, because it removes targets,
   updates conversation state and checks ownership. Reply and reaction pointers stay
   encrypted, so neither the server nor a stolen database holds the reply and reaction
@@ -546,8 +533,9 @@ own and others' shown wherever a person is. Groups and channels come with them.
   the author.** **The page is a big photo, chosen by the author from `tmp/design/profile-redesign.html`, its
   B:** the photo fills the width, 300 dp high, under the status bar, with the name and the state over its
   foot, and the rest in rounded cards with a title over each. **Once the photo scrolls away, a solid bar with
-  back and the name fades in, chosen by the author.** Someone else's page has Message, Voice call and Video
-  call under the photo, then their bio, links and @username; your own has Account (name, username, bio,
+  back and the name fades in, chosen by the author.** The test build puts Message, Voice call and Video
+  call under someone else's photo. The call redesign uses one Call action under Calls. Their bio,
+  links and @username follow; your own has Account (name, username, bio,
   links), Settings (Language, Theme, Devices) and Log out, with "Add a bio" and "Add a link" where nothing is
   set yet.
   **Tapping the photo stays as it was, chosen by the author:** your own opens the photo sheet. **Tapping
@@ -646,23 +634,88 @@ chosen by the author**, fixed in code: long enough for a slow upload of a large 
 
 ### Calls
 
-**A call is one room where each person chooses what they send, chosen by the author.** Anyone in it may
-have video and voice on, turn either off, or only watch and listen and answer in text. Calls are for
-direct chats, groups and channels. **The first build is direct chats only, with no recording**, designed
-so groups and channels fit later; recording comes after the phone test.
+**A call is one room where each person chooses what they send, chosen by the author.** The microphone,
+camera and in-call text are independent ways to participate, subject to the participant's permissions
+and available devices. A person can listen and watch with their microphone and camera off and type
+replies, while someone else speaks or uses their camera. Each can change what they share during the
+same call. **All entry points, ringing, bubbles and previews call it a Call, chosen by the author.**
+The label comes from the call's status, independently of anyone's media choices. Calls are for direct
+chats, groups and channels. The existing test build supports direct chats only and has no recording.
 
+- **The call redesign starts on Android in direct chats, chosen by the author**, so the existing
+  media path can prove the full flow between two people on two phones. **One Call action replaces
+  Voice call and Video call, chosen by the author**, because each person's microphone and camera are
+  choices for this call that they can change. **Both sides get the preview with microphone and
+  camera off each time, chosen by the author.** Anyone joining with both off can still watch,
+  listen and send text. They can enable or disable either input during the call. **The text panel
+  starts closed and opens from Chat, chosen by the author**, so people who just want to watch or
+  listen get the full media view when joining.
+- **Recording ships in the first working Android release, chosen by the author**, so the release
+  includes live calls and replay. The server captures and stores the encrypted tracks it relays,
+  chosen by the author, so phones do not have to upload a separate recording. Clients recover the
+  keys and synchronize and play the tracks. The server keeps the media as sent and cannot decode
+  or transcode it. This replaces the plan for clients to record and encode their own uploads.
+- **The caller requests recording before ringing and the recipient agrees when joining, chosen by
+  the author**, so both know before capture. If the recipient declines the call, capture does not
+  start. **The recipient's authenticated join is the consent the relay confirms, chosen by the
+  author.** The start carries `record` inside the encrypted message and a readable `record: true`
+  for the relay. After agreeing, the recipient joins the authenticated call socket with
+  `?record=true`, chosen by the author. Clients rely on the relay's confirmation before saving
+  replay keys. **Recording runs until the call ends, chosen by the author**, subject to the size
+  limit below. The live screen indicates
+  that it is recording. **Everyone in the conversation can replay it, chosen by the author**, even
+  if they did not join the call. Both accounts in the first direct-chat release can replay it on
+  devices restored from their words. The same conversation-wide audience applies to future group
+  and channel calls when those are built.
+- **Each call uses a separate media key for each MLS epoch, chosen by the author.** The base key
+  is a 32-byte MLS export with label `keryx v1 call media` and context the chat's 16-byte id
+  followed by its call sequence as an 8-byte big-endian integer. This gets call and epoch
+  separation in one export and uses the existing SFrame frame format. Replay keys are sealed
+  under the chat's existing history keys, so a restored device can open them through the existing
+  history flow and the server keeps ciphertext. **A recording-key event under the call message
+  carries the sealed key and its device index list for each MLS epoch, chosen by the author**, so the
+  key events sync with the rest of the call as it runs. Either joined device can submit the key once
+  per epoch through `call_event` on the chat WebSocket, kind `recording_key`. The `{secret,
+  index_list}` body is signed and sealed as call content bound to the chat, call sequence and epoch.
+- **`[limits] call_recording = "10MiB"` by default, chosen by the author.** It sits with the other
+  call byte limits. At the limit the server keeps the captured part and the live call continues.
+  The recording inherits the call message's retention.
+- **The call message opens one call detail view, chosen by the author.** With a recording,
+  participants can watch the call, hear its audio and read its in-call text together. The scrollable
+  transcript and player share a timeline: tapping text seeks to it and playback highlights the
+  current part of the transcript. Without a recording the same view shows the saved in-call text.
+- **The relay keeps one versioned binary recording file per call, chosen by the author.** Its
+  frames carry the track, device id, relay time and the existing SFrame key id and encrypted bytes.
+  Android downloads it on demand with the authenticated
+  `GET /api/v1/calls/{chat}/{seq}/recording` and decrypts and seeks locally. The read uses the
+  same conversation membership check as chat history, chosen by the author. **The call archive
+  keeps recording events, chosen by the author:** recording key (5), started (6), limit reached (7),
+  available (8), failed (9) and removed (10). Saved status follows the call through reconnect and
+  account restore. **Either person uses DELETE on the same endpoint to remove just the recording,
+  chosen by the author.** The removed event hides Play on both accounts through normal sync and
+  keeps the archived call message, typed text and their sequence ids.
+- **Replay aligns each phone's audio and video using its encrypted capture timestamps, chosen by
+  the author.** Relay arrival times anchor those streams to the timeline shared with in-call text.
+  This uses the clocks already available. The two-phone test will check how well they align when
+  the phones have uneven latency.
 - **A call is one chat message with one sequence id, chosen by the author:** content kind `call`, which
   replaced `voice_call`, `video_call` and `text_call`, since what each person sends is their own choice.
+  **Its archive message uses ordinary message actions, chosen by the author**, including reactions,
+  replies and removal when permitted by the same rules as other messages.
   Its body limit is `[limits.body] call`, and sending one needs `message.send.call`. **The message row
   holds nothing more about the call, chosen by the author:** no outcome and no end time, there or in its
-  frame. **Everything else lives in one `call` table, with many rows per call, chosen by the author:**
-  joins, leaves, declines, the text typed in it and its end, keyed by chat, `call_seq` and `n`, the
-  call row pointing at its message. None of them count as unread or move the preview. **The call's
-  message is the list preview, chosen by the author:** its status, missed or not, and voice or video.
-  The unread number does not include it.
+  frame. **Inside the call archive, each call has its own sequence `n` starting at 1, chosen by the
+  author.** Joins, leaves, declines, text, recording-key events and the end use `(chat, call_seq, n)`,
+  where `call_seq` points at the original message's `seq`. The normal message archive has only the
+  call's one message for these events. None of them count as unread or move the preview. **The
+  call's message is the list preview, chosen by the author**, using the call's status.
+  The unread number does not include it. **The saved end event updates the original call bubble,
+  chosen by the author**, at its original sequence id. A client does not have to send a message
+  edit after hang-up, so the bubble finalizes even if the caller disconnects.
 - **Starting a call sends that message, and its delivery over the chat's WebSocket is the ring.** Joining
-  needs membership only, like `seen`. **Its encrypted body says what the caller has on, chosen by the
-  author:** `{"video": true|false, "voice": true|false}`, so the ring can say video or voice call.
+  needs membership only, like `seen`. The test build uses `video` and `voice` in the encrypted start
+  body for its ring label. The redesign rings as an incoming call and asks about recording consent
+  when requested.
 - **The server saves what happens inside a call as it goes, chosen by the author**, in the `call`
   table: chat, `call_seq`, `n` (1, 2, 3 inside the call), device, kind, and for client events the body
   and client time, and always the server time. Clients get them through `sync`, beside the messages,
@@ -683,7 +736,8 @@ so groups and channels fit later; recording comes after the phone test.
   author**, the same word the call socket's close uses. **A decline after
   the call was answered is refused with `call_answered`, and nothing is saved, chosen by the author**:
   a device that missed the join learns the call was taken and stops ringing, and the call its person
-  is in can never be ended from another device.
+  is in can never be ended from another device. The device that declined gets the saved decline too,
+  so its call bubble immediately shows “You declined”.
 - **Every call event but text also goes to the chat's online devices, chosen by the author:** `join`,
   `leave`, `decline` and `end` are sent as `call_event` on the chat's WebSocket as well as on the
   `events` track. A device that rang stops when its person joins on another device, and a chat can show
@@ -692,14 +746,16 @@ so groups and channels fit later; recording comes after the phone test.
   `text` track. The relay, in the same binary, hands it to the chat's task, which saves it with the next
   `n` inside the call and republishes it on the `server` broadcast's `events` track, which everyone in
   the call reads, so all see one order. Joins, leaves and the end go out on that track too.
-- **A call ends when its last device leaves, and an ended call cannot be joined again**; a new call is
-  started instead. **If nobody else joins within 60 seconds, fixed in code, the server ends it as
-  missed.** The call's `end` row carries the readable outcome, missed or answered, and its server time
-  is when the call ended. **An open call is one with no `end` row yet.**
+- **Either person hanging up ends a direct call for both, chosen by the author after the phone
+  test.** The relay saves the hang-up and the end in the call archive and closes the other device's
+  call socket. An ended call cannot be joined again. **If nobody else joins within 60 seconds,
+  fixed in code, the server ends it as missed.** The call's `end` row carries the readable outcome,
+  missed or answered, and its server time is when the call ended. **An open call is one with no
+  `end` row yet.**
 - **A dropped connection gets 10 seconds, fixed in code, before it counts as a leave, chosen by the
-  author.** A clean close of the call's MoQ is a leave at once. A device that reconnects within the 10
-  seconds writes no leave and no new join, so a blip from the caller while it rings does not end the
-  call as missed. Without it, the last device's blip would end the call for good.
+  author.** A device that reconnects within the 10 seconds writes no leave and no new join, so a blip
+  from the caller while it rings does not end the call as missed. A dropped or refused connection
+  ends the call when no device remains.
 - **Tests shorten both timers with test-only keys, chosen by the author**, as captcha's `test_answer`
   does: `[calls] test_ring` and `test_grace`, left out of the template, and the server warns at startup
   whenever either is set. Production keeps 60 and 10 seconds fixed in code, and the server's tests, which
@@ -2819,8 +2875,6 @@ first, as everywhere.
   initialized the existing chat. The author deferred the fix to a later pass.
 - What the REST fallback looks like: how a client receives without a socket
 - Files: quotas, by the author's choice none for now
-- A call chosen as recorded when neither device can encode H.264: the client should say so
-  before it starts
 - Mute
 - The client queue on disk, so unsent messages and unfinished uploads survive a restart: where it is
   kept on each platform and how it is locked
@@ -2832,7 +2886,7 @@ first, as everywhere.
   own store through `rustls-platform-verifier`. It speaks `ws://` only until a phone has to reach a TLS
   server
 - Calls in groups and channels: who may start one, and who may send video or voice in a channel
-- Recording: how it is chosen now that each person picks what they send, and who records
+- Direct calls: whether the start body should still carry the caller's initial media state
 - Video size, frame rate and bitrate for live calls beyond the phone test
 **Attachments and search**
 

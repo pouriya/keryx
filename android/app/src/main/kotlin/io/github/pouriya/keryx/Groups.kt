@@ -1189,7 +1189,7 @@ internal fun SwitchLine(
 }
 
 @Composable
-private fun Toggle(
+internal fun Toggle(
     on: Boolean,
     enabled: Boolean,
 ) {
