@@ -12,6 +12,7 @@ const SARA_WORDS: &str =
 const BABAK_WORDS: &str =
     "legal winner thank year wave sausage worth useful legal winner thank yellow";
 const NOW: i64 = 1_800_000_000_000;
+const CALL_SEQ: u64 = 3;
 
 fn key(words: &str, id: u8) -> (keryx_core::seed::AccountKeys, AccountKey) {
     let keys = derive(words).unwrap();
@@ -54,8 +55,8 @@ fn direct_chat() -> (Device, Device, [AccountKey; 2]) {
 #[test]
 fn both_devices_get_the_same_secret_and_each_its_own_index() {
     let (sara, babak, _) = direct_chat();
-    let (sara_key, sara_list) = sara.call_key(chat()).unwrap();
-    let (babak_key, babak_list) = babak.call_key(chat()).unwrap();
+    let (sara_key, sara_list) = sara.call_key(chat(), CALL_SEQ).unwrap();
+    let (babak_key, babak_list) = babak.call_key(chat(), CALL_SEQ).unwrap();
     assert_eq!(sara_key.secret, babak_key.secret);
     assert_eq!(sara_key.epoch, babak_key.epoch);
     assert_ne!(sara_key.index, babak_key.index);
@@ -69,7 +70,7 @@ fn both_devices_get_the_same_secret_and_each_its_own_index() {
     // The secret never shows in a debug print.
     assert!(!format!("{sara_key:?}").contains("secret"));
     assert!(matches!(
-        sara.call_key(Ulid::from_bytes([9; 16])),
+        sara.call_key(Ulid::from_bytes([9; 16]), CALL_SEQ),
         Err(MlsError::UnknownChat { .. })
     ));
 }
@@ -77,8 +78,8 @@ fn both_devices_get_the_same_secret_and_each_its_own_index() {
 #[test]
 fn a_frame_opens_for_the_other_side_only_as_its_sender_and_unchanged() {
     let (sara, babak, _) = direct_chat();
-    let (sara_key, _) = sara.call_key(chat()).unwrap();
-    let (babak_key, _) = babak.call_key(chat()).unwrap();
+    let (sara_key, _) = sara.call_key(chat(), CALL_SEQ).unwrap();
+    let (babak_key, _) = babak.call_key(chat(), CALL_SEQ).unwrap();
     let mut sealer = Sealer::new(&sara_key).unwrap();
     let mut opener = Opener::default();
     opener.add(&babak_key);
@@ -87,6 +88,16 @@ fn a_frame_opens_for_the_other_side_only_as_its_sender_and_unchanged() {
     let (timestamp, codec) = opener.open(sara_key.index, &sealed).unwrap();
     assert_eq!(timestamp, 40_000);
     assert_eq!(codec.as_slice(), b"a keyframe");
+    // The same devices in a later call of this chat cannot open frames from this one.
+    let (next_key, _) = babak.call_key(chat(), CALL_SEQ + 1).unwrap();
+    assert_eq!(babak_key.epoch, next_key.epoch);
+    assert_ne!(babak_key.secret, next_key.secret);
+    let mut next_call = Opener::default();
+    next_call.add(&next_key);
+    assert!(matches!(
+        next_call.open(sara_key.index, &sealed),
+        Err(CallError::Open)
+    ));
     // A second frame uses the next counter, so the two differ even with the same bytes.
     let again = sealer.seal(40_000, b"a keyframe").unwrap();
     assert_ne!(again, sealed);
@@ -126,8 +137,8 @@ fn a_frame_opens_for_the_other_side_only_as_its_sender_and_unchanged() {
 #[test]
 fn state_says_what_is_on_and_junk_is_refused() {
     let (sara, babak, _) = direct_chat();
-    let (sara_key, _) = sara.call_key(chat()).unwrap();
-    let (babak_key, _) = babak.call_key(chat()).unwrap();
+    let (sara_key, _) = sara.call_key(chat(), CALL_SEQ).unwrap();
+    let (babak_key, _) = babak.call_key(chat(), CALL_SEQ).unwrap();
     let mut sealer = Sealer::new(&sara_key).unwrap();
     let mut opener = Opener::default();
     opener.add(&babak_key);
@@ -169,14 +180,14 @@ fn state_says_what_is_on_and_junk_is_refused() {
 #[test]
 fn a_new_epoch_needs_its_own_key_and_old_frames_still_open() {
     let (mut sara, mut babak, accounts) = direct_chat();
-    let (old_key, _) = sara.call_key(chat()).unwrap();
+    let (old_key, _) = sara.call_key(chat(), CALL_SEQ).unwrap();
     let mut old_sealer = Sealer::new(&old_key).unwrap();
     let old_frame = old_sealer.seal(1, b"before").unwrap();
 
     let commit = sara.rotate(chat(), &accounts).unwrap();
     sara.commit_accepted(chat(), NOW).unwrap();
     babak.process_commit(chat(), &commit.commit, NOW).unwrap();
-    let (new_key, _) = sara.call_key(chat()).unwrap();
+    let (new_key, _) = sara.call_key(chat(), CALL_SEQ).unwrap();
     assert_eq!(new_key.epoch, old_key.epoch + 1);
     assert_ne!(new_key.secret, old_key.secret);
     let mut sealer = Sealer::new(&new_key).unwrap();
@@ -189,7 +200,7 @@ fn a_new_epoch_needs_its_own_key_and_old_frames_still_open() {
         opener.open(new_key.index, &new_frame),
         Err(CallError::Open)
     ));
-    let (babak_new, _) = babak.call_key(chat()).unwrap();
+    let (babak_new, _) = babak.call_key(chat(), CALL_SEQ).unwrap();
     opener.add(&babak_new);
     assert_eq!(opener.open(new_key.index, &new_frame).unwrap().0, 2);
     assert_eq!(opener.open(old_key.index, &old_frame).unwrap().0, 1);
@@ -198,7 +209,7 @@ fn a_new_epoch_needs_its_own_key_and_old_frames_still_open() {
 #[test]
 fn a_sealer_never_counts_from_the_same_place_twice() {
     let (sara, _, _) = direct_chat();
-    let (key, _) = sara.call_key(chat()).unwrap();
+    let (key, _) = sara.call_key(chat(), CALL_SEQ).unwrap();
     let first = Sealer::new(&key).unwrap().seal(1, b"same").unwrap();
     let second = Sealer::new(&key).unwrap().seal(1, b"same").unwrap();
     assert_ne!(first, second);

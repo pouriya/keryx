@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::call::{CallIndex, CallKey};
+use crate::call::{BASE_LEN, CallIndex, CallKey, RecordingKey};
 use crate::file::{self, FileInfo};
 use crate::graph::Graph;
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -568,6 +568,8 @@ pub enum Command {
         chat: Ulid,
         video: bool,
         voice: bool,
+        #[serde(default)]
+        record: bool,
     },
     /// Declines a ringing call, without joining it.
     DeclineCall {
@@ -579,10 +581,19 @@ pub enum Command {
     JoinCall {
         chat: Ulid,
         call_seq: u64,
+        #[serde(default)]
+        record: bool,
     },
     LeaveCall {
         chat: Ulid,
     },
+    /// Opens the encrypted rows of one call handed over by the platform's local archive.
+    OpenCallArchive {
+        chat: Ulid,
+        call_seq: u64,
+        call_list: Vec<CallEvent>,
+    },
+    CloseCallArchive,
     /// Text typed in the joined call, sealed here and sent on the device's `text` track.
     CallText {
         chat: Ulid,
@@ -1136,6 +1147,12 @@ pub enum Output {
     LeaveCall {
         chat: Ulid,
     },
+    /// The requested detail's replay keys stay in the platform's Rust media decoder.
+    RecordingKeys {
+        chat: Ulid,
+        call_seq: u64,
+        key_list: Vec<(u64, RecordingKey)>,
+    },
     /// Publish this on the device's `text` track in the joined call.
     CallText {
         chat: Ulid,
@@ -1621,9 +1638,15 @@ pub enum Event {
         handle: u64,
         code: String,
     },
-    /// Something happened inside a call: live, or from its replay.
+    /// Something happened inside a live call or arrived during history sync.
     CallEvent {
         event: ShownCallEvent,
+    },
+    /// The rows opened on demand for the call detail.
+    CallArchive {
+        chat: Ulid,
+        call_seq: u64,
+        event_list: Vec<ShownCallEvent>,
     },
     /// Something the server wrote happened in a group or channel: a line every member sees, history
     /// for owners and moderators, or a line for this account alone.
@@ -2212,6 +2235,11 @@ struct ActiveCall {
     chat: Ulid,
     call_seq: u64,
     epoch: u64,
+    consent: bool,
+    recording: bool,
+    recording_n: u64,
+    saved_keys: HashSet<u64>,
+    pending_keys: HashMap<u64, CallText>,
 }
 
 /// A file message's files going up, one at a time, before the message joins the queue.
@@ -2323,6 +2351,11 @@ enum Waiting {
     InviteAnswer {
         chat: Ulid,
         accept: bool,
+    },
+    RecordingKey {
+        chat: Ulid,
+        call_seq: u64,
+        epoch: u64,
     },
     Done,
 }
@@ -2633,6 +2666,8 @@ pub struct Client {
     call: Option<ActiveCall>,
     /// Call events already shown, since one can come over the WebSocket and on the call's track.
     call_events_shown: HashSet<(Ulid, u64, u64)>,
+    /// Only the latest call detail waiting for device identities, with its rows still encrypted.
+    opening_call: Option<(Ulid, u64, Vec<CallEvent>)>,
     /// Each call's outcome and end time, from its `end` row, by chat and call.
     call_ends: HashMap<(Ulid, u64), (CallOutcome, i64)>,
     /// Where the next `sync` starts, as the device's snapshot keeps it.
@@ -2951,6 +2986,8 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
         #[serde(default)]
         voice: Option<bool>,
         #[serde(default)]
+        record: bool,
+        #[serde(default)]
         reply: Option<u64>,
         #[serde(default)]
         sticker: Option<Ulid>,
@@ -3023,7 +3060,11 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                 text: text.map(Secret),
                 files: plain.files,
                 call: match (plain.video, plain.voice) {
-                    (Some(video), Some(voice)) => Some(CallBody { video, voice }),
+                    (Some(video), Some(voice)) => Some(CallBody {
+                        video,
+                        voice,
+                        record: plain.record,
+                    }),
                     _ => None,
                 },
                 sticker: plain.sticker,
@@ -3192,6 +3233,7 @@ impl Client {
             downloads: HashMap::new(),
             call: None,
             call_events_shown: HashSet::new(),
+            opening_call: None,
             call_ends: HashMap::new(),
             since: None,
             sync_run: None,
@@ -4246,13 +4288,22 @@ impl Client {
                 asked: Asked::StickerImage { sticker },
                 attempt: 0,
             }),
-            Command::StartCall { chat, video, voice } => self.push_content(
+            Command::StartCall {
+                chat,
+                video,
+                voice,
+                record,
+            } => self.push_content(
                 chat,
                 Kind::Content,
                 None,
                 Content {
                     content_kind: Some(ContentKind::Call),
-                    call: Some(CallBody { video, voice }),
+                    call: Some(CallBody {
+                        video,
+                        voice,
+                        record,
+                    }),
                     ..Content::default()
                 },
             ),
@@ -4263,18 +4314,29 @@ impl Client {
                     chat,
                     call_seq,
                     kind: CallEventKind::Decline,
+                    sealed: None,
                 };
                 if !self.ask(frame, reference, Waiting::Done) {
                     self.error("offline", "Not connected, so the call was not declined");
                 }
             }
-            Command::JoinCall { chat, call_seq } => self.join_call(chat, call_seq),
+            Command::JoinCall {
+                chat,
+                call_seq,
+                record,
+            } => self.join_call(chat, call_seq, record),
             Command::LeaveCall { chat } => {
                 if self.call.as_ref().is_some_and(|call| call.chat == chat) {
                     self.call = None;
                     self.out.push(Output::LeaveCall { chat });
                 }
             }
+            Command::OpenCallArchive {
+                chat,
+                call_seq,
+                call_list,
+            } => self.open_call_archive(chat, call_seq, call_list),
+            Command::CloseCallArchive => self.opening_call = None,
             Command::CallText {
                 chat,
                 call_seq,
@@ -6932,6 +6994,7 @@ impl Client {
             kind,
             content_kind,
             encrypted: true,
+            record: call.is_some_and(|call| call.record),
             epoch: Some(epoch),
             pointer_seq: header.pointer_seq,
             client_sent_at: self.now,
@@ -7219,6 +7282,7 @@ impl Client {
             thread_seq: None,
             action,
             chat_key,
+            record: false,
         };
         let snapshot = match device.export() {
             Ok(snapshot) => snapshot,
@@ -8368,11 +8432,11 @@ impl Client {
 
     /// Hands the platform's call code where to connect and the current key. Leaves any other call
     /// first, as there is one at a time.
-    fn join_call(&mut self, chat: Ulid, call_seq: u64) {
+    fn join_call(&mut self, chat: Ulid, call_seq: u64, record: bool) {
         let Some(device) = self.device.as_ref() else {
             return self.error("no_device", "This client has no device");
         };
-        let (key, index_list) = match device.call_key(chat) {
+        let (key, index_list) = match device.call_key(chat, call_seq) {
             Ok(found) => found,
             Err(_) => return self.error("not_joined", "This device is not in the chat yet"),
         };
@@ -8383,12 +8447,18 @@ impl Client {
             chat,
             call_seq,
             epoch: key.epoch,
+            consent: record,
+            recording: false,
+            recording_n: 0,
+            saved_keys: HashSet::new(),
+            pending_keys: HashMap::new(),
         });
         let bearer = self.bearer();
+        let consent = if record { "?record=true" } else { "" };
         self.out.push(Output::JoinCall {
             chat,
             call_seq,
-            path: format!("/api/v1/calls/{chat}/{call_seq}/moq"),
+            path: format!("/api/v1/calls/{chat}/{call_seq}/moq{consent}"),
             bearer,
             key,
             index_list,
@@ -8406,7 +8476,7 @@ impl Client {
         if epoch == call.epoch {
             return;
         }
-        let Ok((key, index_list)) = device.call_key(call.chat) else {
+        let Ok((key, index_list)) = device.call_key(call.chat, call.call_seq) else {
             return;
         };
         call.epoch = key.epoch;
@@ -8416,6 +8486,97 @@ impl Client {
             key,
             index_list,
         });
+        self.save_call_key();
+    }
+
+    fn save_call_key(&mut self) {
+        let (Some(call), Some(device)) = (self.call.as_mut(), self.device.as_ref()) else {
+            return;
+        };
+        if !call.consent || !call.recording || call.saved_keys.contains(&call.epoch) {
+            return;
+        }
+        let (chat, call_seq, epoch) = (call.chat, call.call_seq, call.epoch);
+        if let std::collections::hash_map::Entry::Vacant(slot) = call.pending_keys.entry(epoch) {
+            let Ok((key, index_list)) = device.call_key(chat, call_seq) else {
+                return;
+            };
+            let proof = RecordingKey {
+                secret: key.secret.clone(),
+                index_list,
+            };
+            let mut header =
+                call_text_header(chat, device.record().device, call_seq, epoch, self.now);
+            header.content_kind = Some(ContentKind::Call);
+            let Ok(plain) = serde_json::to_vec(&proof).map(zeroize::Zeroizing::new) else {
+                return;
+            };
+            let Ok((body, signature)) = device.seal(&header, &plain) else {
+                return;
+            };
+            slot.insert(CallText {
+                body: Bytes(body),
+                signature: Bytes(signature.to_vec()),
+                epoch,
+                client_at: self.now,
+            });
+        }
+        self.send_call_keys();
+    }
+
+    fn send_call_keys(&mut self) {
+        let Some(call) = self.call.as_ref() else {
+            return;
+        };
+        let (chat, call_seq) = (call.chat, call.call_seq);
+        let waiting = self
+            .waiting
+            .values()
+            .filter_map(|waiting| match waiting {
+                Waiting::RecordingKey {
+                    chat: active,
+                    call_seq: seq,
+                    epoch,
+                } if *active == chat && *seq == call_seq => Some(*epoch),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
+        let keys = call
+            .pending_keys
+            .values()
+            .filter(|key| !waiting.contains(&key.epoch))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            let reference = reference();
+            let epoch = key.epoch;
+            self.ask(
+                ClientFrame::CallEvent {
+                    reference,
+                    chat,
+                    call_seq,
+                    kind: CallEventKind::RecordingKey,
+                    sealed: Some(key),
+                },
+                reference,
+                Waiting::RecordingKey {
+                    chat,
+                    call_seq,
+                    epoch,
+                },
+            );
+        }
+    }
+
+    fn call_key_saved(&mut self, chat: Ulid, call_seq: u64, epoch: u64) {
+        if let Some(call) = self
+            .call
+            .as_mut()
+            .filter(|call| call.chat == chat && call.call_seq == call_seq)
+        {
+            call.pending_keys.remove(&epoch);
+            call.saved_keys.insert(epoch);
+        }
     }
 
     /// Seals text for the joined call, signed with `call_seq` in its header so it can never pass
@@ -8484,6 +8645,70 @@ impl Client {
         {
             return;
         }
+        let shown = self.shown_call_event(&event);
+        self.event(Event::CallEvent { event: shown });
+    }
+
+    fn open_call_archive(&mut self, chat: Ulid, call_seq: u64, mut call_list: Vec<CallEvent>) {
+        self.opening_call = None;
+        call_list.retain(|event| event.chat == chat && event.call_seq == call_seq);
+        call_list.sort_unstable_by_key(|event| event.n);
+        call_list.dedup_by_key(|event| event.n);
+        if call_list
+            .iter()
+            .any(|event| !self.devices.contains_key(&event.device))
+        {
+            self.opening_call = Some((chat, call_seq, call_list));
+            self.devices_of(chat);
+        } else {
+            self.show_call_archive(chat, call_seq, &call_list);
+        }
+    }
+
+    fn finish_call_archive(&mut self, chat: Ulid) {
+        if self
+            .opening_call
+            .as_ref()
+            .is_some_and(|(waiting, ..)| *waiting == chat)
+            && let Some((_, call_seq, call_list)) = self.opening_call.take()
+        {
+            self.show_call_archive(chat, call_seq, &call_list);
+        }
+    }
+
+    fn show_call_archive(&mut self, chat: Ulid, call_seq: u64, call_list: &[CallEvent]) {
+        let removed = call_list
+            .iter()
+            .any(|event| event.kind == CallEventKind::RecordingRemoved);
+        let key_list = call_list
+            .iter()
+            .filter(|event| !removed && event.kind == CallEventKind::RecordingKey)
+            .filter_map(|event| {
+                let epoch = event.epoch?;
+                let plain = self
+                    .open_call_body(event, self.devices.get(&event.device).copied())
+                    .ok()??;
+                let key: RecordingKey = serde_json::from_slice(&plain).ok()?;
+                (key.secret.0.len() == BASE_LEN).then_some((epoch, key))
+            })
+            .collect();
+        self.out.push(Output::RecordingKeys {
+            chat,
+            call_seq,
+            key_list,
+        });
+        let event_list = call_list
+            .iter()
+            .map(|event| self.shown_call_event(event))
+            .collect();
+        self.event(Event::CallArchive {
+            chat,
+            call_seq,
+            event_list,
+        });
+    }
+
+    fn shown_call_event(&mut self, event: &CallEvent) -> ShownCallEvent {
         let known = self.devices.get(&event.device).copied();
         let account = known.map(|known| known.account);
         let mut shown = ShownCallEvent {
@@ -8501,22 +8726,31 @@ impl Client {
             problem: None,
         };
         if event.kind == CallEventKind::Text {
-            let opened = self.open_call_text(&event, known);
+            let opened = self.open_call_text(event, known);
             match opened {
                 Ok(text) => shown.text = text,
                 Err(problem) => shown.problem = Some(problem),
             }
         }
-        self.event(Event::CallEvent { event: shown });
+        shown
     }
 
     fn open_call_text(
-        &mut self,
+        &self,
         event: &CallEvent,
         known: Option<KnownDevice>,
     ) -> Result<Option<Secret>, Problem> {
+        Ok(self
+            .open_call_body(event, known)?
+            .and_then(|plain| content_of(&plain, None).text))
+    }
+
+    fn open_call_body(
+        &self,
+        event: &CallEvent,
+        known: Option<KnownDevice>,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Problem> {
         let Some(known) = known else {
-            self.devices_of(event.chat);
             return Err(Problem::UnknownDevice);
         };
         let signature = match &event.signature {
@@ -8534,7 +8768,7 @@ impl Client {
             return Ok(None);
         };
         match own.open(&header, &body.0, &signature, &known.public) {
-            Ok(plaintext) => Ok(content_of(&plaintext, None).text),
+            Ok(plaintext) => Ok(Some(plaintext)),
             Err(_) => Ok(None),
         }
     }
@@ -8655,6 +8889,7 @@ impl Client {
                     seconds(ping_every),
                     seconds(ping_timeout),
                 ));
+                self.send_call_keys();
             }
             ServerFrame::Sent {
                 reference,
@@ -9004,6 +9239,11 @@ impl Client {
 
     fn done(&mut self, waiting: Waiting) {
         match waiting {
+            Waiting::RecordingKey {
+                chat,
+                call_seq,
+                epoch,
+            } => self.call_key_saved(chat, call_seq, epoch),
             Waiting::GroupInfo { chat, epoch } => {
                 let state = self.chat(chat);
                 state.uploading = false;
@@ -9116,6 +9356,14 @@ impl Client {
 
     fn refused(&mut self, waiting: Waiting, code: &str, message: &str) {
         match waiting {
+            Waiting::RecordingKey {
+                chat,
+                call_seq,
+                epoch,
+            } => {
+                self.call_key_saved(chat, call_seq, epoch);
+                self.error(code, message);
+            }
             // Sealed under a key older than the chat's: the commits it missed are fetched, then it
             // is sealed again under the newest.
             Waiting::Content { chat, local } if code == "stale_epoch" => {
@@ -10241,6 +10489,25 @@ impl Client {
 
     /// One row of a call: its end noted, shown once, and, when it came live, kept.
     fn call_row(&mut self, event: CallEvent, live: bool) {
+        if let Some(call) = self
+            .call
+            .as_mut()
+            .filter(|call| call.chat == event.chat && call.call_seq == event.call_seq)
+            && event.n > call.recording_n
+        {
+            match event.kind {
+                CallEventKind::RecordingStarted => {
+                    call.recording_n = event.n;
+                    call.recording = true;
+                    self.save_call_key();
+                }
+                CallEventKind::RecordingLimit | CallEventKind::RecordingFailed => {
+                    call.recording_n = event.n;
+                    call.recording = false;
+                }
+                _ => {}
+            }
+        }
         if event.kind == CallEventKind::End {
             let outcome = event.outcome.unwrap_or(CallOutcome::Missed);
             self.call_ends
@@ -11486,6 +11753,7 @@ impl Client {
                 for event in calls {
                     self.call_event_with(event, false);
                 }
+                self.finish_call_archive(chat);
                 self.error(code, message);
             }
             Asked::Wraps { chat } => {
@@ -11634,6 +11902,7 @@ impl Client {
         for event in calls {
             self.call_event_with(event, false);
         }
+        self.finish_call_archive(chat);
     }
 
     /// Unwraps this account's keys while restoring, and repairs any wrap that is wrong.

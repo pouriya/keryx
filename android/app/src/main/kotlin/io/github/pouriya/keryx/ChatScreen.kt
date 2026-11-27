@@ -118,6 +118,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
@@ -168,9 +169,16 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 private val tile = Color(0xFF2A436B)
+private val lightSentTile = Color(0xFFD6E2F4)
+private val lightMessageAccent = Color(0xFF315E9C)
 private val accent = Color(0xFF4576C4)
 private val onAccent = Color(0xFFFFFFFF)
 private val SEEN = Color(0xFF6CB0FF)
+
+internal fun sentMessageFill(dark: Boolean): Color = if (dark) tile else lightSentTile
+
+internal fun sentMessageQuiet(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.66f) else lightMessageAccent
+
 private val RED = Color(0xFFC93C3C)
 private const val SWIPE_AT = 72f
 
@@ -292,6 +300,7 @@ internal fun ChatScreen(
     onSeen: (Long) -> Unit,
     onDraft: (DraftText?) -> Unit,
     onFile: (FileInfo) -> Unit,
+    onCallDetail: (Long, Boolean) -> Unit,
     onGraph: suspend (seq: Long, graph: JsonObject, dark: Boolean) -> Bitmap?,
     stickers: Stickers,
     onStickers: () -> Unit,
@@ -740,6 +749,14 @@ internal fun ChatScreen(
                                     },
                                     onJump = ::jump,
                                     onFile = onFile,
+                                    onCallDetail =
+                                        bubble.seq?.takeIf { bubble.kind == CONTENT_CALL && bubble.callOutcome != null }?.let { seq ->
+                                            { onCallDetail(seq, false) }
+                                        },
+                                    onPlayCall =
+                                        bubble.seq?.takeIf { bubble.callRecordingMillis != null }?.let { seq ->
+                                            { onCallDetail(seq, true) }
+                                        },
                                     onGraph = onGraph,
                                     onViewGraph = { graphViewer = it },
                                     stickers = stickers,
@@ -1326,6 +1343,8 @@ private fun MessageRow(
     mayReply: Boolean = true,
     activityFooter: ActivityFooter? = null,
     showDate: Boolean = false,
+    onCallDetail: (() -> Unit)? = null,
+    onPlayCall: (() -> Unit)? = null,
 ) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val density = LocalDensity.current
@@ -1341,7 +1360,7 @@ private fun MessageRow(
     val maxWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
     val fill =
         if (bubble.mine) {
-            tile
+            sentMessageFill(dark)
         } else if (mentioned) {
             // A message mentioning you is a tinted bubble, chosen by the author.
             if (dark) Color(0xFF243B5E) else Color(0xFFDCE7F7)
@@ -1350,8 +1369,8 @@ private fun MessageRow(
         } else {
             Color(0xFFF1F3F6)
         }
-    val onFill = if (bubble.mine) Color.White else ink.text
-    val quiet = if (bubble.mine) Color.White.copy(alpha = 0.66f) else ink.muted
+    val onFill = if (bubble.mine && dark) Color.White else ink.text
+    val quiet = if (bubble.mine) sentMessageQuiet(dark) else ink.muted
     Box(
         Modifier
             .fillMaxWidth()
@@ -1430,21 +1449,34 @@ private fun MessageRow(
                         .widthIn(max = maxWidth)
                         .clip(RoundedCornerShape(16.dp))
                         .background(fill)
-                        .pointerInput(bubble.key, selecting) {
+                        .pointerInput(bubble.key, selecting, onCallDetail) {
                             // Only the row's empty part opens the options, chosen by the author; the bubble's
                             // own parts keep their taps, and one this device cannot open still says why.
                             detectTapGestures(
                                 onTap = {
                                     if (selecting) {
                                         onSelect()
+                                    } else if (onCallDetail != null) {
+                                        onCallDetail()
                                     } else if (bubble.locked || bubble.kind == CONTENT_ACTIVITY) {
                                         onOpen()
                                     }
                                 },
                                 onLongPress = { if (!selecting) onSelect() },
                             )
-                        }.padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 6.dp),
-                measurePolicy = floatTime(last),
+                        }.then(
+                            if (onCallDetail != null && !selecting) {
+                                Modifier.semantics {
+                                    onClick {
+                                        onCallDetail()
+                                        true
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
+                        ).padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 6.dp),
+                measurePolicy = floatTime(last, besideContent = bubble.kind == CONTENT_CALL && !bubble.locked),
                 content = {
                     if (name != null) {
                         Text(
@@ -1480,6 +1512,7 @@ private fun MessageRow(
                             CompositionLocalProvider(LocalLastLine provides last) {
                                 Content(
                                     bubble, quiet, onFill, selecting, open, onSelect, onCopy, onFile, talk, answerable, onAnswer, onJump,
+                                    onPlayCall,
                                 )
                             }
                         }
@@ -1491,7 +1524,7 @@ private fun MessageRow(
                         if (bubble.failed) {
                             Text(
                                 stringResource(R.string.chat_not_sent),
-                                color = Color(0xFFFF8A8A),
+                                color = if (dark) Color(0xFFFF8A8A) else ink.danger,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1516,7 +1549,7 @@ private fun MessageRow(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                             )
-                            if (bubble.mine) Ticks(bubble, type, me, marks, quiet)
+                            if (bubble.mine) Ticks(bubble, type, me, marks, quiet, seen = if (dark) SEEN else lightMessageAccent)
                         }
                     }
                     Chips(chips, onBubble = true, mine = bubble.mine, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
@@ -1549,7 +1582,7 @@ private fun ActivityFoot(
     enabled: Boolean,
 ) {
     val tone = if (mine) onFill else kit().accent
-    val divider = if (isDark() || mine) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
+    val divider = if (isDark()) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
     val label = stringResource(if (footer.expanded) R.string.activity_collapse else R.string.activity_expand)
     Row(
         Modifier
@@ -1585,66 +1618,120 @@ private val LocalLastLine = staticCompositionLocalOf<LastLine?> { null }
  * `tmp/design/groups.html` draw it. The time always sits at the bubble's end, however wide a name over
  * the text makes the bubble.
  */
-private fun floatTime(last: LastLine) =
-    MeasurePolicy { measurables, constraints ->
-        val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
-        // The thread's foot runs past the bubble's padding to its edges and foot, as drawn.
-        val side = 10.dp.roundToPx()
-        val below = 6.dp.roundToPx()
-        val placeables = arrayOfNulls<Placeable>(measurables.size)
-        for ((index, measurable) in measurables.withIndex()) {
-            if (index != footAt) placeables[index] = measurable.measure(loose)
-        }
-        val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
-        val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
-        val time = placeables.getOrNull(timeAt)
-        val gap = 8.dp.roundToPx()
-        val line = if (textAt >= 0) last.width else null
-        val shares = time != null && line != null && line + gap + time.width <= constraints.maxWidth
-        var width = placeables.filterIndexed { index, _ -> index != timeAt }.maxOfOrNull { it?.width ?: 0 } ?: 0
-        if (time != null) width = maxOf(width, if (shares) line!! + gap + time.width else time.width)
-        if (footAt >= 0) width = maxOf(width, measurables[footAt].maxIntrinsicWidth(Constraints.Infinity) - 2 * side)
-        width = width.coerceIn(constraints.minWidth, constraints.maxWidth)
-        if (footAt >= 0) placeables[footAt] = measurables[footAt].measure(Constraints.fixedWidth(width + 2 * side))
-        val tops = IntArray(placeables.size)
-        var y = 0
-        for ((index, placeable) in placeables.withIndex()) {
-            placeable ?: continue
-            when (index) {
-                timeAt ->
-                    if (shares) {
-                        // Level with the last line's foot, a little lower as drawn.
-                        val low = 3.dp.roundToPx()
-                        tops[index] = y - placeable.height + low
-                        y += low
-                    } else {
-                        tops[index] = y + 2.dp.roundToPx()
-                        y = tops[index] + placeable.height
-                    }
-                footAt -> {
-                    tops[index] = y + 7.dp.roundToPx()
-                    y = tops[index] + placeable.height - below
-                }
-                else -> {
-                    tops[index] = y
-                    y += placeable.height
-                }
+private fun floatTime(
+    last: LastLine,
+    besideContent: Boolean = false,
+) = MeasurePolicy { measurables, constraints ->
+    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+    val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
+    val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
+    val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
+    val time = measurables.getOrNull(timeAt)?.measure(loose)
+    val gap = 8.dp.roundToPx()
+    val beside =
+        besideContent && time != null && textAt >= 0 &&
+            constraints.maxWidth - time.width - gap >= 124.dp.roundToPx()
+    // The thread's foot runs past the bubble's padding to its edges and foot, as drawn.
+    val side = 10.dp.roundToPx()
+    val below = 6.dp.roundToPx()
+    val placeables = arrayOfNulls<Placeable>(measurables.size)
+    for ((index, measurable) in measurables.withIndex()) {
+        placeables[index] =
+            when {
+                index == timeAt -> time
+                index == footAt -> null
+                beside && index == textAt -> measurable.measure(loose.copy(maxWidth = loose.maxWidth - time!!.width - gap))
+                else -> measurable.measure(loose)
             }
+    }
+    val line =
+        if (beside) {
+            placeables[textAt]?.width
+        } else if (textAt >= 0) {
+            last.width
+        } else {
+            null
         }
-        layout(width, y.coerceIn(constraints.minHeight, constraints.maxHeight)) {
-            for ((index, placeable) in placeables.withIndex()) {
-                placeable ?: continue
-                val x =
-                    when (index) {
-                        timeAt -> width - placeable.width
-                        footAt -> -side
-                        else -> 0
-                    }
-                placeable.placeRelative(x, tops[index])
+    val shares = time != null && line != null && line + gap + time.width <= constraints.maxWidth
+    var width = placeables.filterIndexed { index, _ -> index != timeAt }.maxOfOrNull { it?.width ?: 0 } ?: 0
+    if (time != null) width = maxOf(width, if (shares) line!! + gap + time.width else time.width)
+    if (footAt >= 0) width = maxOf(width, measurables[footAt].maxIntrinsicWidth(Constraints.Infinity) - 2 * side)
+    width = width.coerceIn(constraints.minWidth, constraints.maxWidth)
+    if (footAt >= 0) placeables[footAt] = measurables[footAt].measure(Constraints.fixedWidth(width + 2 * side))
+    val tops = IntArray(placeables.size)
+    var y = 0
+    for ((index, placeable) in placeables.withIndex()) {
+        placeable ?: continue
+        when (index) {
+            timeAt ->
+                if (shares) {
+                    // The call stamp sits beside its icon and labels, at the bubble's foot.
+                    val low = if (beside) 0 else 3.dp.roundToPx()
+                    tops[index] = y - placeable.height + low
+                    y += low
+                } else {
+                    tops[index] = y + 2.dp.roundToPx()
+                    y = tops[index] + placeable.height
+                }
+            footAt -> {
+                tops[index] = y + 7.dp.roundToPx()
+                y = tops[index] + placeable.height - below
+            }
+            else -> {
+                tops[index] = y
+                y += placeable.height
             }
         }
     }
+    layout(width, y.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+        for ((index, placeable) in placeables.withIndex()) {
+            placeable ?: continue
+            val x =
+                when (index) {
+                    timeAt -> width - placeable.width
+                    footAt -> -side
+                    else -> 0
+                }
+            placeable.placeRelative(x, tops[index])
+        }
+    }
+}
+
+@Composable
+internal fun CallChatBubble(message: ShownCallEvent) {
+    val colors = ink()
+    val dark = isDark()
+    val last = remember(message.n) { LastLine() }
+    val quiet = if (message.mine) sentMessageQuiet(dark) else colors.muted
+    Row(
+        Modifier.fillMaxWidth().padding(top = 3.dp),
+        horizontalArrangement = if (message.mine) Arrangement.End else Arrangement.Start,
+    ) {
+        Layout(
+            modifier =
+                Modifier.widthIn(max = (LocalConfiguration.current.screenWidthDp * 0.78f).dp)
+                    .clip(RoundedCornerShape(16.dp)).background(if (message.mine) sentMessageFill(dark) else kit().other)
+                    .padding(start = 10.dp, end = 10.dp, top = 7.dp, bottom = 6.dp),
+            measurePolicy = floatTime(last),
+            content = {
+                Text(
+                    message.text ?: stringResource(R.string.chat_cant_open),
+                    Modifier.layoutId(TEXT_ID),
+                    color = if (message.mine && dark) Color.White else colors.text,
+                    fontSize = 15.sp,
+                    style = TextStyle(textDirection = TextDirection.Content),
+                    onTextLayout = { layout ->
+                        last.width = (layout.getLineRight(layout.lineCount - 1) - layout.getLineLeft(layout.lineCount - 1)).roundToInt()
+                    },
+                )
+                Row(Modifier.layoutId(TIME_ID), verticalAlignment = Alignment.CenterVertically) {
+                    Text(timeOf(message.at), color = quiet, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    if (message.mine) Checks(quiet, two = false)
+                }
+            },
+        )
+    }
+}
 
 @Composable
 private fun Ticks(
@@ -1653,6 +1740,7 @@ private fun Ticks(
     me: String?,
     marks: List<MarkItem>,
     quiet: Color,
+    seen: Color = SEEN,
 ) {
     val seq = bubble.seq
     if (seq == null) {
@@ -1667,7 +1755,7 @@ private fun Ticks(
     }
     val them = marks.filter { it.account != me }
     when {
-        them.any { (it.seen_seq ?: 0) >= seq } -> Checks(SEEN, two = true)
+        them.any { (it.seen_seq ?: 0) >= seq } -> Checks(seen, two = true)
         them.any { it.received_seq >= seq } -> Checks(quiet, two = true)
         else -> Checks(quiet, two = false)
     }
@@ -1688,9 +1776,10 @@ private fun Quote(
     val removed = seq != null && talk.gone[seq] == true
     val waiting = bubble.replyLocal?.let { local -> talk.bubbles.firstOrNull { it.local == local } }
     val target = original ?: waiting
-    val fill = if (mine) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.08f)
-    val onFill = if (mine) Color.White else ink.text
-    val quiet = if (mine) Color.White.copy(alpha = 0.72f) else ink.muted
+    val darkSent = mine && isDark()
+    val fill = if (darkSent) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.08f)
+    val onFill = if (darkSent) Color.White else ink.text
+    val quiet = if (darkSent) Color.White.copy(alpha = 0.72f) else ink.muted
     val gone = removed
     val unreadable = target != null && target.locked
     Column(
@@ -1750,7 +1839,7 @@ private fun quoteLine(bubble: Bubble): String {
         return stringResource(R.string.suggestion_preview, folder.name.trim())
     }
     if (bubble.call != null || bubble.kind == CONTENT_CALL) {
-        return stringResource(if (bubble.call?.video == true) R.string.call_video else R.string.call_voice)
+        return stringResource(if (bubble.callOutcome == 0) R.string.call_missed else R.string.call_title)
     }
     return kindLabel(bubble.kind)
 }
@@ -1956,6 +2045,7 @@ private fun Content(
     answerable: Boolean,
     onAnswer: () -> Unit,
     onJump: (Long) -> Unit,
+    onPlayCall: (() -> Unit)?,
 ) {
     val question = bubble.question
     val answer = bubble.answer
@@ -1973,21 +2063,58 @@ private fun Content(
             }
         }
         bubble.call != null || bubble.kind == CONTENT_CALL -> {
-            val video = bubble.call?.video == true
             val missed = bubble.callOutcome == 0
-            Text(
-                stringResource(
+            val status = callSummary(bubble)
+            val duration = bubble.callRecordingMillis
+            Row(
+                Modifier.heightIn(min = 49.dp).widthIn(min = 124.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val glyphColor =
                     when {
-                        missed && video -> R.string.call_missed_video
-                        missed -> R.string.call_missed_voice
-                        video -> R.string.call_video
-                        else -> R.string.call_voice
-                    },
-                ),
-                color = onFill,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-            )
+                        missed -> ink().danger
+                        else -> accentText()
+                    }
+                val glyphFill = callTint()
+                val play = stringResource(R.string.call_play_recording)
+                Box(
+                    Modifier.size(44.dp).clip(CircleShape).background(glyphFill)
+                        .then(
+                            if (onPlayCall != null && !selecting) {
+                                Modifier.semantics { contentDescription = play }.clickable(role = Role.Button, onClick = onPlayCall)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (duration != null) CallPlayMark(glyphColor, 21.dp) else Glyph(Glyphs.phone, glyphColor, 21.dp)
+                }
+                Column {
+                    Text(
+                        stringResource(if (missed) R.string.call_missed else R.string.call_title),
+                        color = onFill,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (duration != null) {
+                        Text(
+                            stringResource(R.string.call_summary, stringResource(R.string.call_saved_recording), callTime(duration / 1000)),
+                            color = quiet,
+                            fontSize = 13.sp,
+                        )
+                    } else if (status != null) {
+                        val label = stringResource(status)
+                        val elapsed = bubble.callDurationMillis
+                        Text(
+                            if (elapsed == null) label else stringResource(R.string.call_summary, label, callTime(elapsed / 1000)),
+                            color = quiet,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
         }
         question != null -> {
             val first = firstQuestion(question)
@@ -2053,20 +2180,21 @@ private fun CopyText(
     val uri = LocalUriHandler.current
     val last = LocalLastLine.current
     val layoutDirection = LocalLayoutDirection.current
+    val linkColor = if (isDark()) SEEN else lightMessageAccent
     val spans =
         remember(text, mentions, people) {
             copyables(text, mentions.mapNotNull { account -> people[account]?.let { it.username to account } }.toMap())
         }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val styled =
-        remember(text, spans) {
+        remember(text, spans, linkColor) {
             buildAnnotatedString {
                 var at = 0
                 for (span in spans) {
                     append(text.substring(at, span.start))
                     // Links and mentions are the seen ticks' blue, chosen by the author; a number is only underlined.
                     val blue = span.link || span.account != null
-                    withStyle(SpanStyle(color = if (blue) SEEN else Color.Unspecified, textDecoration = TextDecoration.Underline)) {
+                    withStyle(SpanStyle(color = if (blue) linkColor else Color.Unspecified, textDecoration = TextDecoration.Underline)) {
                         append(text.substring(span.start, span.end))
                     }
                     at = span.end
@@ -2542,7 +2670,7 @@ private fun GroupTimes(
     }
 }
 
-private fun timeOf(at: Long): String =
+internal fun timeOf(at: Long): String =
     DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()))
 
 private fun dateOf(at: Long): String {
@@ -2653,7 +2781,7 @@ private fun TrashMark(color: Color) {
 }
 
 @Composable
-private fun SendMark(color: Color) {
+internal fun SendMark(color: Color) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Canvas(Modifier.size(20.dp)) {
         val unit = size.width / 24f
@@ -2673,7 +2801,7 @@ private fun SendMark(color: Color) {
 }
 
 @Composable
-private fun LockMark(color: Color) {
+internal fun LockMark(color: Color) {
     Canvas(Modifier.size(18.dp)) {
         val unit = size.width / 24f
         val stroke = stroke24(unit)
@@ -2828,12 +2956,12 @@ private fun SuggestionBubble(
     val own = bubble.mine
     val tint =
         when {
-            own -> Color.White.copy(alpha = 0.10f)
+            own && dark -> Color.White.copy(alpha = 0.10f)
             dark -> Color.White.copy(alpha = 0.06f)
             else -> tile.copy(alpha = 0.07f)
         }
     val badge =
-        if (own) {
+        if (own && dark) {
             Color.White.copy(alpha = 0.16f)
         } else if (dark) {
             tile
@@ -2841,15 +2969,15 @@ private fun SuggestionBubble(
             Color(0xFFDCE7F7)
         }
     val onBadge =
-        if (own) {
+        if (own && dark) {
             Color.White
         } else if (dark) {
             Color(0xFFDCE7F7)
         } else {
             tile
         }
-    val green = if (own || dark) Color(0xFF6FCF97) else Color(0xFF1B7F4A)
-    val red = if (own || dark) Color(0xFFE26767) else RED
+    val green = if (dark) Color(0xFF6FCF97) else Color(0xFF1B7F4A)
+    val red = if (dark) Color(0xFFE26767) else RED
     val width = minOf(256f, LocalConfiguration.current.screenWidthDp * 0.84f).dp
     val folder = suggestion.folder
     val seq = bubble.seq
@@ -2888,7 +3016,7 @@ private fun SuggestionBubble(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
             )
-            if (own) Ticks(bubble, type, me, marks, quiet)
+            if (own) Ticks(bubble, type, me, marks, quiet, seen = if (dark) SEEN else lightMessageAccent)
         }
         if (bubble.reply != null || bubble.replyLocal != null) {
             Box(Modifier.padding(top = 8.dp)) { Quote(bubble, talk, me, people, own, ink, onJump) }
@@ -2992,7 +3120,7 @@ private fun SuggestionBubble(
                                 .height(38.dp)
                                 .alpha(if (saving) 0.5f else 1f)
                                 .clip(RoundedCornerShape(10.dp))
-                                .border(1.5.dp, if (own) Color.White.copy(alpha = 0.35f) else ink.line, RoundedCornerShape(10.dp))
+                                .border(1.5.dp, if (own && dark) Color.White.copy(alpha = 0.35f) else ink.line, RoundedCornerShape(10.dp))
                                 .clickable(enabled = !selecting && !saving, role = Role.Button, onClick = onDecline),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -3362,16 +3490,7 @@ private fun Chips(
             val yours = chip.mine != null
             val back =
                 when {
-                    onBubble && mine ->
-                        Color.White.copy(
-                            alpha =
-                                when {
-                                    yours && dark -> 0.32f
-                                    yours -> 0.38f
-                                    dark -> 0.14f
-                                    else -> 0.18f
-                                },
-                        )
+                    onBubble && mine && dark -> Color.White.copy(alpha = if (yours) 0.32f else 0.14f)
                     dark -> if (yours) Color(0xFF34507A) else Color(0xFF2A333F)
                     else -> if (yours) Color(0xFFC9D7EE) else Color(0xFFE1E6EE)
                 }
@@ -3389,7 +3508,7 @@ private fun Chips(
                 if (chip.count > 1) {
                     Text(
                         chip.count.toString(),
-                        color = if (onBubble && mine) Color.White else ink.text,
+                        color = if (onBubble && mine && dark) Color.White else ink.text,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                     )
@@ -3727,7 +3846,7 @@ private fun AnswerLines(
     val asked = talk.bySeq(answer.question)
     val tree = asked?.question
     val removed = talk.gone[answer.question] == true
-    val fill = if (mine) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.08f)
+    val fill = if (mine && isDark()) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.08f)
     Text(
         when {
             asked != null -> quoteLine(asked)
@@ -4228,7 +4347,7 @@ private fun ThreadFoot(
 ) {
     // The design's foot: the bubble's whole width under a thin line, the count in the accent, a chevron at the end.
     val tone = if (mine) onFill else kit().accent
-    val rule = if (isDark() || mine) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
+    val rule = if (isDark()) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
     Row(
         Modifier
             .layoutId(FOOT_ID)

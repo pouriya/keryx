@@ -21,7 +21,7 @@ use std::time::Duration;
 use jni::objects::{JByteArray, JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_str};
-use keryx_core::call::{CallIndex, CallKey, State};
+use keryx_core::call::{CallIndex, CallKey, RecordingKey, State, open_recording};
 use keryx_core::client::{Auth, Client, Command, Input, Output, Platform, Secret, Thumbnail};
 use keryx_core::file;
 use keryx_core::graph::{Graph, Theme};
@@ -38,6 +38,7 @@ struct Entry {
     join: Option<Join>,
     wanted: Option<(Ulid, u64)>,
     call: Option<Arc<Call>>,
+    replay: Option<Arc<ReplayKeys>>,
     /// Chunk bytes held back from JSON until `Core.chunk` takes them, by the number in their
     /// output. A `write_chunk`'s are a file's opened bytes, so they are wiped when dropped.
     chunks: HashMap<u64, Zeroizing<Vec<u8>>>,
@@ -54,6 +55,12 @@ impl Entry {
         self.chunks.insert(chunk, Zeroizing::new(bytes));
         chunk
     }
+}
+
+struct ReplayKeys {
+    chat: Ulid,
+    call_seq: u64,
+    keys: Vec<(u64, RecordingKey)>,
 }
 
 struct Join {
@@ -110,6 +117,7 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_create<'caller>(
                 join: None,
                 wanted: None,
                 call: None,
+                replay: None,
                 chunks: HashMap::new(),
                 next_chunk: 0,
                 file_keys: HashMap::new(),
@@ -373,6 +381,14 @@ fn run<'caller>(
         )?;
         return Ok(JString::default());
     };
+    if matches!(
+        &input,
+        Input::Command {
+            command: Command::CloseCallArchive
+        }
+    ) {
+        entry.replay = None;
+    }
     let mut shown = Vec::new();
     let mut left = Vec::new();
     for output in entry.client.step(input, now) {
@@ -410,6 +426,18 @@ fn run<'caller>(
                     join.key = key;
                     join.index_list = index_list;
                 }
+                continue;
+            }
+            Output::RecordingKeys {
+                chat,
+                call_seq,
+                key_list,
+            } => {
+                entry.replay = Some(Arc::new(ReplayKeys {
+                    chat,
+                    call_seq,
+                    keys: key_list,
+                }));
                 continue;
             }
             Output::CallText { frame, .. } => {
@@ -688,5 +716,37 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_callNext<'caller>(
                 env.byte_array_from_slice(&frame)
             },
         )
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Opens a downloaded recording with the replay material Core verified from the local archive.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_pouriya_keryx_Core_openRecording<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    handle: jlong,
+    chat: JString<'caller>,
+    call_seq: jlong,
+    file: JByteArray<'caller>,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env: &mut Env| -> jni::errors::Result<JByteArray> {
+            let (Ok(chat), Ok(call_seq)) =
+                (Ulid::parse(&chat.to_string()), u64::try_from(call_seq))
+            else {
+                return Ok(JByteArray::default());
+            };
+            let replay = entry(&mut clients(), handle).and_then(|entry| entry.replay.clone());
+            let Some(replay) =
+                replay.filter(|replay| replay.chat == chat && replay.call_seq == call_seq)
+            else {
+                return Ok(JByteArray::default());
+            };
+            let bytes = env.convert_byte_array(&file)?;
+            let Some(opened) = open_recording(&bytes, &replay.keys) else {
+                return Ok(JByteArray::default());
+            };
+            env.byte_array_from_slice(&opened)
+        })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }

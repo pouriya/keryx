@@ -348,6 +348,7 @@ sealed interface Command {
         val chat: String,
         val video: Boolean,
         val voice: Boolean,
+        val record: Boolean = false,
     ) : Command
 
     @Serializable
@@ -362,6 +363,7 @@ sealed interface Command {
     data class JoinCall(
         val chat: String,
         val call_seq: Long,
+        val record: Boolean = false,
     ) : Command
 
     @Serializable
@@ -369,6 +371,18 @@ sealed interface Command {
     data class LeaveCall(
         val chat: String,
     ) : Command
+
+    @Serializable
+    @SerialName("open_call_archive")
+    data class OpenCallArchive(
+        val chat: String,
+        val call_seq: Long,
+        val call_list: List<CallRow>,
+    ) : Command
+
+    @Serializable
+    @SerialName("close_call_archive")
+    data object CloseCallArchive : Command
 
     @Serializable
     @SerialName("call_text")
@@ -1527,6 +1541,9 @@ data class Shown(
     val call: CallBody? = null,
     val call_outcome: Int? = null,
     val call_ended_at: Long? = null,
+    @kotlinx.serialization.Transient val callDeclined: Boolean = false,
+    @kotlinx.serialization.Transient val callDurationMillis: Long? = null,
+    @kotlinx.serialization.Transient val callRecordingMillis: Long? = null,
     val sticker: String? = null,
     val question: Question? = null,
     val answer: Answer? = null,
@@ -1564,6 +1581,7 @@ internal val JsonObject?.graphTitle: String?
 data class CallBody(
     val video: Boolean,
     val voice: Boolean,
+    val record: Boolean = false,
 )
 
 /** Something that happened inside a call. Kinds: 0 join, 1 leave, 2 decline, 3 text, 4 end. */
@@ -1900,6 +1918,14 @@ sealed interface Event {
     @Serializable
     @SerialName("logged_out")
     data object LoggedOut : Event
+
+    @Serializable
+    @SerialName("call_archive")
+    data class CallArchive(
+        val chat: String,
+        val call_seq: Long,
+        val event_list: List<ShownCallEvent>,
+    ) : Event
 
     @Serializable
     @SerialName("call_event")

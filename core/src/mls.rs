@@ -1556,14 +1556,21 @@ impl Device {
         Ok(list)
     }
 
-    /// The current epoch's SFrame base secret for calls, with this device's MLS index, and every
-    /// member device's index, so a frame's sender can be checked against its broadcast.
-    pub fn call_key(&self, chat: Ulid) -> Result<(CallKey, Vec<CallIndex>), MlsError> {
+    /// The current epoch's SFrame base secret for one call and every member device's MLS index,
+    /// so a frame's sender can be checked against its broadcast.
+    pub fn call_key(
+        &self,
+        chat: Ulid,
+        call_seq: u64,
+    ) -> Result<(CallKey, Vec<CallIndex>), MlsError> {
         let state = self.chat(chat)?;
+        let mut context = [0u8; 24];
+        context[..16].copy_from_slice(chat.bytes());
+        context[16..].copy_from_slice(&call_seq.to_be_bytes());
         let secret = match state.group.export_secret(
             self.provider.crypto(),
             call::BASE_LABEL,
-            &[],
+            &context,
             call::BASE_LEN,
         ) {
             Ok(secret) => secret,

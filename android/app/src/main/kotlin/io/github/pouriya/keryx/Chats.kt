@@ -118,7 +118,7 @@ internal data class ChatRow(
     val mine: Boolean,
     val waiting: Boolean,
     /** Set when the preview is a call: video, or voice. */
-    val callVideo: Boolean? = null,
+    val lastIsCall: Boolean = false,
     /** The preview says what a suggestion with no text suggests, drawn after a folder icon. */
     val suggests: Boolean = false,
     val graphKind: GraphKind? = null,
@@ -380,7 +380,7 @@ internal class ChatRows {
                     preview = if (old != null && kept) old.preview else "",
                     mine = if (old != null && kept) old.mine else false,
                     waiting = if (old != null && kept) old.waiting else false,
-                    callVideo = if (old != null && kept) old.callVideo else null,
+                    lastIsCall = old != null && kept && old.lastIsCall,
                     suggests = old != null && kept && old.suggests,
                     graphKind = old?.takeIf { kept }?.graphKind,
                 ),
@@ -394,7 +394,7 @@ internal class ChatRows {
     ) {
         val kind = message.content_kind ?: return
         if (kind == CALL) {
-            showCall(message, preview)
+            showCall(message.chat, message.seq, message.saved_at, message.mine, preview)
             return
         }
         // An ack is quiet: it moves neither the chat nor its preview.
@@ -428,7 +428,7 @@ internal class ChatRows {
                 preview = preview,
                 mine = message.mine,
                 waiting = false,
-                callVideo = null,
+                lastIsCall = false,
                 suggests = suggests,
                 graphKind = message.graph.graphKind,
             )
@@ -453,7 +453,7 @@ internal class ChatRows {
                 preview = text ?: row.preview,
                 mine = true,
                 waiting = true,
-                callVideo = null,
+                lastIsCall = false,
                 suggests = false,
                 graphKind = null,
             )
@@ -474,38 +474,41 @@ internal class ChatRows {
     }
 
     /** A call stays where the chat already is. Its time does not move, and it is not unread. */
-    private fun showCall(
-        message: Shown,
+    fun showCall(
+        chat: String,
+        seq: Long,
+        at: Long,
+        mine: Boolean,
         preview: String,
     ) {
-        val video = message.call?.video == true
-        val index = rows.indexOfFirst { it.id == message.chat }
+        val index = rows.indexOfFirst { it.id == chat }
         if (index < 0) {
             rows.add(
                 0,
                 ChatRow(
-                    id = message.chat,
+                    id = chat,
                     type = DIRECT,
-                    lastAt = message.saved_at,
-                    lastSeq = message.seq,
+                    lastAt = at,
+                    lastSeq = seq,
                     marks = emptyList(),
                     preview = preview,
-                    mine = message.mine,
+                    mine = mine,
                     waiting = false,
-                    callVideo = video,
+                    lastIsCall = true,
                 ),
             )
             return
         }
         val row = rows[index]
-        if (row.lastSeq != null && message.seq < row.lastSeq) return
+        if (row.lastSeq != null && seq < row.lastSeq) return
         rows[index] =
             row.copy(
-                lastSeq = message.seq,
+                lastSeq = seq,
                 preview = preview,
-                mine = message.mine,
+                mine = mine,
                 waiting = false,
-                callVideo = video,
+                lastIsCall = true,
+                suggests = false,
                 graphKind = null,
             )
     }
@@ -527,7 +530,7 @@ internal class ChatRows {
                 // A line is the server's, not a message sent, so it shows no marks, as drawn in `tmp/design/groups.html`.
                 mine = false,
                 waiting = false,
-                callVideo = null,
+                lastIsCall = false,
                 suggests = false,
                 graphKind = null,
             )
@@ -551,7 +554,7 @@ internal class ChatRows {
                 lastAt = event.saved_at,
                 mine = false,
                 waiting = false,
-                callVideo = null,
+                lastIsCall = false,
                 suggests = false,
                 graphKind = null,
             )
@@ -566,7 +569,7 @@ internal class ChatRows {
         val index = rows.indexOfFirst { it.id == chat }
         if (index < 0) return
         val row = rows[index]
-        if (row.callVideo == null || row.lastSeq != seq) return
+        if (!row.lastIsCall || row.lastSeq != seq) return
         rows[index] = row.copy(preview = preview)
     }
 
@@ -597,14 +600,22 @@ internal class ChatRows {
         val previous = talk.bubbles.lastOrNull { it.seq != null && it.seq < last && it.kind != null }
         rows[index] =
             if (previous == null) {
-                row.copy(lastSeq = null, preview = "", mine = false, waiting = false, callVideo = null, suggests = false, graphKind = null)
+                row.copy(
+                    lastSeq = null,
+                    preview = "",
+                    mine = false,
+                    waiting = false,
+                    lastIsCall = false,
+                    suggests = false,
+                    graphKind = null,
+                )
             } else {
                 row.copy(
                     lastSeq = previous.seq,
                     preview = preview(previous),
                     mine = previous.mine,
                     waiting = false,
-                    callVideo = if (previous.kind == CALL) previous.call?.video == true else null,
+                    lastIsCall = previous.kind == CALL,
                     suggests = previous.kind == CONTENT_SUGGESTION && previous.text.isNullOrBlank(),
                     graphKind = previous.graph.graphKind,
                 )
@@ -636,7 +647,6 @@ internal fun Chats(
     me: String?,
     unread: Map<String, Int>,
     rows: List<ChatRow>,
-    ringing: Shown?,
     found: List<AccountBrief>,
     foundFor: String,
     folders: FolderState,
@@ -647,8 +657,6 @@ internal fun Chats(
     onPerson: (AccountBrief) -> Unit,
     onOpen: (ChatRow) -> Unit,
     onProfile: (String) -> Unit,
-    onAnswer: (Shown) -> Unit,
-    onDecline: (Shown) -> Unit,
     onNew: () -> Unit = {},
     newOpen: Boolean = false,
     onRequests: (String) -> Unit = {},
@@ -844,9 +852,6 @@ internal fun Chats(
                     onTab = { folders.tab = it },
                     onLong = { folders.openSheet() },
                 )
-            }
-            ringing?.let { call ->
-                Incoming(call, { onAnswer(call) }, { onDecline(call) })
             }
             val listInsets = if (selecting) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars)
             if (open) {
@@ -2111,39 +2116,6 @@ private fun RemoveBox(
             accentText,
             onCancel,
             onRemove,
-        )
-    }
-}
-
-@Composable
-private fun Incoming(
-    call: Shown,
-    onAnswer: () -> Unit,
-    onDecline: () -> Unit,
-) {
-    val video = call.call?.video == true
-    Row(
-        Modifier.fillMaxWidth().background(accent).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            stringResource(if (video) R.string.incoming_video else R.string.incoming_voice),
-            Modifier.weight(1f),
-            color = onAccent,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            stringResource(R.string.decline),
-            Modifier.clickable(role = Role.Button, onClick = onDecline).padding(8.dp),
-            color = onAccent,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            stringResource(R.string.answer),
-            Modifier.clickable(role = Role.Button, onClick = onAnswer).padding(8.dp),
-            color = onAccent,
-            fontWeight = FontWeight.Bold,
         )
     }
 }

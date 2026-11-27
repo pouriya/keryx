@@ -239,6 +239,7 @@ fn read_configuration(path: &Path) -> anyhow::Result<Settings> {
                 .optional_any("key_packages")
                 .optional("call_frame", ByteSize::new())
                 .optional("call_cache", ByteSize::new())
+                .optional("call_recording", ByteSize::new())
                 .optional_any("folders")
                 .optional_any("kv_keys")
                 .optional_any("group_members")

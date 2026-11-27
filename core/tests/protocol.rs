@@ -20,6 +20,7 @@ fn send_frame() -> SendFrame {
     SendFrame {
         action: None,
         chat_key: None,
+        record: false,
         thread_seq: None,
         topic: None,
         reference: ulid(REF),

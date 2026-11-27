@@ -8,6 +8,7 @@
 //! `server` broadcast's `events` track. The relay never opens a frame, and writes every timestamp as
 //! zero, so only track names are in the clear.
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,14 +17,16 @@ use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use futures::{Sink, Stream};
-use keryx_core::protocol::CallText;
+use keryx_core::protocol::{CallEventKind, CallText};
 use keryx_core::ulid::Ulid;
 use moq_net::{Timestamp, broadcast, origin, track};
 use qmux::ws::tungstenite;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::api::{App, Caller, Need, check, current_trace};
-use crate::chat::{Job, Work};
+use crate::chat::{CallDeparture, Job, Work};
+use crate::storage::Storage;
 
 /// The call socket's one subprotocol, chosen by the author: qmux's own form, its newest draft, and
 /// moq-lite 05 only.
@@ -81,6 +84,145 @@ const VIDEO: Kind = Kind {
 pub struct Joined {
     pub shared: origin::Producer,
     pub connection: u64,
+    pub recording: Option<Arc<Recorder>>,
+}
+
+/// One encrypted relay file. The lock orders frames across senders and closes the writer before
+/// the call task advertises the finished file.
+pub struct Recorder {
+    path: PathBuf,
+    limit: usize,
+    admitted: AtomicBool,
+    state: tokio::sync::Mutex<Capture>,
+}
+
+#[derive(Default)]
+struct Capture {
+    writer: Option<BufWriter<tokio::fs::File>>,
+    bytes: usize,
+    media: bool,
+    limited: bool,
+    failed: bool,
+}
+
+impl Recorder {
+    pub fn new(path: PathBuf, limit: usize) -> Self {
+        Self {
+            path,
+            limit,
+            admitted: AtomicBool::new(false),
+            state: tokio::sync::Mutex::new(Capture::default()),
+        }
+    }
+
+    pub async fn start(&self) -> CallEventKind {
+        let mut state = self.state.lock().await;
+        match self.open().await {
+            Ok(writer) => {
+                *state = Capture {
+                    writer: Some(writer),
+                    bytes: 4,
+                    ..Capture::default()
+                };
+                CallEventKind::RecordingStarted
+            }
+            Err(error) => {
+                tracing::warn!(msg = "Could not start recording", error = %error);
+                state.failed = true;
+                CallEventKind::RecordingFailed
+            }
+        }
+    }
+
+    pub fn admit(&self) {
+        self.admitted.store(true, Ordering::Release);
+    }
+
+    fn capturing(&self) -> bool {
+        self.admitted.load(Ordering::Acquire)
+    }
+
+    async fn open(&self) -> std::io::Result<BufWriter<tokio::fs::File>> {
+        if self.limit < 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Recording limit is smaller than its header",
+            ));
+        }
+        if let Some(parent) = self.path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut writer = BufWriter::new(tokio::fs::File::create(&self.path).await?);
+        writer.write_all(b"KCR1").await?;
+        Ok(writer)
+    }
+
+    async fn frame(&self, track: u8, device: Ulid, at: i64, bytes: &[u8]) -> Option<CallEventKind> {
+        let mut state = self.state.lock().await;
+        if state.writer.is_none() || state.limited {
+            return None;
+        }
+        let length = 29_usize.saturating_add(bytes.len());
+        if state.bytes.saturating_add(length) > self.limit {
+            state.limited = true;
+            return Some(CallEventKind::RecordingLimit);
+        }
+        let Ok(size) = u32::try_from(bytes.len()) else {
+            return None;
+        };
+        let mut header = [0_u8; 29];
+        header[0] = track;
+        header[1..17].copy_from_slice(device.bytes());
+        header[17..25].copy_from_slice(&at.to_be_bytes());
+        header[25..29].copy_from_slice(&size.to_be_bytes());
+        let writer = state.writer.as_mut()?;
+        let wrote = async {
+            writer.write_all(&header).await?;
+            writer.write_all(bytes).await
+        }
+        .await;
+        if let Err(error) = wrote {
+            tracing::warn!(msg = "Could not write a recording frame", error = %error);
+            state.writer = None;
+            state.failed = true;
+            return Some(CallEventKind::RecordingFailed);
+        }
+        state.bytes += length;
+        state.media |= track != 2;
+        None
+    }
+
+    /// Closes the capture before a final status is saved. An empty or unwritable capture has no
+    /// playable file. Plaintext keys and timestamps are never needed here.
+    pub async fn finish(&self, has_key: bool) -> (bool, Option<CallEventKind>) {
+        self.admitted.store(false, Ordering::Release);
+        let mut state = self.state.lock().await;
+        let limited = state.limited;
+        if let Some(mut writer) = state.writer.take() {
+            if state.media && has_key && !state.failed {
+                let flushed = async {
+                    writer.flush().await?;
+                    writer.get_ref().sync_all().await
+                }
+                .await;
+                if flushed.is_ok() {
+                    return (limited, Some(CallEventKind::RecordingAvailable));
+                }
+                state.failed = true;
+            } else if state.media && !has_key {
+                state.failed = true;
+            }
+        }
+        if let Err(error) = tokio::fs::remove_file(&self.path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(msg = "Could not remove an unfinished recording", error = %error);
+        }
+        (
+            limited,
+            state.failed.then_some(CallEventKind::RecordingFailed),
+        )
+    }
 }
 
 /// How the chat's task closes a device's call socket: the close code and reason.
@@ -272,6 +414,7 @@ pub async fn connection(
     spoke_version: bool,
     chat: Ulid,
     call_seq: u64,
+    record: bool,
 ) {
     let (close, closing) = oneshot::channel();
     let admitted = if spoke_version {
@@ -285,6 +428,7 @@ pub async fn connection(
                             session,
                             work: Work::Join {
                                 call_seq,
+                                record,
                                 close,
                                 reply,
                             },
@@ -339,13 +483,13 @@ pub async fn connection(
     let own = origin::Info::new(moq_net::Origin::random())
         .with_pool(app.call_pool.clone())
         .produce();
-    let gone = |clean| Job {
+    let gone = |departure| Job {
         trace: current_trace(),
         session,
         work: Work::Gone {
             call_seq,
             connection: joined.connection,
-            clean,
+            departure,
         },
         reply: None,
     };
@@ -354,7 +498,9 @@ pub async fn connection(
         VERSION.parse::<moq_net::Version>(),
     ) else {
         tracing::error!(msg = "Could not set up a call socket's origin");
-        app.hub.submit(&app, chat, gone(true)).await;
+        app.hub
+            .submit(&app, chat, gone(CallDeparture::Forced))
+            .await;
         return;
     };
     let server = moq_net::Server::new()
@@ -365,7 +511,9 @@ pub async fn connection(
         Ok(accepted) => accepted,
         Err(error) => {
             tracing::debug!(msg = "A call socket's MoQ did not start", error = %error);
-            app.hub.submit(&app, chat, gone(false)).await;
+            app.hub
+                .submit(&app, chat, gone(CallDeparture::Dropped))
+                .await;
             return;
         }
     };
@@ -389,12 +537,12 @@ pub async fn connection(
             code = broken.recv() => {
                 let code = code.unwrap_or("internal");
                 tracing::warn!(msg = "Closed a call socket that broke a rule", code = code);
-                break (Some((4403, code)), Some(true));
+                break (Some((4403, code)), Some(CallDeparture::Forced));
             }
             _ = stopping.changed() => break (Some((1001, "shutting_down")), None),
             announce = announced.next() => {
                 let Some(announce) = announce else {
-                    break (None, Some(false));
+                    break (None, Some(CallDeparture::Dropped));
                 };
                 let Some(source) = announce.broadcast else {
                     continue;
@@ -406,10 +554,10 @@ pub async fn connection(
                     Ok(target) => target,
                     Err(error) => {
                         tracing::error!(msg = "Could not publish a device in its call", error = %error);
-                        break (Some((4403, "internal")), Some(true));
+                        break (Some((4403, "internal")), Some(CallDeparture::Forced));
                     }
                 };
-                for kind in [STATE, AUDIO, VIDEO] {
+                for (track_kind, kind) in [(2_u8, STATE), (0, AUDIO), (1, VIDEO)] {
                     let output = match target.create_track(kind.name, kind.info()) {
                         Ok(output) => output,
                         Err(error) => {
@@ -420,6 +568,8 @@ pub async fn connection(
                     let input = source.clone();
                     let breaking = breaking.clone();
                     let limit = limits.call_frame as u64;
+                    let recording = joined.recording.clone();
+                    let app = Arc::clone(&app);
                     copies.push(tokio::spawn(async move {
                         let Ok(track) = input.track(kind.name) else {
                             return;
@@ -445,8 +595,20 @@ pub async fn connection(
                                 let Ok(bytes) = frame.read_all().await else {
                                     break;
                                 };
-                                if copy.write_frame(Timestamp::ZERO, bytes).is_err() {
+                                let at = recording.as_ref().filter(|recorder| recorder.capturing()).map(|_| app.storage.saved_now());
+                                if copy.write_frame(Timestamp::ZERO, bytes.clone()).is_err() {
                                     break;
+                                }
+                                if let (Some(recording), Some(at)) = (&recording, at)
+                                    && let Some(kind) = recording.frame(track_kind, device, at, &bytes).await
+                                {
+                                    let job = Job {
+                                        trace: current_trace(),
+                                        session,
+                                        work: Work::RecordingState { call_seq, kind },
+                                        reply: None,
+                                    };
+                                    app.hub.submit(&app, chat, job).await;
                                 }
                             }
                             let _ = copy.finish();
@@ -496,15 +658,19 @@ pub async fn connection(
                 copied = Some(target);
             }
             error = moq.closed() => {
-                // A device that sent a close frame or qmux's own close left on purpose. Anything
-                // else dropped, and gets the grace.
+                // The client sends a WebSocket or qmux close when it hangs up.
                 let clean = shared.peer_closed.load(Ordering::Relaxed)
                     || matches!(
                         moq_net::web_transport_trait::Session::closed(&transport).await,
                         qmux::Error::ConnectionClosed { .. }
                     );
                 tracing::debug!(msg = "A call socket ended", error = %error, clean = clean);
-                break (None, Some(clean));
+                let departure = if clean {
+                    CallDeparture::HangUp
+                } else {
+                    CallDeparture::Dropped
+                };
+                break (None, Some(departure));
             }
         }
     };
@@ -528,7 +694,7 @@ pub async fn connection(
     }
     driving.abort();
     drop(copied);
-    if let Some(clean) = leave {
-        app.hub.submit(&app, chat, gone(clean)).await;
+    if let Some(departure) = leave {
+        app.hub.submit(&app, chat, gone(departure)).await;
     }
 }

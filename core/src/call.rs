@@ -1,9 +1,10 @@
 //! Calls, with no I/O: SFrame sealing and opening, a media frame's layout, the `state` track. See the
 //! root AGENTS.md, "Calls".
 //!
-//! Every device in a chat's MLS group exports the same SFrame base secret per epoch. A frame's key id
-//! names its sender's MLS index and the epoch's low bits, so each sender has its own key with no
-//! coordination. Sealing never touches a socket: the platform hands frames in and sends what comes out.
+//! Every device in a chat's MLS group exports the same SFrame base secret for a call and epoch.
+//! A frame's key id names its sender's MLS index and the epoch's low bits, so each sender has its own
+//! key with no coordination. Sealing never touches a socket: the platform hands frames in and sends
+//! what comes out.
 
 use std::collections::HashMap;
 
@@ -17,8 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::protocol::Bytes;
 
-/// RFC 9605's exporter label for the base secret, with an empty context.
-pub const BASE_LABEL: &str = "SFrame 1.0 Base Key";
+/// The MLS exporter label for a call's SFrame base secret, with the chat id and call sequence as context.
+pub const BASE_LABEL: &str = "keryx v1 call media";
 /// The MLS suite's strength: AES-128-GCM with SHA-256 and a 16-byte tag.
 pub const SUITE: CipherSuite = CipherSuite::AesGcm128Sha256;
 /// The bytes the exporter gives for the base secret, what the suite derives keys from.
@@ -81,6 +82,28 @@ pub struct CallIndex {
     pub index: u32,
 }
 
+/// One epoch's replay material, sealed with the conversation's history key.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RecordingKey {
+    pub secret: Bytes,
+    pub index_list: Vec<CallIndex>,
+}
+
+impl std::fmt::Debug for RecordingKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecordingKey")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RecordingKey {
+    fn drop(&mut self) {
+        self.secret.0.zeroize();
+    }
+}
+
 /// What a device has on, on its `state` track.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -112,8 +135,8 @@ pub struct Sealer {
 }
 
 impl Sealer {
-    /// The counter starts at a random 63-bit value: a key depends only on the epoch and the sender,
-    /// so a device that rejoins or restarts in the same epoch must never count from 0 again.
+    /// The counter starts at a random 63-bit value: a device that rejoins or restarts in the same
+    /// call and epoch still has the same key, so it must never count from 0 again.
     pub fn new(key: &CallKey) -> Result<Self, CallError> {
         let id = key_id(key.epoch, u64::from(key.index))?;
         let key = match EncryptionKey::derive_from(SUITE, id, &key.secret.0) {
@@ -233,4 +256,71 @@ impl Opener {
             Err(source) => Err(CallError::State(source)),
         }
     }
+}
+
+/// Opens a versioned relay file with only the verified keys from this call's archive. Each
+/// returned frame retains its relay time and the media's separately authenticated capture time.
+/// Epochs that wrap the low bits are tried separately, so one key cannot replace the old one.
+pub fn open_recording(file: &[u8], key_list: &[(u64, RecordingKey)]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut cursor = file.strip_prefix(b"KCR1")?;
+    let mut epochs = HashMap::<u64, Vec<(Opener, &Vec<CallIndex>)>>::new();
+    for (epoch, key) in key_list {
+        let mut opener = Opener::default();
+        opener.add(&CallKey {
+            index: 0,
+            epoch: *epoch,
+            secret: key.secret.clone(),
+        });
+        epochs
+            .entry(epoch & ((1 << EPOCH_BITS) - 1))
+            .or_default()
+            .push((opener, &key.index_list));
+    }
+    let mut opened = Zeroizing::new(Vec::with_capacity(file.len()));
+    let mut has_media = false;
+    while !cursor.is_empty() {
+        let (head, tail) = cursor.split_at_checked(29)?;
+        let track = head[0];
+        let device = crate::ulid::Ulid::from_bytes(head[1..17].try_into().ok()?);
+        let length = u32::from_be_bytes(head[25..29].try_into().ok()?) as usize;
+        let (sealed, remainder) = tail.split_at_checked(length)?;
+        cursor = remainder;
+        let Ok(view) = EncryptedFrameView::try_new(&sealed) else {
+            continue;
+        };
+        let id = MlsKeyId::from_key_id(view.header().key_id(), range());
+        let Some(keys) = epochs.get_mut(&id.epoch_lsb()) else {
+            continue;
+        };
+        for (opener, names) in keys {
+            let Some(index) = names
+                .iter()
+                .find(|index| index.device == device)
+                .map(|index| index.index)
+            else {
+                continue;
+            };
+            let decoded = match track {
+                0 | 1 => opener.open(index, sealed).ok(),
+                2 => opener
+                    .open_state(index, sealed)
+                    .ok()
+                    .and_then(|state| serde_json::to_vec(&state).ok())
+                    .map(|bytes| (0, Zeroizing::new(bytes))),
+                _ => None,
+            };
+            if let Some((capture, plain)) = decoded {
+                let size = u32::try_from(plain.len()).ok()?;
+                opened.push(track);
+                opened.extend_from_slice(device.to_string().as_bytes());
+                opened.extend_from_slice(&head[17..25]);
+                opened.extend_from_slice(&capture.to_be_bytes());
+                opened.extend_from_slice(&size.to_be_bytes());
+                opened.extend_from_slice(&plain);
+                has_media |= track != 2;
+                break;
+            }
+        }
+    }
+    has_media.then_some(opened)
 }

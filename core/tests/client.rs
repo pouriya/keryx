@@ -1590,7 +1590,8 @@ impl World {
                 Output::JoinCall { .. }
                 | Output::CallKey { .. }
                 | Output::LeaveCall { .. }
-                | Output::CallText { .. } => phone.call_outputs.push(output),
+                | Output::CallText { .. }
+                | Output::RecordingKeys { .. } => phone.call_outputs.push(output),
                 Output::SaveRows { .. } | Output::ReadRows { .. } | Output::ScanRows { .. } => {
                     phone.archive_work.push_back(output)
                 }
@@ -2812,6 +2813,7 @@ impl World {
                 chat,
                 call_seq,
                 kind,
+                sealed: _,
             } => {
                 let event = self.call_event(chat, call_seq, kind, device, None);
                 let member_list = self.hub_chat(chat).member_list.clone();
@@ -5665,6 +5667,7 @@ fn start_call(world: &mut World, from: usize, to: usize, chat: Ulid) -> u64 {
             chat,
             video: true,
             voice: true,
+            record: false,
         },
     );
     world.settle();
@@ -5682,7 +5685,8 @@ fn start_call(world: &mut World, from: usize, to: usize, chat: Ulid) -> u64 {
         ring.call,
         Some(CallBody {
             video: true,
-            voice: true
+            voice: true,
+            record: false,
         })
     );
     assert_eq!(ring.call_outcome, None);
@@ -5704,8 +5708,22 @@ fn a_call_rings_is_declined_joined_written_in_and_replayed() {
     assert!(!declined[0].mine);
 
     // Both join: the same secret, each its own index, the same path.
-    world.command(omid, Command::JoinCall { chat, call_seq });
-    world.command(mina, Command::JoinCall { chat, call_seq });
+    world.command(
+        omid,
+        Command::JoinCall {
+            chat,
+            call_seq,
+            record: false,
+        },
+    );
+    world.command(
+        mina,
+        Command::JoinCall {
+            chat,
+            call_seq,
+            record: false,
+        },
+    );
     let Output::JoinCall {
         path,
         key: omid_key,
@@ -5788,7 +5806,14 @@ fn text_in_a_call_that_does_not_check_out_shows_its_problem() {
         },
     );
     assert_eq!(error_count(&world, omid, "not_in_call"), 1);
-    world.command(omid, Command::JoinCall { chat, call_seq });
+    world.command(
+        omid,
+        Command::JoinCall {
+            chat,
+            call_seq,
+            record: false,
+        },
+    );
     world.command(
         omid,
         Command::CallText {
@@ -5830,7 +5855,14 @@ fn text_in_a_call_that_does_not_check_out_shows_its_problem() {
 fn a_joined_call_gets_the_new_key_when_the_chat_moves_on_and_there_is_one_call_at_a_time() {
     let (mut world, omid, mina, chat) = pair();
     let call_seq = start_call(&mut world, omid, mina, chat);
-    world.command(omid, Command::JoinCall { chat, call_seq });
+    world.command(
+        omid,
+        Command::JoinCall {
+            chat,
+            call_seq,
+            record: false,
+        },
+    );
     let Output::JoinCall { key: first, .. } = last_call_output(&world, omid) else {
         panic!("no join went out");
     };
@@ -5849,6 +5881,7 @@ fn a_joined_call_gets_the_new_key_when_the_chat_moves_on_and_there_is_one_call_a
         Command::JoinCall {
             chat,
             call_seq: call_seq + 100,
+            record: false,
         },
     );
     let outputs = &world.phones[omid].call_outputs;
@@ -5867,6 +5900,7 @@ fn a_joined_call_gets_the_new_key_when_the_chat_moves_on_and_there_is_one_call_a
         Command::JoinCall {
             chat: Ulid::from_bytes([88; 16]),
             call_seq: 1,
+            record: false,
         },
     );
     assert_eq!(error_count(&world, omid, "not_joined"), 1);

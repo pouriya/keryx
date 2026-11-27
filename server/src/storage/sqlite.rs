@@ -4690,6 +4690,68 @@ impl Storage for Sqlite {
         .await
     }
 
+    async fn recording_available(&self, chat: Ulid, seq: u64) -> Result<bool> {
+        self.read(move |connection| {
+            connection.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM call
+                     JOIN message AS m ON m.conversation_id = call.conversation_id AND m.seq = call.call_seq
+                     WHERE call.conversation_id = ?1 AND call.call_seq = ?2 AND call.kind = 8
+                         AND m.kind = 0 AND m.content_kind = 8
+                         AND (m.expires_at IS NULL OR m.expires_at > ?3)
+                         AND NOT EXISTS (
+                             SELECT 1 FROM call AS gone
+                             WHERE gone.conversation_id = ?1 AND gone.call_seq = ?2 AND gone.kind = 10
+                         )
+                 )",
+                params![chat.bytes(), int(seq), Ulid::now()],
+                |row| row.get(0),
+            )
+        }).await
+    }
+
+    async fn remove_recording(
+        &self,
+        chat: Ulid,
+        call_seq: u64,
+        device: Ulid,
+        now: i64,
+    ) -> Result<Option<CallEvent>> {
+        self.write(move |connection| {
+            let number: Option<i64> = connection
+                .query_row(
+                    "INSERT INTO call (conversation_id, call_seq, n, kind, device_id, server_at)
+                 SELECT ?1, ?2, MAX(c.n) + 1, 10, ?3, ?4
+                 FROM call AS c
+                 JOIN message AS m ON m.conversation_id = c.conversation_id AND m.seq = c.call_seq
+                 WHERE c.conversation_id = ?1 AND c.call_seq = ?2
+                     AND m.kind = 0 AND m.content_kind = 8
+                 GROUP BY c.conversation_id, c.call_seq
+                 HAVING COUNT(CASE WHEN c.kind = 8 THEN 1 END) > 0
+                     AND COUNT(CASE WHEN c.kind = 4 THEN 1 END) > 0
+                     AND COUNT(CASE WHEN c.kind = 10 THEN 1 END) = 0
+                 RETURNING n",
+                    params![chat.bytes(), int(call_seq), device.bytes(), now],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(number.map(|n| CallEvent {
+                chat,
+                call_seq,
+                n: n as u64,
+                kind: CallEventKind::RecordingRemoved,
+                device,
+                server_at: now,
+                client_at: None,
+                epoch: None,
+                signature: None,
+                body: None,
+                outcome: None,
+            }))
+        })
+        .await
+    }
+
     async fn save_call(&self, event_list: Vec<CallEvent>) -> Result<()> {
         self.write(move |connection| {
             for event in &event_list {
