@@ -28,6 +28,7 @@ const MASTER_LABEL: &[u8] = b"keryx v1 master key";
 const ACCOUNT_LABEL: &[u8] = b"keryx v1 account key";
 const PROFILE_LABEL: &[u8] = b"keryx v1 profile key";
 const INVITE_LABEL: &[u8] = b"keryx v1 invite key";
+const AGENT_BOOTSTRAP_LABEL: &[u8] = b"keryx v1 agent bootstrap key";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SeedError {
@@ -67,6 +68,7 @@ pub struct AccountKeys {
     profile: Zeroizing<[u8; 16]>,
     invite_private: Zeroizing<[u8; 32]>,
     invite_public: [u8; 32],
+    agent_bootstrap: Zeroizing<[u8; 16]>,
 }
 
 impl AccountKeys {
@@ -100,6 +102,10 @@ impl AccountKeys {
 
     pub fn invite_public(&self) -> &[u8; 32] {
         &self.invite_public
+    }
+
+    pub(crate) fn agent_bootstrap(&self) -> &[u8; 16] {
+        &self.agent_bootstrap
     }
 }
 
@@ -146,6 +152,13 @@ pub fn derive(words: &str) -> Result<AccountKeys, SeedError> {
     }
 
     let (invite_private, invite_public) = x25519_pair(&hkdf, INVITE_LABEL)?;
+    let mut agent_bootstrap = Zeroizing::new([0u8; 16]);
+    if hkdf
+        .expand(AGENT_BOOTSTRAP_LABEL, agent_bootstrap.as_mut())
+        .is_err()
+    {
+        return Err(SeedError::Derive);
+    }
 
     Ok(AccountKeys {
         master_private,
@@ -155,6 +168,7 @@ pub fn derive(words: &str) -> Result<AccountKeys, SeedError> {
         profile,
         invite_private,
         invite_public,
+        agent_bootstrap,
     })
 }
 

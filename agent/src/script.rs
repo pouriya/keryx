@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keryx_core::client::{
-    Command, Event, FileSpec, PhotoInput, Pointer, Problem, Secret, Shown, Thumbnail, fold_name,
+    Attachment, AttachmentSource, Command, Event, FileSpec, PhotoInput, Pointer, Problem, Secret,
+    Shown, Thumbnail, fold_name,
 };
 use keryx_core::graph::Graph;
 use keryx_core::protocol::{
@@ -37,7 +38,7 @@ use crate::connect::{
     Answer, Ask, Shared, View, chat_type_name, content_kind_name, http_client, lock, message_value,
     new_id, now, role_name, time_text,
 };
-use crate::index::{DocKind, Filter, directory_size};
+use crate::index::{DocKind, Filter};
 use crate::run::{ContextBudget, Settings};
 use crate::schedule::Cron;
 use crate::speech;
@@ -1300,18 +1301,13 @@ impl Context {
     }
 
     /// Sends a command and waits for its answer.
-    fn ask(
-        &self,
-        command: Command,
-        handles: Vec<(u64, PathBuf)>,
-        limit: Duration,
-    ) -> Result<Answer, Fail> {
+    fn ask(&self, command: Command, limit: Duration) -> Result<Answer, Fail> {
         let (reply, answer) = oneshot::channel();
         let sent = self.env.shared.asks.send(Ask::Command {
             command: Box::new(command),
             reply: Some(reply),
             outgoing: None,
-            handles,
+            new_ids: Vec::new(),
         });
         if sent.is_err() {
             return Err(fail("offline", "the connection is gone"));
@@ -1325,22 +1321,21 @@ impl Context {
 
     /// A read: the server's answer, or its refusal.
     fn read(&self, command: Command) -> Result<Answer, Fail> {
-        let answer = self.ask(command, Vec::new(), READ_TIME)?;
+        let answer = self.ask(command, READ_TIME)?;
         if answer.code.is_some() {
             return Err(refusal(&answer));
         }
         Ok(answer)
     }
 
-    /// A write: waits up to `timeout`, or queues, as agent/AGENTS.md says. A write in a chat is kept
-    /// in the outgoing queue, so a restart sends it again or finds it stored.
+    /// A write waits up to `timeout`. Core recovers supported writes from the durable outbox.
     fn write(
         &self,
         name: &str,
         args: &Args,
         chat: Option<Ulid>,
         command: Command,
-        handles: Vec<(u64, PathBuf)>,
+        new_ids: Vec<Ulid>,
     ) -> Result<Answer, Fail> {
         let timeout = args.duration("timeout")?;
         let enqueue = args.bool("enqueue")?;
@@ -1353,8 +1348,8 @@ impl Context {
             self.action(action);
             return Err(fail("offline", "not connected, and enqueue is False"));
         }
-        let outgoing = match (enqueue, chat) {
-            (true, Some(chat)) => {
+        let outgoing = match command.outbox_scope() {
+            Some(chat) => {
                 let (run, step) = match &self.mode {
                     Mode::Step { run, step, .. } => (Some(*run), Some(*step)),
                     Mode::Wake => (None, None),
@@ -1367,24 +1362,28 @@ impl Context {
                     n: Some(self.next_n.get()),
                     chat,
                     command: serde_json::to_value(&command).unwrap_or(Value::Null),
+                    new_ids: new_ids.clone(),
                     client_at: now(),
-                    state: OutgoingState::Sent,
+                    state: OutgoingState::Queued,
                     seq: None,
                     code: None,
                 };
                 if let Err(error) = lock(&self.env.shared.store).add_outgoing(&row, now()) {
-                    tracing::error!(error = %error, "could not keep a write in the outgoing queue");
+                    let reason = error.storage();
+                    action["err"] = json!(reason.code());
+                    self.action(action);
+                    return Err(fail(reason.code(), reason.to_string()));
                 }
                 Some(id)
             }
-            _ => None,
+            None => None,
         };
         let (reply, answer) = oneshot::channel();
         let sent = self.env.shared.asks.send(Ask::Command {
             command: Box::new(command),
             reply: Some(reply),
             outgoing,
-            handles,
+            new_ids,
         });
         if sent.is_err() {
             action["err"] = json!("offline");
@@ -1393,7 +1392,7 @@ impl Context {
         }
         let result = match self.block(answer, timeout) {
             Some(Ok(answer)) => match &answer.code {
-                Some(code) if code == "offline" => match outgoing {
+                Some(code) if code == "offline" && enqueue => match outgoing {
                     Some(id) => Ok(Err(id)),
                     None => Err(refusal(&answer)),
                 },
@@ -1401,7 +1400,7 @@ impl Context {
                 None => Ok(Ok(answer)),
             },
             Some(Err(_)) => Err(fail("offline", "the connection is gone")),
-            None => match outgoing {
+            None => match outgoing.filter(|_| enqueue) {
                 Some(id) => Ok(Err(id)),
                 None => Err(fail("timeout", "the server did not answer in time")),
             },
@@ -1540,7 +1539,7 @@ impl Context {
                 command: Box::new(Command::Profile { account: *account }),
                 reply: Some(reply),
                 outgoing: None,
-                handles: Vec::new(),
+                new_ids: Vec::new(),
             });
             if sent.is_ok() {
                 waiting.push(answer);
@@ -1565,7 +1564,7 @@ impl Context {
         }
         let allowed = match parts.first().map(String::as_str) {
             Some("tmp") => parts.len() >= 2,
-            Some("chats") => !writing && parts.len() >= 3,
+            Some("chats") => !writing && parts.len() >= 3 && Ulid::parse(&parts[1]).is_ok(),
             _ => false,
         };
         if !allowed {
@@ -2331,18 +2330,11 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
         "topic_create" => {
             let chat = args.ulid("chat")?;
             let name = topic_name(&args.string("name")?)?;
-            let answer = context.read(Command::TopicId { chat })?;
-            let mut topic = None;
-            for event in &answer.event_list {
-                if let Event::TopicId { topic: id, .. } = event {
-                    topic = Some(*id);
-                }
-            }
-            let topic = topic.ok_or_else(|| fail("internal", "no topic id came back"))?;
+            let draft = new_id();
             let (on, mut topic_list) = topics_of(context, chat)?;
             let place = topic_list.iter().map(|t| t.place + 1).max().unwrap_or(0);
             topic_list.push(TopicName {
-                id: topic,
+                id: draft,
                 name,
                 place,
             });
@@ -2351,7 +2343,12 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
                 on,
                 topic_list,
             };
-            context.write("keryx.topic_create", args, Some(chat), command, Vec::new())?;
+            let answer =
+                context.write("keryx.topic_create", args, Some(chat), command, vec![draft])?;
+            let topic = answer
+                .allocated
+                .get(&draft)
+                .ok_or_else(|| fail("internal", "no topic id came back"))?;
             Ok(json!({"topic": topic.to_string()}))
         }
         "topic_rename" => {
@@ -3195,7 +3192,7 @@ fn history_list(context: &Context, args: &Args) -> Result<Value, Fail> {
 fn profile(context: &Context, args: &Args) -> Result<Value, Fail> {
     let account = context.person(args.get("person"))?;
     let answer = context.read(Command::Profile { account })?;
-    let _ = context.ask(Command::PresenceOf { account }, Vec::new(), READ_TIME);
+    let _ = context.ask(Command::PresenceOf { account }, READ_TIME);
     let mut found = None;
     for event in &answer.event_list {
         if let Event::Profile { profile } = event
@@ -3313,7 +3310,6 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
         preview = Some(value);
     }
     let mut files = Vec::new();
-    let mut handles = Vec::new();
     for (at, text) in path_list.iter().enumerate() {
         let path = context.path(text, false)?;
         let size = std::fs::metadata(&path)
@@ -3333,35 +3329,38 @@ fn send_files(context: &Context, args: &Args) -> Result<Value, Fail> {
             None => (None, None),
         };
         let handle = context.env.shared.handle();
-        handles.push((handle, path));
-        files.push(FileSpec {
-            handle,
-            kind,
-            name,
-            mime: mime.to_string(),
-            size,
-            width: None,
-            height: None,
-            thumbnail: None,
-            description: descriptions
-                .get(at)
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            title: None,
-            artist: None,
-            duration,
-            waveform,
+        files.push(AttachmentSource {
+            source: Secret(context.relative(&path)),
+            spec: FileSpec {
+                handle,
+                kind,
+                name,
+                mime: mime.to_string(),
+                size,
+                width: None,
+                height: None,
+                thumbnail: None,
+                description: descriptions
+                    .get(at)
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                title: None,
+                artist: None,
+                duration,
+                waveform,
+            },
         });
     }
-    let command = Command::SendFiles {
+    let command = Command::SendAttachments {
         chat,
         files,
         text: args.opt_string("caption")?.map(Secret),
         topic: args.send_topic("topic")?,
         thread: args.opt_u64("thread")?,
         reply: args.opt_u64("reply")?.map(Pointer::Seq),
+        batch: None,
     };
-    seq(context.write("keryx.send_files", args, Some(chat), command, handles)?)
+    seq(context.write("keryx.send_files", args, Some(chat), command, Vec::new())?)
 }
 
 /// A file name kept as written, with anything that could leave its folder replaced.
@@ -3409,32 +3408,30 @@ fn download(context: &Context, args: &Args) -> Result<Value, Fail> {
         .directory
         .join("chats")
         .join(chat.to_string());
-    std::fs::create_dir_all(&folder).map_err(|error| fail("internal", error.to_string()))?;
     let path = folder.join(format!("{at}-{}", safe_name(&file.name)));
-    let _ = std::fs::remove_file(&path);
-    let handle = context.env.shared.handle();
-    let answer = context.ask(
-        Command::Download {
-            file: file.clone(),
-            handle,
-        },
-        vec![(handle, path.clone())],
-        Duration::from_secs(3600),
-    )?;
-    for event in &answer.event_list {
-        if let Event::TransferFailed {
-            handle: failed,
-            code,
-        } = event
-            && *failed == handle
-        {
-            let _ = std::fs::remove_file(&path);
-            return Err(fail(code, "the download failed"));
-        }
+    let (reply, answer) = oneshot::channel();
+    if context
+        .env
+        .shared
+        .asks
+        .send(Ask::Download {
+            attachment: Attachment {
+                chat,
+                seq: at,
+                file: file.id,
+            },
+            path: path.clone(),
+            reply,
+        })
+        .is_err()
+    {
+        return Err(fail("offline", "the connection is gone"));
     }
-    if let Some(code) = &answer.code {
-        let _ = std::fs::remove_file(&path);
-        return Err(fail(code, "the download failed"));
+    match context.block(answer, Duration::from_secs(3600)) {
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(code))) => return Err(fail(&code, "the download failed")),
+        Some(Err(_)) => return Err(fail("offline", "the connection is gone")),
+        None => return Err(fail("timeout", "the download did not finish in time")),
     }
     let relative = context.relative(&path);
     context.action(
@@ -3890,7 +3887,7 @@ fn search(context: &Context, args: &Args) -> Result<Value, Fail> {
         }
         let (hits, older) = match context.block(page, READ_TIME) {
             Some(Ok(Ok(page))) => page,
-            Some(Ok(Err(error))) => return Err(fail("internal", error.to_string())),
+            Some(Ok(Err(error))) => return Err(fail(error.storage().code(), error.to_string())),
             Some(Err(_)) => return Err(fail("offline", "the connection is gone")),
             None => return Err(fail("timeout", "the archive search took too long")),
         };
@@ -4408,8 +4405,22 @@ pub struct UsageNow {
 pub fn usage(env: &Env) -> UsageNow {
     let stored = lock(&env.shared.store).usage().unwrap_or_default();
     let index = lock(&env.shared.index).size();
-    let files = directory_size(&env.settings.directory.join("tmp"))
-        + directory_size(&env.settings.directory.join("chats"));
+    let mut files = 0;
+    #[cfg(unix)]
+    let mut linked = std::collections::HashSet::new();
+    for name in ["tmp", "chats"] {
+        walk(&env.settings.directory.join(name), &mut |_, metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // The managed download and its script-visible path share one file.
+                if metadata.nlink() > 1 && !linked.insert((metadata.dev(), metadata.ino())) {
+                    return;
+                }
+            }
+            files += metadata.len();
+        });
+    }
     UsageNow {
         total: stored.file + index + files,
         runs: stored.runs,
@@ -4507,8 +4518,12 @@ fn file(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> {
                 vec![path.parent().map(Path::to_path_buf).unwrap_or(path)]
             };
             let mut list = Vec::new();
+            let transfers = context.env.settings.directory.join("chats/.transfers");
             for root in roots {
                 walk(&root, &mut |path, meta| {
+                    if path.starts_with(&transfers) {
+                        return;
+                    }
                     let at = meta
                         .modified()
                         .ok()

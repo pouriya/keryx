@@ -4,16 +4,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use keryx_core::client::{
-    Auth, Client, Command, Draft, Event, FileSpec, Input, Output, Platform, Pointer, Problem,
-    Secret, ShownCallEvent, Thumbnail,
+    ArchiveProblem, ArchiveRows, Attachment, AttachmentSource, Auth, Client, Command, Draft, Event,
+    EventStoreRequest, EventStoreResult, EventTransaction, FileSpec, FileStoreRequest,
+    FileStoreResult, Folder, Input, OutboxStatus, Output, Platform, Pointer, PreviewContent,
+    Problem, RulesSeen, Secret, Setting, ShownCallEvent, StorageError, StorageScope, Thumbnail,
+    TransferStatus,
 };
 use keryx_core::file::{self, FileInfo};
 use keryx_core::mls::{AccountKey, Device, sign_revocation, stamp_account_key};
 use keryx_core::protocol::{
-    AccountKeysBody, Bytes, CallBody, CallEvent, CallEventKind, CaptchaAnswer, ChatItem, ChatType,
-    ClientFrame, ContentKind, DraftItem, Kind, MarkItem, MessageFrame, SendFrame, ServerFrame,
-    SyncPosition, WrapEntry,
+    AccountKeysBody, Bytes, CallBody, CallEvent, CallEventKind, CaptchaAnswer, ChatEvent, ChatItem,
+    ChatOptions, ChatProfileItem, ChatProfilePlain, ChatType, ClientFrame, ContentKind, DraftItem,
+    Kind, KvItem, MarkItem, MessageFrame, SendFrame, ServerFrame, SyncPosition, TopicItem,
+    TopicOptionsBody, TopicProfileItem, TopicsBody, WrapEntry,
 };
+use keryx_core::queue::{InboxPriority, InboxRecord, OutboxRecord};
 use keryx_core::seed::derive;
 use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
@@ -139,6 +144,13 @@ fn frame(client: &mut Client, frame: &ServerFrame, now: i64) -> Vec<Output> {
         },
         now,
     )
+}
+
+fn storage_reply(id: u64, result: EventStoreResult) -> Input {
+    Input::EventStoreResult {
+        id,
+        result: Box::new(result),
+    }
 }
 
 /// Logged in, with new words set and a device registered, and connected.
@@ -1135,6 +1147,8 @@ struct HubChat {
     wrap_list: Vec<WrapEntry>,
     position_list: Vec<MarkItem>,
     draft_list: Vec<(Ulid, DraftItem)>,
+    profile: Option<ChatProfileItem>,
+    topics: Vec<TopicItem>,
 }
 
 struct HubFile {
@@ -1167,6 +1181,114 @@ enum RestFault {
     Lose,
     /// A 200 whose body cannot be read, without handling it.
     Unreadable,
+}
+
+/// A repeatable source that can change without holding a full large file in the test process.
+struct SourceFile {
+    size: u64,
+    byte: u8,
+    denied: bool,
+}
+
+impl SourceFile {
+    fn read(&self, size: u64, offset: u64, length: u64) -> Result<Vec<u8>, StorageError> {
+        if self.denied {
+            return Err(StorageError::PermissionDenied);
+        }
+        if self.size != size || offset + length > size {
+            return Err(StorageError::SourceChanged);
+        }
+        Ok(vec![self.byte; length as usize])
+    }
+}
+
+#[derive(Default)]
+struct FileDisk {
+    sources: HashMap<String, SourceFile>,
+    staged: HashMap<Ulid, Vec<u8>>,
+    partial: HashMap<Ulid, BTreeMap<u64, Vec<u8>>>,
+    finished: HashMap<Ulid, Vec<u8>>,
+    stage_list: Vec<Ulid>,
+    source_reads: Vec<(Ulid, u64)>,
+    fail_write: Option<StorageError>,
+    fail_remove: Option<StorageError>,
+}
+
+impl FileDisk {
+    fn source(&self, source: &Secret) -> Result<&SourceFile, StorageError> {
+        self.sources
+            .get(&source.0)
+            .ok_or(StorageError::SourceMissing)
+    }
+
+    fn run(&mut self, request: FileStoreRequest) -> Result<FileStoreResult, StorageError> {
+        match request {
+            FileStoreRequest::Stage { job, source, size } => {
+                self.stage_list.push(job);
+                if !self.staged.contains_key(&job) {
+                    let bytes = self.source(&source)?.read(size, 0, size)?;
+                    self.staged.insert(job, bytes);
+                }
+            }
+            FileStoreRequest::Read {
+                job,
+                source,
+                offset,
+                length,
+                size,
+            } => {
+                let bytes = if let Some(source) = source {
+                    self.source_reads.push((job, offset));
+                    self.source(&source)?.read(size, offset, length)?
+                } else {
+                    self.staged
+                        .get(&job)
+                        .ok_or(StorageError::SourceMissing)?
+                        .get(offset as usize..(offset + length) as usize)
+                        .ok_or(StorageError::SourceChanged)?
+                        .to_vec()
+                };
+                return Ok(FileStoreResult::Read {
+                    bytes: Bytes(bytes),
+                });
+            }
+            FileStoreRequest::Write { job, offset, bytes } => {
+                if let Some(error) = self.fail_write.take() {
+                    return Err(error);
+                }
+                assert!(!self.finished.contains_key(&job));
+                self.partial.entry(job).or_default().insert(offset, bytes.0);
+            }
+            FileStoreRequest::Finalize { job, size } => {
+                if let Some(bytes) = self.finished.get(&job) {
+                    assert_eq!(bytes.len() as u64, size);
+                } else {
+                    let chunks = self.partial.remove(&job).expect("partial file");
+                    let mut bytes = Vec::new();
+                    for (offset, chunk) in chunks {
+                        assert_eq!(offset, bytes.len() as u64);
+                        bytes.extend(chunk);
+                    }
+                    assert_eq!(bytes.len() as u64, size);
+                    self.finished.insert(job, bytes);
+                }
+            }
+            FileStoreRequest::Remove { job } => {
+                if let Some(error) = self.fail_remove.take() {
+                    return Err(error);
+                }
+                self.staged.remove(&job);
+                self.partial.remove(&job);
+                self.finished.remove(&job);
+            }
+            FileStoreRequest::Clear => {
+                self.staged.clear();
+                self.partial.clear();
+                self.finished.clear();
+            }
+        }
+        Ok(FileStoreResult::Done)
+    }
 }
 
 struct Phone {
@@ -1212,11 +1334,22 @@ struct Phone {
     call_outputs: Vec<Output>,
     /// The archive the platform keeps on disk, which a reload keeps.
     archive: BTreeMap<(Ulid, u64), MessageFrame>,
+    archive_problems: BTreeMap<(Ulid, u64), Problem>,
     archive_calls: BTreeMap<(Ulid, u64, u64), CallEvent>,
-    /// `SaveRows` and `ReadRows` waiting for the platform.
+    archive_chat_events: BTreeMap<(Ulid, u64), ChatEvent>,
+    rules_seen: Vec<RulesSeen>,
+    /// Archive and event-store requests waiting for the platform.
     archive_work: VecDeque<Output>,
     /// The next archive writes fail.
     failing_rows: usize,
+    /// What the typed store keeps across workers.
+    inbox_records: BTreeMap<Ulid, InboxRecord>,
+    outbox_records: BTreeMap<Ulid, OutboxRecord>,
+    download_records: BTreeMap<Ulid, keryx_core::client::DownloadRecord>,
+    file_disk: FileDisk,
+    stall_gets: bool,
+    last_order: u64,
+    stall_event_store: bool,
 }
 
 struct World {
@@ -1227,7 +1360,7 @@ struct World {
     issued: Vec<(Ulid, Ulid)>,
     packages: Vec<(Ulid, Vec<u8>)>,
     chats: Vec<HubChat>,
-    welcomes: Vec<(Ulid, Ulid, Vec<u8>)>,
+    welcomes: Vec<(Ulid, Ulid, Ulid, Vec<u8>)>,
     max_devices: Option<usize>,
     /// Every Welcome is stored as garbage.
     garble_welcomes: bool,
@@ -1240,6 +1373,7 @@ struct World {
     garble_chunks: bool,
     /// What happened inside each call, by chat and the call's sequence id.
     call_events: HashMap<(Ulid, u64), Vec<CallEvent>>,
+    settings: HashMap<Ulid, (u64, Vec<KvItem>)>,
 }
 
 fn reply_ok(data: Value) -> (u16, String) {
@@ -1274,10 +1408,12 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
     match frame {
         ClientFrame::Send(send) if send.kind == Kind::Commit => "commit",
         ClientFrame::Send(_) => "send",
+        ClientFrame::WelcomeReceived { .. } => "welcome_received",
         ClientFrame::Seen { .. } => "seen",
         ClientFrame::Received { .. } => "received",
         ClientFrame::Typing { .. } => "typing",
         ClientFrame::Sync { .. } => "sync",
+        ClientFrame::MessageRange { .. } => "message_range",
         ClientFrame::Times { .. } => "times",
         ClientFrame::Draft { .. } => "draft",
         ClientFrame::FolderId { .. } => "folder_id",
@@ -1317,6 +1453,7 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
         ClientFrame::Seen { reference, .. }
         | ClientFrame::Received { reference, .. }
         | ClientFrame::Sync { reference, .. }
+        | ClientFrame::MessageRange { reference, .. }
         | ClientFrame::Times { reference, .. }
         | ClientFrame::Draft { reference, .. }
         | ClientFrame::FolderId { reference }
@@ -1346,12 +1483,15 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
         | ClientFrame::TopicProfile { reference, .. }
         | ClientFrame::TopicOptions { reference, .. }
         | ClientFrame::TopicRole { reference, .. } => *reference,
-        ClientFrame::Typing { .. } | ClientFrame::Presence { .. } => Ulid::from_bytes([0; 16]),
+        ClientFrame::Typing { .. }
+        | ClientFrame::Presence { .. }
+        | ClientFrame::WelcomeReceived { .. } => Ulid::from_bytes([0; 16]),
     }
 }
 
 fn wiped(chat: Ulid, seq: u64, at: i64) -> MessageFrame {
     MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -1391,9 +1531,230 @@ fn call_position(event: &CallEvent) -> SyncPosition {
 }
 
 impl Phone {
+    fn commit_events(&mut self, transaction: EventTransaction) -> EventStoreResult {
+        if !transaction.rules_seen.is_empty() {
+            assert!(
+                transaction
+                    .outbox_update
+                    .iter()
+                    .any(|record| record.completed)
+            );
+            assert!(transaction.snapshot.is_some());
+        }
+        if let Some(record) = &transaction.outbox_insert {
+            if let Some(existing) = self.outbox_records.get(&record.id) {
+                return EventStoreResult::DuplicateOutbox {
+                    existing: existing.clone(),
+                };
+            }
+            assert!(transaction.inbox_insert.is_none());
+        }
+        if let Some(record) = transaction.inbox_insert {
+            if let Some(existing) = self.inbox_records.get(&record.id) {
+                return EventStoreResult::Duplicate {
+                    existing: existing.clone(),
+                };
+            }
+            assert!(record.order > self.last_order);
+            self.last_order = record.order;
+            self.inbox_records.insert(record.id, record);
+        }
+        for record in transaction.inbox_update {
+            assert!(self.inbox_records.insert(record.id, record).is_some());
+        }
+        for id in transaction.inbox_complete {
+            assert!(self.inbox_records.remove(&id).is_some());
+        }
+        if let Some(record) = transaction.outbox_insert {
+            assert!(record.order > self.last_order);
+            self.last_order = record.order;
+            self.outbox_records.insert(record.id, record);
+        }
+        for record in transaction.outbox_update {
+            assert!(self.outbox_records.insert(record.id, record).is_some());
+        }
+        for record in transaction.download_update {
+            self.last_order = self.last_order.max(record.order);
+            self.download_records.insert(record.id, record);
+        }
+        for id in transaction.download_remove {
+            self.download_records.remove(&id);
+        }
+        if let Some(rows) = transaction.archive {
+            assert_eq!(self.failing_rows, 0);
+            for problem in rows.message_problem_list {
+                let key = (problem.chat, problem.seq);
+                if let Some(reason) = problem.problem {
+                    self.archive_problems.insert(key, reason);
+                } else {
+                    self.archive_problems.remove(&key);
+                }
+            }
+            self.archive_do(Output::SaveRows {
+                id: 0,
+                message_list: rows.message_list,
+                call_list: rows.call_list,
+                chat_event_list: rows.chat_event_list,
+            });
+        }
+        if let Some(snapshot) = transaction.snapshot {
+            self.slots[usize::from(snapshot.slot)] = Some(snapshot.bytes.0);
+        }
+        self.rules_seen.extend(transaction.rules_seen);
+        EventStoreResult::Committed
+    }
+
+    fn event_store_do(&mut self, id: u64, request: EventStoreRequest) -> Input {
+        let result = match request {
+            EventStoreRequest::Load => {
+                let [first, second] = self.slots.clone().map(|slot| slot.map(Bytes));
+                EventStoreResult::Loaded {
+                    first,
+                    second,
+                    last_order: self.last_order,
+                    inbox: self.inbox_records.values().cloned().collect(),
+                    downloads: self.download_records.values().cloned().collect(),
+                    outbox: self
+                        .outbox_records
+                        .values()
+                        .filter(|record| !record.completed)
+                        .cloned()
+                        .collect(),
+                }
+            }
+            EventStoreRequest::Commit { transaction } => self.commit_events(*transaction),
+            EventStoreRequest::ReadOutbox { id } => EventStoreResult::Outbox {
+                record: self.outbox_records.get(&id).cloned(),
+            },
+            EventStoreRequest::ReadRows {
+                chat,
+                before_seq,
+                limit,
+            } => {
+                let Input::RowsRead {
+                    message_list,
+                    call_list,
+                    chat_event_list,
+                    ..
+                } = self.archive_do(Output::ReadRows {
+                    id,
+                    chat,
+                    before_seq,
+                    limit,
+                })
+                else {
+                    unreachable!("archive read result")
+                };
+                EventStoreResult::Archive {
+                    rows: ArchiveRows {
+                        message_problem_list: message_list
+                            .iter()
+                            .filter_map(|row| {
+                                self.archive_problems
+                                    .get(&(row.chat, row.seq))
+                                    .map(|reason| ArchiveProblem {
+                                        chat: row.chat,
+                                        seq: row.seq,
+                                        problem: Some(*reason),
+                                    })
+                            })
+                            .collect(),
+                        message_list,
+                        call_list,
+                        chat_event_list,
+                    },
+                }
+            }
+            EventStoreRequest::ReadAttachment { chat, seq } => {
+                let mut rows = ArchiveRows::default();
+                if let Some(row) = self.archive.get(&(chat, seq)) {
+                    rows.message_list.push(row.clone());
+                    rows.message_list.extend(
+                        self.archive
+                            .values()
+                            .filter(|row| {
+                                row.chat == chat
+                                    && row.kind == Some(Kind::Edit)
+                                    && row.pointer_seq == Some(seq)
+                            })
+                            .cloned(),
+                    );
+                }
+                EventStoreResult::Archive { rows }
+            }
+            EventStoreRequest::ReadPreviews { chat_list } => {
+                let mut rows = ArchiveRows::default();
+                for scope in chat_list {
+                    // Return the bounded archive so core's final eligibility and access checks
+                    // are exercised even when the store supplies more rows than it needs.
+                    for (_, row) in self
+                        .archive
+                        .range((scope.chat, 1)..=(scope.chat, scope.through_seq.max(1)))
+                    {
+                        if row.seq > scope.through_seq {
+                            continue;
+                        }
+                        rows.message_list.push(row.clone());
+                        if let Some(reason) = self.archive_problems.get(&(row.chat, row.seq)) {
+                            rows.message_problem_list.push(ArchiveProblem {
+                                chat: row.chat,
+                                seq: row.seq,
+                                problem: Some(*reason),
+                            });
+                        }
+                    }
+                    rows.call_list.extend(
+                        self.archive_calls
+                            .values()
+                            .filter(|row| row.chat == scope.chat)
+                            .cloned(),
+                    );
+                }
+                EventStoreResult::Previews { rows }
+            }
+            EventStoreRequest::ScanRows { before, limit } => {
+                let Input::RowsScanned {
+                    message_list,
+                    total,
+                    ..
+                } = self.archive_do(Output::ScanRows { id, before, limit })
+                else {
+                    unreachable!("archive scan result")
+                };
+                EventStoreResult::Scanned {
+                    message_list,
+                    total,
+                }
+            }
+            EventStoreRequest::Clear => {
+                self.inbox_records.clear();
+                self.outbox_records.clear();
+                self.download_records.clear();
+                self.slots = [None, None];
+                self.archive.clear();
+                self.archive_problems.clear();
+                self.archive_calls.clear();
+                self.archive_chat_events.clear();
+                self.rules_seen.clear();
+                self.last_order = 0;
+                self.wiped = true;
+                EventStoreResult::Cleared
+            }
+        };
+        storage_reply(id, result)
+    }
+
     /// What the platform does with an archive output, and its answer.
     fn archive_do(&mut self, work: Output) -> Input {
         match work {
+            Output::EventStore { id, request } => self.event_store_do(id, *request),
+            Output::FileStore { id, request } => Input::FileStoreResult {
+                id,
+                result: self
+                    .file_disk
+                    .run(*request)
+                    .unwrap_or_else(|error| FileStoreResult::Failed { error }),
+            },
             Output::SaveTransfer {
                 id,
                 upload,
@@ -1416,7 +1777,7 @@ impl Phone {
                 id,
                 message_list,
                 call_list,
-                ..
+                chat_event_list,
             } => {
                 if self.failing_rows > 0 {
                     self.failing_rows -= 1;
@@ -1424,9 +1785,15 @@ impl Phone {
                 }
                 for message in message_list {
                     let key = (message.chat, message.seq);
-                    if message.kind.is_none() {
+                    if message.kind.is_none() && !message.hidden {
                         self.archive_calls
                             .retain(|(chat, call_seq, _), _| (*chat, *call_seq) != key);
+                        self.archive.insert(key, message);
+                    } else if self
+                        .archive
+                        .get(&key)
+                        .is_some_and(|kept| kept.hidden || (message.hidden && kept.kind.is_some()))
+                    {
                         self.archive.insert(key, message);
                     } else {
                         self.archive.entry(key).or_insert(message);
@@ -1435,6 +1802,11 @@ impl Phone {
                 for event in call_list {
                     self.archive_calls
                         .entry((event.chat, event.call_seq, event.n))
+                        .or_insert(event);
+                }
+                for event in chat_event_list {
+                    self.archive_chat_events
+                        .entry((event.chat, event.n))
                         .or_insert(event);
                 }
                 Input::RowsSaved { id }
@@ -1466,7 +1838,11 @@ impl Phone {
                     id,
                     message_list,
                     call_list,
-                    chat_event_list: Vec::new(),
+                    chat_event_list: self
+                        .archive_chat_events
+                        .range((chat, 0)..=(chat, u64::MAX))
+                        .map(|(_, event)| event.clone())
+                        .collect(),
                 }
             }
             // Newest first by server time, chat and sequence id, after where the last read stopped.
@@ -1519,6 +1895,7 @@ impl World {
             files: Vec::new(),
             garble_chunks: false,
             call_events: HashMap::new(),
+            settings: HashMap::new(),
         }
     }
 
@@ -1556,9 +1933,19 @@ impl World {
             short_reads: 0,
             call_outputs: Vec::new(),
             archive: BTreeMap::new(),
+            archive_problems: BTreeMap::new(),
             archive_calls: BTreeMap::new(),
+            archive_chat_events: BTreeMap::new(),
+            rules_seen: Vec::new(),
             archive_work: VecDeque::new(),
             failing_rows: 0,
+            inbox_records: BTreeMap::new(),
+            outbox_records: BTreeMap::new(),
+            download_records: BTreeMap::new(),
+            file_disk: FileDisk::default(),
+            stall_gets: false,
+            last_order: 0,
+            stall_event_store: false,
         });
         self.phones.len() - 1
     }
@@ -1616,6 +2003,8 @@ impl World {
                 | Output::CallText { .. }
                 | Output::RecordingKeys { .. } => phone.call_outputs.push(output),
                 Output::SaveRows { .. }
+                | Output::EventStore { .. }
+                | Output::FileStore { .. }
                 | Output::ReadRows { .. }
                 | Output::ScanRows { .. }
                 | Output::SaveTransfer { .. } => phone.archive_work.push_back(output),
@@ -1654,6 +2043,31 @@ impl World {
 
     fn command(&mut self, p: usize, command: Command) {
         self.input(p, Input::Command { command });
+    }
+
+    fn submit(&mut self, p: usize, id: Ulid, command: Command, depends_on: Vec<Ulid>) {
+        self.input(
+            p,
+            Input::Submit {
+                id,
+                command: Box::new(command),
+                depends_on,
+                new_ids: Vec::new(),
+            },
+        );
+    }
+
+    fn outbox_status(&self, p: usize, id: Ulid) -> Option<&OutboxStatus> {
+        self.phones[p]
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Outbox {
+                    id: item, status, ..
+                } if *item == id => Some(status),
+                _ => None,
+            })
     }
 
     /// Runs every phone until nothing is left to do.
@@ -1725,7 +2139,13 @@ impl World {
             }
             return true;
         }
-        if let Some(work) = self.phones[p].archive_work.pop_front() {
+        if (!self.phones[p].stall_event_store
+            || !matches!(
+                self.phones[p].archive_work.front(),
+                Some(Output::EventStore { .. })
+            ))
+            && let Some(work) = self.phones[p].archive_work.pop_front()
+        {
             let input = self.phones[p].archive_do(work);
             self.input(p, input);
             return true;
@@ -1752,9 +2172,8 @@ impl World {
             self.input(p, Input::Reply { id, status, body });
             return true;
         }
-        if let Some((id, path)) = self.phones[p].gets.pop_front() {
-            let (status, bytes) = self.get_chunk(p, &path);
-            self.input(p, Input::Fetched { id, status, bytes });
+        if !self.phones[p].stall_gets && !self.phones[p].gets.is_empty() {
+            self.fetch_at(p, 0);
             return true;
         }
         if let Some(frame) = self.phones[p].sent.pop_front() {
@@ -1794,6 +2213,12 @@ impl World {
             self.settle();
         }
         self.now = end;
+    }
+
+    fn fetch_at(&mut self, p: usize, index: usize) {
+        let (id, path) = self.phones[p].gets.remove(index).unwrap();
+        let (status, bytes) = self.get_chunk(p, &path);
+        self.input(p, Input::Fetched { id, status, bytes });
     }
 
     /// The connection drops, and whatever was on its way is lost.
@@ -1850,16 +2275,7 @@ impl World {
                 (None, bytes)
             };
         }
-        let phone = &mut self.phones[p];
-        phone.gone = true;
-        phone.up = false;
-        let archive = std::mem::take(&mut phone.archive);
-        let archive_calls = std::mem::take(&mut phone.archive_calls);
-        let q = self.phone(Auth::Cookie);
-        self.phones[q].account = account;
-        self.phones[q].device = device;
-        self.phones[q].archive = archive;
-        self.phones[q].archive_calls = archive_calls;
+        let q = self.reopen_phone(p, account, device);
         self.phones[q].slots = [first.clone(), second.clone()];
         self.input(
             q,
@@ -1871,6 +2287,60 @@ impl World {
             },
         );
         q
+    }
+
+    fn reopen_phone(&mut self, p: usize, account: Option<Ulid>, device: Option<Ulid>) -> usize {
+        let q = self.phone(Auth::Cookie);
+        let (previous, next) = self.phones.split_at_mut(q);
+        let old = &mut previous[p];
+        let new = &mut next[0];
+        old.gone = true;
+        old.up = false;
+        new.account = account;
+        new.device = device;
+        new.slots = old.slots.clone();
+        new.archive = std::mem::take(&mut old.archive);
+        new.archive_problems = std::mem::take(&mut old.archive_problems);
+        new.archive_calls = std::mem::take(&mut old.archive_calls);
+        new.archive_chat_events = std::mem::take(&mut old.archive_chat_events);
+        new.inbox_records = std::mem::take(&mut old.inbox_records);
+        new.outbox_records = std::mem::take(&mut old.outbox_records);
+        new.download_records = std::mem::take(&mut old.download_records);
+        new.rules_seen = std::mem::take(&mut old.rules_seen);
+        new.file_disk = std::mem::take(&mut old.file_disk);
+        new.last_order = old.last_order;
+        q
+    }
+
+    fn reopen_with_event_store(&mut self, p: usize, resume: bool) -> usize {
+        let q = self.reopen_phone(p, self.phones[p].account, self.phones[p].device);
+        self.phones[q].client = Client::with_storage(
+            Auth::Cookie,
+            platform(),
+            StorageScope {
+                hostname: "chat.example".to_string(),
+                account: self.phones[q].account.unwrap(),
+            },
+        );
+        self.input(
+            q,
+            Input::StartStorage {
+                resume,
+                token: None,
+            },
+        );
+        q
+    }
+
+    fn take_event_commit(&mut self, p: usize) -> (u64, EventTransaction) {
+        let Some(Output::EventStore { id, request }) = self.phones[p].archive_work.pop_front()
+        else {
+            panic!("expected an event store request")
+        };
+        let EventStoreRequest::Commit { transaction } = *request else {
+            panic!("expected an event store commit: {request:?}")
+        };
+        (id, *transaction)
     }
 
     fn fail_rest(&mut self, p: usize, request: &str, fault: RestFault) {
@@ -2202,6 +2672,8 @@ impl World {
             wrap_list: Vec::new(),
             position_list: Vec::new(),
             draft_list: Vec::new(),
+            profile: None,
+            topics: Vec::new(),
         });
         chat
     }
@@ -2296,20 +2768,18 @@ impl World {
         if !self.phones[p].up {
             return;
         }
-        let mut index = 0;
-        while index < self.welcomes.len() {
-            if self.welcomes[index].0 == device {
-                let (_, chat, body) = self.welcomes.remove(index);
-                self.push(
-                    p,
-                    ServerFrame::Welcome {
-                        chat,
-                        body: Bytes(body),
-                    },
-                );
-            } else {
-                index += 1;
-            }
+        let waiting: Vec<_> = self
+            .welcomes
+            .iter()
+            .filter(|(owner, ..)| *owner == device)
+            .map(|(_, id, chat, body)| ServerFrame::Welcome {
+                id: *id,
+                chat: *chat,
+                body: Bytes(body.clone()),
+            })
+            .collect();
+        for frame in waiting {
+            self.push(p, frame);
         }
     }
 
@@ -2398,7 +2868,7 @@ impl World {
         } else {
             return reply_no(409, "chunk_out_of_order");
         }
-        reply_ok(json!({ "received": item.held.len() }))
+        reply_ok(json!({ "received": item.held.len(), "chunks": item.chunks, "size": item.size }))
     }
 
     fn put_chunk(&mut self, p: usize, path: &str, bytes: Vec<u8>) -> (u16, String) {
@@ -2718,6 +3188,7 @@ impl World {
         self.phones[p].device = Some(device);
         let chat = self.self_chat(me);
         self.append(MessageFrame {
+            hidden: false,
             thread_seq: None,
             topic: None,
             chat,
@@ -2816,29 +3287,49 @@ impl World {
                 );
                 Some(ServerFrame::Done { reference })
             }
-            // Profiles, folders, presence and settings are driven against the real server, in the
-            // server's tests.
+            // The server's tests drive the complete profile, folder, presence and settings APIs.
+            ClientFrame::FolderId { reference } => Some(ServerFrame::FolderId {
+                reference,
+                folder: id(),
+            }),
             ClientFrame::ProfileKeys { reference, .. }
-            | ClientFrame::FolderId { reference }
             | ClientFrame::ChatFolders { reference, .. }
             | ClientFrame::PresenceOf { reference, .. } => Some(ServerFrame::Done { reference }),
-            ClientFrame::Kv { reference, version } => Some(ServerFrame::Kv {
-                reference: Some(reference),
-                version: 0,
-                kv_list: (version != Some(0)).then(Vec::new),
-                from: None,
-                set: None,
-                remove: None,
-            }),
-            ClientFrame::KvSet { reference, change } => Some(ServerFrame::Kv {
-                reference: Some(reference),
-                version: change.version + 1,
-                kv_list: None,
-                from: None,
-                set: None,
-                remove: None,
-            }),
+            ClientFrame::Kv { reference, version } => {
+                let (current, items) = self.settings.entry(me).or_default();
+                Some(ServerFrame::Kv {
+                    reference: Some(reference),
+                    version: *current,
+                    kv_list: (version != Some(*current)).then(|| items.clone()),
+                    from: None,
+                    set: None,
+                    remove: None,
+                })
+            }
+            ClientFrame::KvSet { reference, change } => {
+                let (version, items) = self.settings.entry(me).or_default();
+                assert_eq!(change.version, *version, "outdated settings write");
+                items.retain(|item| {
+                    !change.remove.contains(&item.key)
+                        && !change.set.iter().any(|new| new.key == item.key)
+                });
+                items.extend(change.set);
+                *version += 1;
+                Some(ServerFrame::Kv {
+                    reference: Some(reference),
+                    version: *version,
+                    kv_list: None,
+                    from: None,
+                    set: None,
+                    remove: None,
+                })
+            }
             ClientFrame::Presence { .. } => None,
+            ClientFrame::WelcomeReceived { welcome } => {
+                self.welcomes
+                    .retain(|(owner, id, ..)| *owner != device || *id != welcome);
+                None
+            }
             ClientFrame::Typing { chat, on, .. } => {
                 let member_list = self.hub_chat(chat).member_list.clone();
                 self.deliver(
@@ -2932,6 +3423,30 @@ impl World {
                     chat_folders: None,
                 })
             }
+            ClientFrame::MessageRange {
+                reference,
+                chat,
+                first_seq,
+                last_seq,
+            } => {
+                let hub_chat = self.hub_chat(chat);
+                assert!(hub_chat.member_list.contains(&me));
+                let mut message_list: Vec<_> = hub_chat
+                    .message_list
+                    .iter()
+                    .filter(|row| (first_seq..=last_seq).contains(&row.seq))
+                    .take(SYNC_PAGE + 1)
+                    .cloned()
+                    .collect();
+                let more = message_list.len() > SYNC_PAGE;
+                message_list.truncate(SYNC_PAGE);
+                Some(ServerFrame::MessageRange {
+                    reference,
+                    chat,
+                    message_list,
+                    more,
+                })
+            }
             ClientFrame::GroupInfo {
                 reference,
                 chat,
@@ -2975,7 +3490,41 @@ impl World {
                 }
                 Some(ServerFrame::Done { reference })
             }
-            // Groups and channels are the server's tests' to drive.
+            ClientFrame::ChatProfile {
+                reference,
+                chat,
+                profile,
+            } => {
+                let index = self.chat_index(chat).unwrap();
+                let kept = self.chats[index].profile.as_mut().unwrap();
+                kept.sealed = profile.sealed;
+                kept.signature = profile.signature;
+                kept.device = device;
+                kept.version += 1;
+                Some(ServerFrame::Done { reference })
+            }
+            ClientFrame::TopicProfile {
+                reference,
+                chat,
+                topic,
+                profile,
+            } => {
+                let index = self.chat_index(chat).unwrap();
+                let item = self.chats[index]
+                    .topics
+                    .iter_mut()
+                    .find(|item| item.topic == topic)
+                    .unwrap();
+                let version = item.profile.as_ref().map_or(1, |old| old.version + 1);
+                item.profile = Some(TopicProfileItem {
+                    sealed: profile.sealed,
+                    signature: profile.signature,
+                    device,
+                    version,
+                });
+                Some(ServerFrame::Done { reference })
+            }
+            // Other group and channel operations are driven by the server's tests.
             ClientFrame::ChatRemove { .. }
             | ClientFrame::Leave { .. }
             | ClientFrame::ChatRole { .. }
@@ -2987,10 +3536,8 @@ impl World {
             | ClientFrame::TopicId { .. }
             | ClientFrame::Members { .. }
             | ClientFrame::Topics { .. }
-            | ClientFrame::ChatProfile { .. }
             | ClientFrame::ChatOptions { .. }
             | ClientFrame::Findable { .. }
-            | ClientFrame::TopicProfile { .. }
             | ClientFrame::TopicOptions { .. }
             | ClientFrame::TopicRole { .. } => Some(refused(reference_of(&frame), "unknown_frame")),
         }
@@ -3062,6 +3609,7 @@ impl World {
             }
         }
         let seq = self.append(MessageFrame {
+            hidden: false,
             thread_seq: None,
             topic: None,
             chat: send.chat,
@@ -3083,7 +3631,8 @@ impl World {
             if self.garble_welcomes {
                 body = vec![9; body.len()];
             }
-            self.welcomes.push((welcome.device, send.chat, body));
+            self.welcomes
+                .push((welcome.device, Ulid::new().unwrap(), send.chat, body));
             handed.push(welcome.device);
         }
         for q in 0..self.phones.len() {
@@ -3192,11 +3741,11 @@ impl World {
                 chat: chat.id,
                 chat_type: chat.chat_type,
                 role: None,
-                topics_on: false,
-                topic_list: Vec::new(),
-                topic_setting_list: Vec::new(),
+                topics_on: !chat.topics.is_empty(),
+                topic_list: chat.topics.iter().map(|item| item.topic).collect(),
+                topic_setting_list: chat.topics.clone(),
                 place_seen_list: Vec::new(),
-                profile: None,
+                profile: chat.profile.clone(),
                 options: None,
                 findable: None,
                 member_count: None,
@@ -3311,11 +3860,10 @@ fn messages_missed_while_away_are_fetched_on_reconnect_and_a_reload_syncs_from_i
     world.offline(mina);
     world.advance(2 * SECOND);
     tell(&mut world, omid, chat, "three");
-    // A reload syncs from the last row it kept, a second back: "two" and what shares its moment come
-    // again, and the archive drops them as copies.
+    // A reload shows the saved preview and opens only newly processed rows from sync.
     let restarted = world.reload(mina);
     world.settle();
-    assert_eq!(world.texts(restarted, chat), vec!["one", "two", "three"]);
+    assert_eq!(world.texts(restarted, chat), vec!["two", "three"]);
 
     world.offline(restarted);
     world.advance(2 * SECOND);
@@ -3540,6 +4088,7 @@ fn a_message_that_cannot_be_shown_still_appears_with_its_problem() {
         }
     }
     world.append(MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -3646,6 +4195,7 @@ fn a_failed_commit_or_welcome_rejoins_and_one_refused_for_what_it_is_does_not() 
         .unwrap();
     let commits_before = world.sent_frames(omid, "commit");
     world.append(MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -3696,6 +4246,7 @@ fn a_new_device_notice_is_checked() {
         world.phones[first].events
     );
     world.append(MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -3968,14 +4519,1798 @@ fn a_live_message_that_skips_ahead_fetches_the_gap_and_keeps_what_comes_meanwhil
     world.phones[mina].lost_list.push("message");
     tell(&mut world, omid, chat, "one");
     assert!(world.texts(mina, chat).is_empty());
-    let pages = world.sent_frames(mina, "sync");
+    let pages = world.sent_frames(mina, "message_range");
     world.say(omid, chat, "two");
     world.say(omid, chat, "three");
     world.settle();
     assert_eq!(world.texts(mina, chat), vec!["one", "two", "three"]);
-    // One `sync` of this chat alone, from its last row.
-    assert_eq!(world.sent_frames(mina, "sync"), pages + 1);
+    assert_eq!(world.sent_frames(mina, "message_range"), pages + 1);
     assert!(world.errors(mina).is_empty(), "{:?}", world.errors(mina));
+}
+
+#[test]
+fn range_pages_and_received_marks_wait_for_storage() {
+    let (mut world, omid, mina, chat) = pair();
+    let first = world.hub_chat(chat).message_list.len() as u64 + 1;
+    let last = first + SYNC_PAGE as u64 + 1;
+    world.phones[mina].lost_list = vec!["message"; SYNC_PAGE + 1];
+    for seq in first..last {
+        tell(&mut world, omid, chat, &format!("message {seq}"));
+    }
+    let received = world.sent_frames(mina, "received");
+    let ranges = world.sent_frames(mina, "message_range");
+    world.say(omid, chat, "latest");
+    while world.phones[mina].archive_work.is_empty() {
+        assert!(world.step_one(omid) | world.step_one(mina));
+    }
+    let ahead = world.phones[mina].archive_work.pop_front().unwrap();
+    assert!(world.texts(mina, chat).is_empty());
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    let kept = world.phones[mina].archive_do(ahead);
+    world.input(mina, kept);
+    assert!(matches!(
+        world.phones[mina].sent.front(),
+        Some(ClientFrame::MessageRange { first_seq, last_seq, .. })
+            if *first_seq == first && *last_seq == last - 1
+    ));
+    assert!(world.step_one(mina));
+    while world.phones[mina].archive_work.is_empty() {
+        assert!(world.step_one(mina));
+    }
+    let page = world.phones[mina].archive_work.pop_front().unwrap();
+    assert!(
+        matches!(&page, Output::SaveRows { message_list, .. } if message_list.len() == SYNC_PAGE)
+    );
+    assert!(world.texts(mina, chat).is_empty());
+    assert_eq!(world.sent_frames(mina, "message_range"), ranges + 1);
+    assert_eq!(world.sent_frames(mina, "received"), received);
+
+    world.phones[mina].stall_saves = true;
+    let kept = world.phones[mina].archive_do(page);
+    world.input(mina, kept);
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "message_range"), ranges + 2);
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    assert_eq!(world.texts(mina, chat).len(), SYNC_PAGE + 2);
+    assert_eq!(world.texts(mina, chat).last().unwrap(), "latest");
+
+    world.phones[mina].stall_saves = false;
+    world.settle();
+    assert!(
+        world
+            .hub_chat(chat)
+            .position_list
+            .iter()
+            .any(|mark| mark.account == world.account(mina) && mark.received_seq == last)
+    );
+}
+
+#[test]
+fn reconnect_repairs_a_chat_gap_older_than_the_timestamp_overlap() {
+    let (mut world, omid, mina, chat) = pair();
+    world.phones[mina].lost_list.push("message");
+    tell(&mut world, omid, chat, "missing");
+    world.advance(2 * SECOND);
+    let own = world.self_chat(world.account(mina));
+    tell(&mut world, mina, own, "advance the saved timestamp");
+    world.offline(mina);
+
+    let mina = world.reload(mina);
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "sync"), 1);
+    assert_eq!(world.sent_frames(mina, "message_range"), 1);
+    assert_eq!(world.texts(mina, chat), vec!["missing"]);
+    assert!(world.errors(mina).is_empty(), "{:?}", world.errors(mina));
+}
+
+#[test]
+fn a_hidden_row_in_a_repaired_gap_counts_toward_the_received_mark() {
+    let (mut world, omid, mina, chat) = pair();
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    let hidden = MessageFrame::hidden(chat, seq, Some(world.now));
+    world.phones[mina].lost_list.push("message");
+    assert_eq!(world.append(hidden.clone()), seq);
+    world.settle();
+    tell(&mut world, omid, chat, "visible");
+    assert_eq!(world.sent_frames(mina, "message_range"), 1);
+    assert_eq!(world.phones[mina].archive.get(&(chat, seq)), Some(&hidden));
+    assert_eq!(world.texts(mina, chat), vec!["visible"]);
+    assert!(
+        world
+            .hub_chat(chat)
+            .position_list
+            .iter()
+            .any(|mark| mark.account == world.account(mina) && mark.received_seq == seq + 1)
+    );
+}
+
+#[test]
+fn the_event_store_resumes_a_raw_row_after_restart_before_reconnecting() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert!(world.phones[mina].events.contains(&Event::ArchiveSynced));
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    let received = world.sent_frames(mina, "received");
+    world.phones[mina].stall_event_store = true;
+    tell(&mut world, omid, chat, "kept across restart");
+
+    let (_, insert) = world.take_event_commit(mina);
+    let row = insert.inbox_insert.as_ref().unwrap();
+    assert_eq!(row.chat, Some(chat));
+    let id = row.id;
+    let order = row.order;
+    assert!(insert.archive.is_none());
+    assert!(insert.snapshot.is_none());
+    assert!(matches!(
+        world.phones[mina].commit_events(insert),
+        EventStoreResult::Committed
+    ));
+    assert!(world.texts(mina, chat).is_empty());
+    assert!(!world.phones[mina].archive.contains_key(&(chat, seq)));
+    assert_eq!(world.sent_frames(mina, "received"), received);
+
+    // Stop after the platform's write, before core hears the result, with no network on reopen.
+    let mina = world.reopen_with_event_store(mina, false);
+    assert!(world.step_one(mina));
+    assert!(world.texts(mina, chat).is_empty());
+    assert!(world.step_one(mina));
+    assert_eq!(world.phones[mina].connects, 0);
+    assert_eq!(world.texts(mina, chat), vec!["kept across restart"]);
+    let (reply, complete) = world.take_event_commit(mina);
+    assert!(complete.snapshot.is_some());
+    assert_eq!(complete.inbox_complete, vec![id]);
+    assert_eq!(complete.archive.as_ref().unwrap().message_list[0].seq, seq);
+    let result = world.phones[mina].commit_events(complete);
+    world.input(mina, storage_reply(reply, result));
+    assert!(world.phones[mina].inbox_records.is_empty());
+    assert_eq!(world.phones[mina].last_order, order);
+    assert_eq!(world.phones[mina].archive[&(chat, seq)].seq, seq);
+
+    world.phones[mina].events.clear();
+    world.command(mina, Command::OpenChat { chat });
+    world.settle();
+    assert_eq!(world.texts(mina, chat), vec!["kept across restart"]);
+    world.online(mina);
+    assert!(world.phones[mina].last_order > order);
+    assert!(
+        world
+            .hub_chat(chat)
+            .position_list
+            .iter()
+            .any(|mark| mark.account == world.account(mina) && mark.received_seq == seq)
+    );
+}
+
+#[test]
+fn an_event_store_write_retries_the_same_effects_and_receives_only_after_commit() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    let received = world.sent_frames(mina, "received");
+    world.phones[mina].stall_event_store = true;
+    world.phones[mina].lost_list.push("marks");
+    tell(&mut world, omid, chat, "wait for the transaction");
+
+    let (reply, insert) = world.take_event_commit(mina);
+    let keep = insert.inbox_insert.as_ref().unwrap().id;
+    let result = world.phones[mina].commit_events(insert);
+    world.input(mina, storage_reply(reply, result));
+    assert_eq!(world.texts(mina, chat), vec!["wait for the transaction"]);
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    let (reply, complete) = world.take_event_commit(mina);
+    let original = serde_json::to_value(&complete).unwrap();
+    assert_eq!(complete.inbox_complete, vec![keep], "{complete:?}");
+    assert!(!world.phones[mina].archive.contains_key(&(chat, seq)));
+    assert!(complete.snapshot.is_some());
+
+    let error = StorageError::Full;
+    world.input(
+        mina,
+        storage_reply(reply, EventStoreResult::Failed { error }),
+    );
+    assert!(
+        world.phones[mina]
+            .events
+            .contains(&Event::StorageFailed { error })
+    );
+    world.advance(5 * SECOND);
+    assert!(world.phones[mina].archive_work.is_empty());
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    assert!(world.phones[mina].inbox_records.contains_key(&keep));
+
+    world.input(mina, Input::RetryStorage);
+    let (retry, complete) = world.take_event_commit(mina);
+    assert_ne!(reply, retry);
+    assert_eq!(serde_json::to_value(&complete).unwrap(), original);
+    world.input(mina, storage_reply(reply, EventStoreResult::Committed));
+    assert!(world.phones[mina].archive_work.is_empty());
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    let error = StorageError::Busy;
+    world.input(
+        mina,
+        storage_reply(retry, EventStoreResult::Failed { error }),
+    );
+    assert!(
+        world.phones[mina]
+            .events
+            .contains(&Event::StorageFailed { error })
+    );
+    assert!(world.phones[mina].archive_work.is_empty());
+    world.advance(5 * SECOND);
+    let (reply, complete) = world.take_event_commit(mina);
+    assert_ne!(reply, retry);
+    assert_eq!(serde_json::to_value(&complete).unwrap(), original);
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    let result = world.phones[mina].commit_events(complete);
+    world.input(mina, storage_reply(reply, result));
+    world.settle();
+    assert!(world.phones[mina].inbox_records.is_empty());
+    assert_eq!(world.phones[mina].archive[&(chat, seq)].seq, seq);
+    assert!(
+        world
+            .hub_chat(chat)
+            .position_list
+            .iter()
+            .any(|mark| mark.account == world.account(mina) && mark.received_seq == seq)
+    );
+}
+
+#[test]
+fn an_inbox_insert_accepts_a_matching_duplicate_and_reports_a_conflicting_id() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.phones[mina].stall_event_store = true;
+    tell(&mut world, omid, chat, "committed once");
+    let (reply, insert) = world.take_event_commit(mina);
+    assert!(matches!(
+        world.phones[mina].commit_events(insert.clone()),
+        EventStoreResult::Committed
+    ));
+    let result = world.phones[mina].commit_events(insert);
+    assert!(matches!(&result, EventStoreResult::Duplicate { .. }));
+    world.input(mina, storage_reply(reply, result));
+    world.phones[mina].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.texts(mina, chat), vec!["committed once"]);
+    assert!(world.phones[mina].inbox_records.is_empty());
+
+    let received = world.sent_frames(mina, "received");
+    world.phones[mina].stall_event_store = true;
+    tell(&mut world, omid, chat, "conflicting insert");
+    let (reply, insert) = world.take_event_commit(mina);
+    let mut existing = insert.inbox_insert.unwrap();
+    existing.sealed.0[0] ^= 1;
+    world.input(
+        mina,
+        storage_reply(reply, EventStoreResult::Duplicate { existing }),
+    );
+    world.settle();
+    assert!(world.phones[mina].events.contains(&Event::StorageFailed {
+        error: StorageError::ConflictingId,
+    }));
+    assert_eq!(world.texts(mina, chat), vec!["committed once"]);
+    assert_eq!(world.sent_frames(mina, "received"), received);
+}
+
+#[test]
+fn a_corrupt_inbox_pauses_its_account_without_connecting_or_clearing_it() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.phones[mina].stall_event_store = true;
+    tell(&mut world, omid, chat, "keep this raw row");
+    let (_, mut insert) = world.take_event_commit(mina);
+    insert.inbox_insert.as_mut().unwrap().sealed.0[0] ^= 1;
+    assert!(matches!(
+        world.phones[mina].commit_events(insert),
+        EventStoreResult::Committed
+    ));
+
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.command(mina, Command::NetworkBack);
+    world.input(mina, Input::RetryStorage);
+    world.settle();
+    let phone = &world.phones[mina];
+    assert!(phone.events.contains(&Event::StorageFailed {
+        error: StorageError::Corrupt,
+    }));
+    assert_eq!(phone.connects, 0);
+    assert!(
+        phone
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::ArchiveSynced))
+    );
+    assert_eq!(phone.inbox_records.len(), 1);
+    assert!(!phone.wiped);
+}
+
+#[test]
+fn a_sync_batch_commits_a_ready_chat_and_replays_only_its_blocked_rows_after_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let own = world.self_chat(world.account(mina));
+    world.phones[mina].lost_list.push("message");
+    tell(&mut world, omid, chat, "missing before the overlap");
+    let gap = world.hub_chat(chat).message_list.len() as u64;
+    world.advance(2 * SECOND);
+    tell(&mut world, mina, own, "advance the saved timestamp");
+    world.offline(mina);
+    tell(&mut world, omid, chat, "wait for the gap");
+    let hidden = MessageFrame::hidden(
+        own,
+        world.hub_chat(own).message_list.len() as u64 + 1,
+        Some(world.now),
+    );
+    world.append(hidden.clone());
+    world.phones[mina].events.clear();
+    world.phones[mina]
+        .frame_faults
+        .push(("message_range", Fault::Drop));
+    world.online(mina);
+    assert_eq!(world.phones[mina].archive[&(own, hidden.seq)], hidden);
+    assert!(!world.phones[mina].archive.contains_key(&(chat, gap + 1)));
+    assert!(world.texts(mina, chat).is_empty());
+    assert_eq!(world.phones[mina].inbox_records.len(), 1);
+    assert!(!world.phones[mina].events.contains(&Event::ArchiveSynced));
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert_eq!(world.phones[mina].inbox_records.len(), 1);
+    assert!(world.texts(mina, chat).is_empty());
+    world.online(mina);
+    assert_eq!(world.sent_frames(mina, "message_range"), 1);
+    assert_eq!(
+        world.texts(mina, chat),
+        vec!["missing before the overlap", "wait for the gap"]
+    );
+    assert!(world.phones[mina].inbox_records.is_empty());
+    assert!(world.phones[mina].events.contains(&Event::ArchiveSynced));
+}
+
+#[test]
+fn a_saved_sync_page_finishes_its_rows_and_refreshes_its_list_after_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.offline(mina);
+    let local = tell(&mut world, omid, chat, "from the saved page");
+    let seq = world.sent_seq(omid, local).unwrap();
+    world.phones[mina].events.clear();
+    world.phones[mina].stall_event_store = true;
+    world.phones[mina].lost_list.push("kv");
+    world.phones[mina].network = true;
+    world.command(mina, Command::NetworkBack);
+    let (chat_list, more) = loop {
+        if let Some(ServerFrame::Chats {
+            chat_list, more, ..
+        }) = world.phones[mina].inbox.front_mut()
+        {
+            break (chat_list, more);
+        }
+        assert!(world.step_one(mina), "expected a sync page");
+    };
+    chat_list
+        .iter_mut()
+        .find(|item| item.chat == chat)
+        .unwrap()
+        .options = Some(ChatOptions {
+        slow_mode: Some(60),
+        ..ChatOptions::default()
+    });
+    *more = true;
+    world.settle();
+    let (_, insert) = world.take_event_commit(mina);
+    assert!(insert.archive.is_none());
+    assert_eq!(
+        insert.inbox_insert.as_ref().unwrap().priority,
+        InboxPriority::Keys
+    );
+    assert!(matches!(
+        world.phones[mina].commit_events(insert),
+        EventStoreResult::Committed
+    ));
+    assert!(
+        world.phones[mina]
+            .events
+            .iter()
+            .all(|event| !matches!(event, Event::Chats { .. }))
+    );
+    assert!(!world.phones[mina].archive.contains_key(&(chat, seq)));
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert_eq!(world.phones[mina].connects, 0);
+    assert_eq!(
+        world.texts(mina, chat),
+        ["from the saved page"],
+        "{:?}",
+        world.phones[mina].events
+    );
+    assert!(world.phones[mina].archive.contains_key(&(chat, seq)));
+    assert!(!world.phones[mina].events.contains(&Event::ArchiveSynced));
+    world.online(mina);
+    assert_eq!(world.sent_frames(mina, "sync"), 1);
+    assert!(world.phones[mina].events.contains(&Event::ArchiveSynced));
+    assert!(
+        world.phones[mina]
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Chats { chat_list } => chat_list.iter().find(|item| item.chat == chat),
+                _ => None,
+            })
+            .all(|item| item.options.is_none())
+    );
+}
+
+#[test]
+fn a_welcome_is_saved_before_joining_and_restores_the_join_without_a_socket() {
+    let mut world = World::new();
+    let omid = world.person("omid", OMID_WORDS);
+    let mina = world.person("mina", MINA_WORDS);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.phones[mina].stall_event_store = true;
+    world.phones[mina].lost_list.push("message");
+    let account = world.account(mina);
+    world.command(omid, Command::StartChat { account });
+    world.settle();
+    let chat = world.direct_chat(world.account(omid), account).unwrap();
+    let device = world.device_of(mina);
+    let (_, insert) = world.take_event_commit(mina);
+    let record = insert.inbox_insert.as_ref().unwrap();
+    assert_eq!(
+        (record.priority, record.chat),
+        (InboxPriority::Keys, Some(chat))
+    );
+    assert!(!world.ready(mina, chat));
+    assert_eq!(world.sent_frames(mina, "welcome_received"), 0);
+    assert!(
+        world
+            .welcomes
+            .iter()
+            .any(|(owner, _, kept, _)| *owner == device && *kept == chat)
+    );
+    assert!(
+        world.phones[mina]
+            .client
+            .device()
+            .unwrap()
+            .epoch(chat)
+            .is_err()
+    );
+    assert!(matches!(
+        world.phones[mina].commit_events(insert),
+        EventStoreResult::Committed
+    ));
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert_eq!(world.phones[mina].connects, 0);
+    assert!(world.ready(mina, chat), "{:?}", world.phones[mina].events);
+    assert!(world.phones[mina].inbox_records.is_empty());
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert!(
+        world.phones[mina]
+            .client
+            .device()
+            .unwrap()
+            .epoch(chat)
+            .is_ok()
+    );
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert!(world.sent_frames(mina, "welcome_received") > 0);
+    assert!(
+        !world
+            .welcomes
+            .iter()
+            .any(|(owner, _, kept, _)| *owner == device && *kept == chat)
+    );
+}
+
+#[test]
+fn a_revocation_stays_in_the_inbox_until_its_removal_commit_is_saved() {
+    let (mut world, omid, mina, chat) = pair();
+    let second = world.log_in("omid");
+    world.restore(second, OMID_WORDS);
+    let ended = world.device_of(second);
+    let account = world.account(omid);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.offline(omid);
+    world.phones[mina]
+        .frame_faults
+        .push(("commit", Fault::Lose));
+    let commits = commit_count(&world, chat);
+    world.end_device(
+        ended,
+        sign_revocation(&derive(OMID_WORDS).unwrap(), &account, &ended).to_vec(),
+    );
+    world.settle();
+    assert_eq!(commit_count(&world, chat), commits + 1);
+    let saved: Vec<_> = world.phones[mina].inbox_records.values().cloned().collect();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].priority, InboxPriority::Keys);
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert!(world.phones[mina].inbox_records.contains_key(&saved[0].id));
+    world.online(mina);
+    assert_eq!(commit_count(&world, chat), commits + 1);
+    assert!(world.phones[mina].inbox_records.is_empty());
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    let members = world.phones[mina]
+        .client
+        .device()
+        .unwrap()
+        .member_list(chat)
+        .unwrap();
+    assert!(members.iter().all(|member| member.device != ended));
+}
+
+fn queued_text(chat: Ulid, text: &str, reply: Option<Pointer>) -> Command {
+    Command::SendText {
+        chat,
+        text: Secret(text.to_string()),
+        reply,
+        mentions: Vec::new(),
+        topic: None,
+        thread: None,
+    }
+}
+
+#[test]
+fn the_outbox_waits_for_intent_and_attempt_storage_and_recovers_a_lost_send() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    let text = "save before sending";
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    world.phones[omid].stall_event_store = true;
+    world.submit(omid, job, queued_text(chat, text, None), Vec::new());
+    let (request, insert) = world.take_event_commit(omid);
+    let record = insert.outbox_insert.as_ref().unwrap();
+    assert_eq!(record.id, job);
+    assert!(
+        !record
+            .sealed
+            .0
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    );
+    assert!(world.phones[omid].sent.is_empty());
+    assert_eq!(world.outbox_status(omid, job), None);
+    let result = world.phones[omid].commit_events(insert);
+    world.input(omid, storage_reply(request, result));
+    let (request, attempt) = world.take_event_commit(omid);
+    assert_eq!(attempt.outbox_update[0].id, job);
+    assert!(attempt.snapshot.is_some());
+    assert!(world.phones[omid].sent.is_empty());
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    let result = world.phones[omid].commit_events(attempt);
+    world.input(omid, storage_reply(request, result));
+    world.phones[omid].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.texts(mina, chat), [text]);
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let succeeded = OutboxStatus::Succeeded { seq: Some(seq) };
+    assert_eq!(world.outbox_status(omid, job), Some(&succeeded));
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert!(world.phones[omid].outbox_records[&job].completed);
+    assert_eq!(
+        world.phones[omid].archive[&(chat, seq)],
+        world.hub_chat(chat).message_list[seq as usize - 1]
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(world.outbox_status(omid, job), None);
+    world.submit(omid, job, queued_text(chat, text, None), Vec::new());
+    world.settle();
+    assert_eq!(world.outbox_status(omid, job), Some(&succeeded));
+    world.submit(omid, job, queued_text(chat, "different", None), Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Unsaved {
+            error: StorageError::ConflictingId
+        })
+    );
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert_eq!(world.texts(mina, chat), [text]);
+}
+
+#[test]
+fn an_unsaved_outbox_action_requires_explicit_resubmission_after_storage_recovers() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    world.phones[omid].stall_event_store = true;
+    world.submit(omid, job, queued_text(chat, "old draft", None), Vec::new());
+    let (request, insert) = world.take_event_commit(omid);
+    assert_eq!(insert.outbox_insert.as_ref().unwrap().id, job);
+    let error = StorageError::Full;
+    world.input(
+        omid,
+        storage_reply(request, EventStoreResult::Failed { error }),
+    );
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Unsaved { error })
+    );
+    assert!(!world.phones[omid].outbox_records.contains_key(&job));
+
+    world.phones[omid].stall_event_store = false;
+    world.input(omid, Input::RetryStorage);
+    world.advance(5 * SECOND);
+    world.settle();
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert!(world.texts(mina, chat).is_empty());
+    assert!(!world.phones[omid].outbox_records.contains_key(&job));
+
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    world.submit(
+        omid,
+        job,
+        queued_text(chat, "revised draft", None),
+        Vec::new(),
+    );
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: Some(seq) })
+    );
+    assert_eq!(world.texts(mina, chat), ["revised draft"]);
+}
+
+#[test]
+fn the_outbox_resolves_dependent_pointers_and_allows_unrelated_ready_work_through() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let (parent, edit, other) = (id(), id(), id());
+    let seq = world.hub_chat(chat).message_list.len() as u64 + 1;
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    world.submit(omid, parent, queued_text(chat, "parent", None), Vec::new());
+    world.settle();
+    world.submit(
+        omid,
+        edit,
+        Command::Edit {
+            chat,
+            target: Pointer::Queued(parent),
+            text: Secret("edited".to_string()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+        vec![parent],
+    );
+    world.settle();
+    assert_eq!(world.outbox_status(omid, edit), Some(&OutboxStatus::Queued));
+    world.phones[omid]
+        .frame_faults
+        .push(("message_range", Fault::Drop));
+    world.submit(omid, other, queued_text(chat, "ready", None), Vec::new());
+    world.settle();
+    assert_eq!(world.texts(mina, chat), ["parent", "ready"]);
+    assert_eq!(world.outbox_status(omid, edit), Some(&OutboxStatus::Queued));
+    assert_eq!(
+        world.outbox_status(omid, other),
+        Some(&OutboxStatus::Attempting)
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, parent),
+        Some(&OutboxStatus::Succeeded { seq: Some(seq) })
+    );
+    assert_eq!(
+        world.outbox_status(omid, edit),
+        Some(&OutboxStatus::Succeeded { seq: Some(seq + 2) })
+    );
+    assert_eq!(
+        world.outbox_status(omid, other),
+        Some(&OutboxStatus::Succeeded { seq: Some(seq + 1) })
+    );
+    assert_eq!(world.sent_frames(omid, "send"), 1);
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::Edited { target_seq, message }
+            if *target_seq == seq && message.text.as_ref().is_some_and(|text| text.0 == "edited")
+    )));
+}
+
+#[test]
+fn the_outbox_reconciles_a_delete_by_its_signed_row_after_restart() {
+    let (mut world, omid, _, chat) = pair();
+    let local = tell(&mut world, omid, chat, "remove this");
+    let target = world.sent_seq(omid, local).unwrap();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    world.submit(
+        omid,
+        job,
+        Command::Delete {
+            chat,
+            target: Pointer::Seq(target),
+            remove: Vec::new(),
+        },
+        Vec::new(),
+    );
+    world.settle();
+    let seq = world.hub_chat(chat).message_list.last().unwrap().seq;
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: Some(seq) })
+    );
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert_eq!(
+        world.phones[omid].archive[&(chat, seq)].kind,
+        Some(Kind::Delete)
+    );
+    assert_eq!(world.phones[omid].archive[&(chat, target)].kind, None);
+}
+
+#[test]
+fn the_outbox_keeps_an_unproven_send_without_repeating_it() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    world.phones[omid].frame_faults.push(("send", Fault::Drop));
+    world.submit(
+        omid,
+        job,
+        queued_text(chat, "lost attempt", None),
+        Vec::new(),
+    );
+    world.settle();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::OutcomeUnknown)
+    );
+    assert!(!world.phones[omid].outbox_records[&job].completed);
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert!(world.texts(mina, chat).is_empty());
+}
+
+#[test]
+fn the_outbox_keeps_a_chat_waiting_for_key_evidence_and_recovers_after_a_competing_commit() {
+    let (mut world, omid, mina, chat) = pair();
+    let self_chat = world.self_chat(world.account(omid));
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.advance(8 * DAY);
+    let commits = commit_count(&world, chat);
+    let waiting = id();
+    world.phones[omid]
+        .frame_faults
+        .push(("commit", Fault::Drop));
+    world.submit(
+        omid,
+        waiting,
+        queued_text(chat, "after keys", None),
+        Vec::new(),
+    );
+    world.settle();
+    assert_eq!(commit_count(&world, chat), commits);
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, waiting),
+        Some(&OutboxStatus::Queued)
+    );
+    assert!(world.phones[omid].events.iter().any(|event| matches!(
+        event, Event::Outbox { id, status: OutboxStatus::OutcomeUnknown, .. } if *id != waiting
+    )));
+    let unrelated = id();
+    world.submit(
+        omid,
+        unrelated,
+        queued_text(self_chat, "unrelated", None),
+        Vec::new(),
+    );
+    world.settle();
+    assert!(matches!(
+        world.outbox_status(omid, unrelated),
+        Some(OutboxStatus::Succeeded { .. })
+    ));
+    assert_eq!(
+        world.outbox_status(omid, waiting),
+        Some(&OutboxStatus::Queued)
+    );
+    assert!(world.texts(mina, chat).is_empty());
+
+    let competing = tell(&mut world, mina, chat, "different valid commit");
+    assert!(world.sent_seq(mina, competing).is_some());
+    assert_eq!(commit_count(&world, chat), commits + 1);
+    assert!(matches!(
+        world.outbox_status(omid, waiting),
+        Some(OutboxStatus::Succeeded { .. })
+    ));
+    assert!(
+        world
+            .texts(omid, chat)
+            .contains(&"different valid commit".to_string())
+    );
+    assert_eq!(world.texts(mina, chat), ["after keys"]);
+}
+
+#[test]
+fn the_outbox_recovers_a_saved_draft_and_preserves_a_concurrent_edit() {
+    let (mut world, omid, _, chat) = pair();
+    let other = world.log_in("omid");
+    world.restore(other, OMID_WORDS);
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let draft = |text: &str| Command::Draft {
+        chat,
+        draft: Some(Draft {
+            text: Secret(text.to_string()),
+            reply: None,
+            edit: None,
+        }),
+    };
+    let first = id();
+    world.phones[omid].frame_faults.push(("draft", Fault::Lose));
+    world.submit(omid, first, draft("saved"), Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, first),
+        Some(&OutboxStatus::Attempting)
+    );
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, first),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert_eq!(world.sent_frames(omid, "draft"), 0);
+
+    let second = id();
+    world.phones[omid].frame_faults.push(("draft", Fault::Drop));
+    world.submit(omid, second, draft("unanswered"), Vec::new());
+    world.settle();
+    world.command(other, draft("changed elsewhere"));
+    world.settle();
+    let current = world.hub_chat(chat).draft_list.clone();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert!(matches!(
+        world.outbox_status(omid, second),
+        Some(OutboxStatus::Failed { .. } | OutboxStatus::OutcomeUnknown)
+    ));
+    assert_eq!(world.hub_chat(chat).draft_list, current);
+    assert_eq!(world.sent_frames(omid, "draft"), 0);
+}
+
+#[test]
+fn the_outbox_recovers_saved_settings_and_does_not_repeat_a_stale_change() {
+    let (mut world, omid, _, _) = pair();
+    let other = world.log_in("omid");
+    world.restore(other, OMID_WORDS);
+    let account = world.account(omid);
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let setting = |value: &str| Command::Kv {
+        set: vec![Setting {
+            key: "theme".to_string(),
+            value: json!(value),
+        }],
+        remove: Vec::new(),
+    };
+    let first = id();
+    world.phones[omid]
+        .frame_faults
+        .push(("kv_set", Fault::Lose));
+    world.submit(omid, first, setting("dark"), Vec::new());
+    world.settle();
+    assert_eq!(world.settings[&account].0, 1);
+    assert_eq!(
+        world.outbox_status(omid, first),
+        Some(&OutboxStatus::Attempting)
+    );
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, first),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert_eq!(world.sent_frames(omid, "kv_set"), 0);
+
+    let second = id();
+    world.phones[omid]
+        .frame_faults
+        .push(("kv_set", Fault::Drop));
+    world.submit(omid, second, setting("light"), Vec::new());
+    world.settle();
+    world.offline(other);
+    world.online(other);
+    world.command(
+        other,
+        Command::Kv {
+            set: Vec::new(),
+            remove: vec!["theme".to_string()],
+        },
+    );
+    world.settle();
+    let current = world.settings[&account].clone();
+    assert_eq!(current, (2, Vec::new()));
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, second),
+        Some(&OutboxStatus::Failed {
+            code: "kv_stale".to_string()
+        })
+    );
+    assert_eq!(world.settings[&account], current);
+    assert_eq!(world.sent_frames(omid, "kv_set"), 0);
+}
+
+#[test]
+fn the_outbox_safely_retries_a_read_position_after_another_device_advances_it() {
+    let (mut world, omid, mina, chat) = pair();
+    let other = world.log_in("omid");
+    world.restore(other, OMID_WORDS);
+    let local = tell(&mut world, mina, chat, "first");
+    let first = world.sent_seq(mina, local).unwrap();
+    let local = tell(&mut world, mina, chat, "second");
+    let second = world.sent_seq(mina, local).unwrap();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let position = |seq| Command::Seen {
+        chat,
+        up_to_seq: seq,
+        topic: None,
+        thread: None,
+    };
+    let job = id();
+    world.phones[omid].frame_faults.push(("seen", Fault::Lose));
+    world.submit(omid, job, position(first), Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+    world.command(other, position(second));
+    world.settle();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    let account = world.account(omid);
+    let mark = world
+        .hub_chat(chat)
+        .position_list
+        .iter()
+        .find(|mark| mark.account == account)
+        .unwrap();
+    assert_eq!(mark.seen_seq, Some(second));
+}
+
+#[test]
+fn the_outbox_resumes_a_rest_result_saved_before_reopening() {
+    let (mut world, omid, _, _) = pair();
+    let other = world.person("another", MINA_WORDS);
+    let account = world.account(other);
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    world.phones[omid].stall_event_store = true;
+    world.submit(omid, job, Command::StartChat { account }, Vec::new());
+    let (request, insert) = world.take_event_commit(omid);
+    let result = world.phones[omid].commit_events(insert);
+    world.input(omid, storage_reply(request, result));
+    let (request, attempt) = world.take_event_commit(omid);
+    assert_eq!(attempt.outbox_update[0].id, job);
+    let result = world.phones[omid].commit_events(attempt);
+    world.input(omid, storage_reply(request, result));
+    let reply = loop {
+        world.settle();
+        let (request, transaction) = world.take_event_commit(omid);
+        if transaction.inbox_insert.is_some() {
+            break transaction;
+        }
+        assert!(transaction.snapshot.is_some());
+        let result = world.phones[omid].commit_events(transaction);
+        world.input(omid, storage_reply(request, result));
+    };
+    assert_eq!(
+        reply.inbox_insert.as_ref().unwrap().priority,
+        InboxPriority::Result
+    );
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+    assert!(matches!(
+        world.phones[omid].commit_events(reply),
+        EventStoreResult::Committed
+    ));
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let chat = world.phones[omid]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Started {
+                chat,
+                account: peer,
+            } if *peer == account => Some(*chat),
+            _ => None,
+        })
+        .expect("replayed direct-chat result completes its initialization");
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert!(world.ready(omid, chat));
+    assert!(world.phones[omid].inbox_records.is_empty());
+}
+
+#[test]
+fn the_outbox_checks_server_state_after_an_unreadable_rest_success() {
+    let (mut world, omid, _, _) = pair();
+    let other = world.person("another", MINA_WORDS);
+    let account = world.account(other);
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    let path = "POST /api/v1/chats";
+    world.fail_rest(omid, path, RestFault::Unreadable);
+    world.submit(omid, job, Command::StartChat { account }, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::OutcomeUnknown)
+    );
+    assert!(world.phones[omid].outbox_records.contains_key(&job));
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.advance(2 * SECOND);
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert_eq!(
+        world.phones[omid]
+            .asked_list
+            .iter()
+            .filter(|request| request.as_str() == path)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_outbox_requests_a_folder_id_online_and_keeps_it_through_reopen() {
+    let (mut world, omid, _, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, false);
+    world.settle();
+    let job = id();
+    let draft = id();
+    world.input(
+        omid,
+        Input::Submit {
+            id: job,
+            command: Box::new(Command::Folders {
+                folder_list: vec![
+                    Folder {
+                        id: Ulid::ZERO,
+                        name: None,
+                        chat_list: None,
+                        pin_list: Vec::new(),
+                    },
+                    Folder {
+                        id: draft,
+                        name: Some(Secret("Later".to_string())),
+                        chat_list: Some(vec![chat]),
+                        pin_list: Vec::new(),
+                    },
+                ],
+                default: draft,
+            }),
+            depends_on: Vec::new(),
+            new_ids: vec![draft],
+        },
+    );
+    world.settle();
+    assert_eq!(world.outbox_status(omid, job), Some(&OutboxStatus::Queued));
+    assert_eq!(world.sent_frames(omid, "folder_id"), 0);
+    let omid = world.reopen_with_event_store(omid, true);
+    world.phones[omid]
+        .frame_faults
+        .push(("chat_folders", Fault::Drop));
+    world.settle();
+    assert_eq!(world.sent_frames(omid, "folder_id"), 1);
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(world.sent_frames(omid, "folder_id"), 0);
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert!(world.phones[omid].events.iter().any(|event| matches!(
+        event, Event::Folders { folder_list, default }
+            if *default != draft && folder_list.iter().any(|folder| folder.id == *default
+                && folder.name.as_ref().is_some_and(|name| name.0 == "Later"))
+    )));
+}
+
+#[test]
+fn the_outbox_prompts_for_a_username_password_after_restart_and_after_refusal() {
+    let (mut world, omid, _, _) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    let path = format!("PUT /api/v1/accounts/{}/names", world.account(omid));
+    world.submit(
+        omid,
+        job,
+        Command::SetNames {
+            username: Some("changed".to_string()),
+            display_name: None,
+            password: Some(Secret("ignored".to_string())),
+        },
+        Vec::new(),
+    );
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::NeedsPassword)
+    );
+    assert!(!world.phones[omid].asked_list.contains(&path));
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::NeedsPassword)
+    );
+    assert!(!world.phones[omid].asked_list.contains(&path));
+    world.fail_rest(omid, &path, RestFault::Answer(401, "bad_password"));
+    world.input(
+        omid,
+        Input::OutboxPassword {
+            id: job,
+            password: Secret("wrong".to_string()),
+        },
+    );
+    world.settle();
+    assert!(world.phones[omid].asked_list.contains(&path));
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::NeedsPassword)
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::NeedsPassword)
+    );
+    assert!(!world.phones[omid].asked_list.contains(&path));
+}
+
+#[test]
+fn a_live_state_update_is_saved_before_display_and_survives_offline_reopen() {
+    let (mut world, _, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.phones[mina].stall_event_store = true;
+    let options = ChatOptions {
+        slow_mode: Some(30),
+        ..ChatOptions::default()
+    };
+    let shown = Event::ChatOptions {
+        chat,
+        options: options.clone(),
+    };
+    world.push(
+        mina,
+        ServerFrame::ChatOptions {
+            chat,
+            options: options.clone(),
+        },
+    );
+    world.settle();
+    let (reply, insert) = world.take_event_commit(mina);
+    assert_eq!(
+        insert.inbox_insert.as_ref().unwrap().priority,
+        InboxPriority::Update
+    );
+    assert!(!world.phones[mina].events.contains(&shown));
+    let result = world.phones[mina].commit_events(insert);
+    world.input(mina, storage_reply(reply, result));
+    assert!(world.phones[mina].events.contains(&shown));
+    world.phones[mina].stall_event_store = false;
+    let topic = id();
+    world.push(
+        mina,
+        ServerFrame::Topics {
+            chat,
+            topics: TopicsBody {
+                on: true,
+                topic_list: vec![topic],
+            },
+        },
+    );
+    world.settle();
+    assert!(world.phones[mina].inbox_records.is_empty());
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    assert_eq!(world.phones[mina].connects, 0);
+    assert!(world.phones[mina].events.iter().any(|event| matches!(event,
+        Event::ChatPreviews { chat_list, .. } if chat_list.iter().any(|item|
+            item.chat == chat && item.options.as_ref() == Some(&options)
+                && item.topics_on && item.topic_list == [topic]
+                && item.topic_setting_list.iter().any(|entry|
+                    entry.topic == topic && entry.options == TopicOptionsBody::default()))
+    )));
+}
+
+fn stored_preview(world: &World, phone: usize, chat: Ulid) -> (&ChatItem, &PreviewContent) {
+    world.phones[phone]
+        .events
+        .iter()
+        .find_map(|event| {
+            let Event::ChatPreviews {
+                chat_list,
+                preview_list,
+            } = event
+            else {
+                return None;
+            };
+            let item = chat_list.iter().find(|item| item.chat == chat)?;
+            let preview = preview_list.iter().find(|item| item.chat == chat)?;
+            assert_eq!(item.last_content_seq, Some(preview.seq));
+            Some((item, &preview.content))
+        })
+        .expect("saved chat preview")
+}
+
+#[test]
+fn offline_previews_use_saved_edits_and_fall_back_after_deletion_or_hiding() {
+    let (mut world, omid, mina, chat) = pair();
+    let first = tell(&mut world, omid, chat, "first");
+    let first = world.sent_seq(omid, first).unwrap();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.advance(2 * SECOND);
+    let latest = tell(&mut world, omid, chat, "latest");
+    let seq = world.sent_seq(omid, latest).unwrap();
+    let at = world.now;
+    world.advance(SECOND);
+    world.command(
+        omid,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(seq),
+            text: Secret("edited".to_string()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+    );
+    world.settle();
+
+    let mut mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    let (item, content) = stored_preview(&world, mina, chat);
+    assert_eq!(item.last_at, Some(at));
+    assert!(matches!(content, PreviewContent::Message { message }
+        if message.seq == seq && message.text.as_ref().is_some_and(|text| text.0 == "edited")));
+    assert!(world.texts(mina, chat).is_empty());
+    assert_eq!(world.phones[mina].connects, 0);
+
+    let earlier = world.phones[mina].archive[&(chat, first)].server_saved_at;
+    for hidden in [true, false] {
+        let mut row = MessageFrame::hidden(chat, seq, Some(at));
+        row.hidden = hidden;
+        world.phones[mina].archive.insert((chat, seq), row);
+        mina = world.reopen_with_event_store(mina, false);
+        world.settle();
+        let (item, content) = stored_preview(&world, mina, chat);
+        assert_eq!(item.last_at, earlier);
+        assert!(matches!(content, PreviewContent::Message { message }
+            if message.seq == first && message.text.as_ref().is_some_and(|text| text.0 == "first")));
+    }
+}
+
+#[test]
+fn offline_previews_keep_unreadable_content_and_calls_leave_the_sort_time() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.advance(SECOND);
+    let note = tell(&mut world, omid, chat, "before the call");
+    let seq = world.sent_seq(omid, note).unwrap();
+    let at = world.now;
+    let own = world.self_chat(world.account(mina));
+    world.advance(SECOND);
+    tell(&mut world, mina, own, "newer chat");
+    world.advance(SECOND);
+    let call = start_call(&mut world, omid, mina, chat);
+    let mut end = world.call_event(chat, call, CallEventKind::End, world.device_of(omid), None);
+    end.outcome = Some(keryx_core::protocol::CallOutcome::Missed);
+    world.push(mina, ServerFrame::CallEvent(Box::new(end.clone())));
+    world.settle();
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    let (item, content) = stored_preview(&world, mina, chat);
+    assert_eq!(item.last_at, Some(at));
+    assert!(matches!(content, PreviewContent::Message { message }
+        if message.seq == call && message.call_outcome == end.outcome));
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::ChatPreviews { chat_list, .. } if chat_list.first().is_some_and(|item| item.chat == own)
+    )));
+    assert!(!world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::Message { message } if message.chat == chat
+    )));
+
+    let archive = &mut world.phones[mina];
+    archive.archive.remove(&(chat, call));
+    archive
+        .archive_problems
+        .insert((chat, seq), Problem::BadSignature);
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    let (item, content) = stored_preview(&world, mina, chat);
+    assert_eq!(item.last_at, Some(at));
+    assert_eq!(content, &PreviewContent::Unreadable);
+}
+
+fn group_for_rules(world: &mut World, owner: usize, chat: Ulid) -> Device {
+    let [first, second] = &world.phones[owner].slots;
+    let mut device = Device::import(first.as_deref(), second.as_deref())
+        .unwrap()
+        .device;
+    device.new_chat_key(chat).unwrap();
+    let profile = ChatProfilePlain {
+        name: "rules group".to_string(),
+        ..ChatProfilePlain::default()
+    };
+    let (sealed, signature) = device
+        .seal_chat_profile(chat, None, &serde_json::to_vec(&profile).unwrap())
+        .unwrap();
+    let (key_epoch, key) = device.share_chat_key(chat).unwrap();
+    let index = world.chat_index(chat).unwrap();
+    let group = &mut world.chats[index];
+    group.chat_type = ChatType::Group;
+    group.profile = Some(ChatProfileItem {
+        sealed: Bytes(sealed),
+        signature: Bytes(signature.to_vec()),
+        device: device.record().device,
+        version: 1,
+        key_epoch,
+        key: Bytes(key),
+    });
+    device
+}
+
+#[test]
+fn confirmed_rules_are_saved_with_completion_and_refused_rules_leave_no_marker() {
+    let (mut world, omid, _, chat) = pair();
+    group_for_rules(&mut world, omid, chat);
+    let topic = id();
+    let index = world.chat_index(chat).unwrap();
+    world.chats[index].topics.push(TopicItem {
+        topic,
+        options: TopicOptionsBody::default(),
+        mod_list: Vec::new(),
+        profile: None,
+    });
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    let command = Command::TopicProfile {
+        chat,
+        topic,
+        bio: None,
+        link_list: Vec::new(),
+        rules: Some("Be kind".to_string()),
+    };
+    world.phones[omid]
+        .frame_faults
+        .push(("topic_profile", Fault::Refuse("no_permission")));
+    world.submit(omid, job, command.clone(), Vec::new());
+    world.settle();
+    assert!(world.phones[omid].rules_seen.is_empty());
+    assert!(matches!(
+        world.outbox_status(omid, job),
+        Some(OutboxStatus::Failed { .. })
+    ));
+    let accepted = id();
+    world.submit(omid, accepted, command, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, accepted),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    let omid = world.reopen_with_event_store(omid, false);
+    world.settle();
+    assert_eq!(
+        world.phones[omid].rules_seen,
+        [RulesSeen {
+            chat,
+            topic: Some(topic)
+        }]
+    );
+    assert!(world.phones[omid].outbox_records[&accepted].completed);
+}
+
+#[test]
+fn recovered_rules_require_the_exact_saved_attempt() {
+    for signed_by_this_device in [true, false] {
+        let (mut world, omid, mina, chat) = pair();
+        let signing = group_for_rules(&mut world, omid, chat);
+        let omid = world.reopen_with_event_store(omid, true);
+        world.settle();
+        let job = id();
+        let rules = Some("Be kind".to_string());
+        world.phones[omid]
+            .frame_faults
+            .push(("chat_profile", Fault::Lose));
+        world.submit(
+            omid,
+            job,
+            Command::ChatProfile {
+                chat,
+                name: "rules group".to_string(),
+                bio: None,
+                link_list: Vec::new(),
+                rules: rules.clone(),
+            },
+            Vec::new(),
+        );
+        world.settle();
+        assert!(world.phones[omid].rules_seen.is_empty());
+        if !signed_by_this_device {
+            let [first, second] = &world.phones[mina].slots;
+            let mut other = Device::import(first.as_deref(), second.as_deref())
+                .unwrap()
+                .device;
+            other.set_chat_key(chat, *signing.chat_key(chat).unwrap());
+            let profile = ChatProfilePlain {
+                name: "rules group".to_string(),
+                rules,
+                ..ChatProfilePlain::default()
+            };
+            let (sealed, signature) = other
+                .seal_chat_profile(chat, None, &serde_json::to_vec(&profile).unwrap())
+                .unwrap();
+            let index = world.chat_index(chat).unwrap();
+            let item = world.chats[index].profile.as_mut().unwrap();
+            item.sealed = Bytes(sealed);
+            item.signature = Bytes(signature.to_vec());
+            item.device = other.record().device;
+            item.version += 1;
+        }
+        let omid = world.reopen_with_event_store(omid, true);
+        world.settle();
+        assert_eq!(
+            world.outbox_status(omid, job),
+            Some(&OutboxStatus::Succeeded { seq: None })
+        );
+        let seen = &world.phones[omid].rules_seen;
+        assert_eq!(
+            seen.contains(&RulesSeen { chat, topic: None }),
+            signed_by_this_device
+        );
+        assert_eq!(world.sent_frames(omid, "chat_profile"), 0);
+    }
+}
+
+#[test]
+fn a_topic_visibility_change_resumes_full_archive_sync_after_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let local = tell(&mut world, omid, chat, "previously visible");
+    let seq = world.sent_seq(omid, local).unwrap();
+    let topic = id();
+    world.advance(2 * SECOND);
+    let own = world.self_chat(world.account(mina));
+    tell(&mut world, mina, own, "advance beyond the overlap");
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert!(
+        world.now
+            > world.phones[mina].archive[&(chat, seq)]
+                .server_saved_at
+                .unwrap()
+                + SECOND
+    );
+
+    let index = world.chat_index(chat).unwrap();
+    let hidden = MessageFrame::hidden(
+        chat,
+        seq,
+        world.chats[index].message_list[seq as usize - 1].server_saved_at,
+    );
+    world.chats[index].message_list[seq as usize - 1] = hidden.clone();
+    world.phones[mina].frame_faults.push(("sync", Fault::Drop));
+    world.push(
+        mina,
+        ServerFrame::Topic {
+            chat,
+            item: Box::new(TopicItem {
+                topic,
+                options: TopicOptionsBody {
+                    hidden: true,
+                    ..TopicOptionsBody::default()
+                },
+                mod_list: Vec::new(),
+                profile: None,
+            }),
+        },
+    );
+    world.settle();
+    assert!(world.phones[mina].inbox_records.is_empty());
+    assert!(!world.phones[mina].archive[&(chat, seq)].hidden);
+
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "sync"), 2);
+    assert_eq!(world.phones[mina].archive[&(chat, seq)], hidden);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "sync"), 1);
+}
+
+#[test]
+fn a_live_added_topic_is_refreshed_when_visibility_is_lost_during_disconnection() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let topic = id();
+    world.push(
+        mina,
+        ServerFrame::Topics {
+            chat,
+            topics: TopicsBody {
+                on: true,
+                topic_list: vec![topic],
+            },
+        },
+    );
+    world.settle();
+
+    let local = tell(&mut world, omid, chat, "previously visible");
+    let seq = world.sent_seq(omid, local).unwrap();
+    world.advance(2 * SECOND);
+    let own = world.self_chat(world.account(mina));
+    tell(&mut world, mina, own, "advance beyond the overlap");
+    assert!(!world.phones[mina].archive[&(chat, seq)].hidden);
+    world.offline(mina);
+
+    let index = world.chat_index(chat).unwrap();
+    let row = &mut world.chats[index].message_list[seq as usize - 1];
+    let hidden = MessageFrame::hidden(chat, seq, row.server_saved_at);
+    *row = hidden.clone();
+    let syncs = world.sent_frames(mina, "sync");
+    world.phones[mina].network = true;
+    world.command(mina, Command::NetworkBack);
+    let chat_list = loop {
+        if let Some(ServerFrame::Chats { chat_list, .. }) = world.phones[mina].inbox.front_mut() {
+            break chat_list;
+        }
+        assert!(world.step_one(mina), "expected a sync page");
+    };
+    let item = chat_list.iter_mut().find(|item| item.chat == chat).unwrap();
+    item.chat_type = ChatType::Group;
+    item.topics_on = true;
+    item.topic_list = vec![topic];
+    item.topic_setting_list.clear();
+    world.settle();
+
+    assert_eq!(world.sent_frames(mina, "sync"), syncs + 2);
+    assert_eq!(world.phones[mina].archive[&(chat, seq)], hidden);
+}
+
+#[test]
+fn a_live_send_reply_waits_for_the_inbox_write_before_resolving_its_attempt() {
+    let (mut world, omid, _, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.phones[omid].stall_event_store = true;
+    let local = tell(&mut world, omid, chat, "written once");
+    let seq = world.hub_chat(chat).message_list.len() as u64;
+    assert_eq!(world.sent_seq(omid, local), None);
+    let (reply, insert) = world.take_event_commit(omid);
+    assert_eq!(
+        insert.inbox_insert.as_ref().unwrap().priority,
+        InboxPriority::Result
+    );
+    let result = world.phones[omid].commit_events(insert);
+    world.input(omid, storage_reply(reply, result));
+    world.phones[omid].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.sent_seq(omid, local), Some(seq));
+    assert_eq!(
+        world.phones[omid].archive[&(chat, seq)],
+        world.hub_chat(chat).message_list[seq as usize - 1]
+    );
+    assert!(world.phones[omid].inbox_records.is_empty());
+}
+
+#[test]
+fn a_permanent_unreadable_row_advances_receipt_only_with_its_archived_problem() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.offline(omid);
+    let received = world.sent_frames(mina, "received");
+    world.phones[mina].stall_event_store = true;
+    let seq = world.append(MessageFrame {
+        kind: Some(Kind::Content),
+        content_kind: Some(ContentKind::Text),
+        ..wiped(chat, 0, world.now)
+    });
+    world.settle();
+    let (reply, insert) = world.take_event_commit(mina);
+    let result = world.phones[mina].commit_events(insert);
+    world.input(mina, storage_reply(reply, result));
+    let (reply, complete) = world.take_event_commit(mina);
+    let archive = complete
+        .archive
+        .as_ref()
+        .unwrap_or_else(|| panic!("{complete:?}"));
+    assert_eq!(archive.message_list[0].seq, seq);
+    assert_eq!(
+        archive.message_problem_list,
+        [ArchiveProblem {
+            chat,
+            seq,
+            problem: Some(Problem::Malformed)
+        }]
+    );
+    assert_eq!(world.sent_frames(mina, "received"), received);
+    let result = world.phones[mina].commit_events(complete);
+    world.input(mina, storage_reply(reply, result));
+    world.phones[mina].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "received"), received + 1);
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    world.command(mina, Command::OpenChat { chat });
+    world.settle();
+    assert!(world.phones[mina].events.iter().any(|event| matches!(event,
+        Event::Message { message } if message.chat == chat && message.seq == seq && message.problem == Some(Problem::Malformed)
+    )));
+
+    world.online(mina);
+    world.push(
+        mina,
+        ServerFrame::Message(Box::new(MessageFrame::hidden(chat, seq, Some(world.now)))),
+    );
+    world.settle();
+    assert!(world.phones[mina].archive[&(chat, seq)].hidden);
+    assert!(
+        !world.phones[mina]
+            .archive_problems
+            .contains_key(&(chat, seq))
+    );
+}
+
+#[test]
+fn history_waits_for_key_recovery_and_a_later_sync_clears_a_missing_key() {
+    let (mut world, omid, mina, chat) = pair();
+    let local = tell(&mut world, mina, chat, "history from before the join");
+    let seq = world.sent_seq(mina, local).unwrap();
+    let account = world.account(omid);
+    let second = world.phone(Auth::Token);
+    world.phones[second].client = Client::with_storage(
+        Auth::Token,
+        platform(),
+        StorageScope {
+            hostname: "chat.example".to_string(),
+            account,
+        },
+    );
+    world.input(
+        second,
+        Input::StartStorage {
+            resume: false,
+            token: None,
+        },
+    );
+    world.settle();
+    world.command(
+        second,
+        Command::LogIn {
+            username: "omid".to_string(),
+            password: Secret("a long enough password".to_string()),
+            captcha: None,
+        },
+    );
+    world.settle();
+    assert!(
+        world.phones[second]
+            .events
+            .contains(&Event::NeedWords { restore: true })
+    );
+    let wraps = format!("GET /api/v1/chats/{chat}/wraps");
+    world.fail_rest(second, &wraps, RestFault::Answer(503, "unavailable"));
+    world.restore(second, OMID_WORDS);
+    assert!(!world.phones[second].inbox_records.is_empty());
+    assert!(!world.phones[second].archive.contains_key(&(chat, seq)));
+    assert!(problems(&world, second, chat).is_empty());
+
+    world.fail_rest(second, &wraps, RestFault::Unreadable);
+    world.advance(2 * SECOND);
+    assert_eq!(
+        world.phones[second].archive_problems[&(chat, seq)],
+        Problem::MissingKey
+    );
+    let message = &world.phones[second].archive[&(chat, seq)];
+    let epoch = message.epoch.unwrap();
+    let wrapped = world
+        .hub_chat(chat)
+        .wrap_list
+        .iter()
+        .find(|wrap| wrap.account == account && wrap.epoch == epoch)
+        .unwrap();
+    let [first, second_slot] = &world.phones[second].slots;
+    let mut device = Device::import(first.as_deref(), second_slot.as_deref())
+        .unwrap()
+        .device;
+    // Restore this epoch's key while keeping the snapshot's receive position and problem index.
+    device
+        .unwrap_history(
+            &derive(OMID_WORDS).unwrap(),
+            chat,
+            epoch,
+            &wrapped.wrapped.0,
+        )
+        .unwrap();
+    let snapshot = device.export().unwrap();
+    world.phones[second].slots[usize::from(snapshot.slot)] = Some(snapshot.bytes.to_vec());
+    let second = world.reopen_with_event_store(second, true);
+    world.settle();
+    assert_eq!(world.texts(second, chat), ["history from before the join"]);
+    assert!(
+        !world.phones[second]
+            .archive_problems
+            .contains_key(&(chat, seq))
+    );
 }
 
 #[test]
@@ -4049,6 +6384,7 @@ fn a_refused_sync_after_a_reload_is_reported_and_runs_again_on_the_next_connecti
 
 fn unknown_message(world: &World, chat: Ulid) -> MessageFrame {
     MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -4138,10 +6474,10 @@ fn other_words_for_an_account_that_has_its_keys_are_refused() {
 }
 
 #[test]
-fn a_chat_with_no_group_info_is_not_joined_and_what_waited_fails() {
+fn a_group_chat_with_no_group_info_is_not_joined_and_what_waited_fails() {
     let (mut world, omid, mina, _) = pair();
     let account_list = vec![world.account(omid), world.account(mina)];
-    let empty = world.new_chat(ChatType::Direct, account_list);
+    let empty = world.new_chat(ChatType::Group, account_list);
     world.cut(mina);
     let local = world.say(mina, empty, "lost");
     world.advance(2 * SECOND);
@@ -4180,10 +6516,10 @@ fn a_start_with_no_key_package_for_the_other_person_fails_and_can_be_tried_again
     assert_eq!(world.errors(omid), vec!["no_key_packages"]);
     let chat = world.direct_chat(world.account(omid), account).unwrap();
     assert!(!world.ready(omid, chat));
-    // Mina's next connection tops her packages up, and starting again works.
+    // Mina's next connection tops her packages up. Opening the existing chat initializes it.
     world.cut(mina);
     world.advance(2 * SECOND);
-    world.command(omid, Command::StartChat { account });
+    world.command(omid, Command::OpenChat { chat });
     world.settle();
     assert!(world.ready(omid, chat), "{:?}", world.errors(omid));
     assert!(world.ready(mina, chat), "{:?}", world.errors(mina));
@@ -4632,8 +6968,7 @@ fn a_restore_whose_wraps_are_refused_or_unreadable_shows_what_waited_and_lets_th
         world.restore(second, OMID_WORDS);
         assert!(world.ready(second, chat), "{:?}", world.errors(second));
         assert_eq!(world.errors(second).len(), 1, "{:?}", world.errors(second));
-        // The key from before this device joined never came, so the preview shows with no text,
-        // and so does the same message again, fetched from the account's seen position.
+        // The key from before this device joined never came, so the saved history has no text.
         let mut shown = Vec::new();
         for event in &world.phones[second].events {
             if let Event::Message { message } = event
@@ -4642,7 +6977,7 @@ fn a_restore_whose_wraps_are_refused_or_unreadable_shows_what_waited_and_lets_th
                 shown.push(message.text.is_some());
             }
         }
-        assert_eq!(shown, vec![false, false]);
+        assert_eq!(shown, vec![false]);
         // Nothing else is waiting on the words: a later chat is not restored with them.
         assert_eq!(
             world.asked(second, &format!("GET /api/v1/chats/{chat}/wraps")),
@@ -4972,6 +7307,7 @@ fn a_welcome_from_someone_whose_master_key_changed_is_refused() {
     world.push(
         mina,
         ServerFrame::Welcome {
+            id: Ulid::new().unwrap(),
             chat: other,
             body: Bytes(commit.welcome.unwrap()),
         },
@@ -5018,6 +7354,7 @@ fn an_unencrypted_message_shows_as_such_and_one_with_no_device_is_malformed() {
         .unwrap()
         .device;
     let mut message = MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -5098,6 +7435,7 @@ fn a_device_removed_by_a_commit_keeps_what_it_could_read_stops_and_rejoins_on_re
     let join_info = format!("GET /api/v1/chats/{chat}/group_info");
     let asked = world.asked(mina, &join_info);
     world.append(MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat,
@@ -5139,8 +7477,11 @@ fn messages_from_this_account_are_marked_as_its_own_after_a_reload() {
     let (mut world, omid, mina, chat) = pair();
     tell(&mut world, omid, chat, "from omid");
     tell(&mut world, mina, chat, "from mina");
-    // Omid never sent a seen, so after the list's preview a reload fetches both, his own included.
     let omid = world.reload(omid);
+    world.settle();
+    assert_eq!(world.texts(omid, chat), vec!["from mina"]);
+    world.phones[omid].events.clear();
+    world.command(omid, Command::OpenChat { chat });
     world.settle();
     let mut shown = Vec::new();
     for event in &world.phones[omid].events {
@@ -5153,7 +7494,6 @@ fn messages_from_this_account_are_marked_as_its_own_after_a_reload() {
     assert_eq!(
         shown,
         vec![
-            ("from mina".to_string(), false),
             ("from omid".to_string(), true),
             ("from mina".to_string(), false)
         ]
@@ -5235,6 +7575,932 @@ fn downloaded(world: &World, p: usize, handle: u64) -> bool {
     world.phones[p]
         .events
         .contains(&Event::Downloaded { handle })
+}
+
+fn source(
+    world: &mut World,
+    p: usize,
+    name: &str,
+    kind: ContentKind,
+    size: u64,
+) -> AttachmentSource {
+    let byte = name.as_bytes()[0];
+    world.phones[p].file_disk.sources.insert(
+        name.to_string(),
+        SourceFile {
+            size,
+            byte,
+            denied: false,
+        },
+    );
+    AttachmentSource {
+        source: Secret(name.to_string()),
+        spec: spec(0, kind, size),
+    }
+}
+
+fn attachment_send(chat: Ulid, files: Vec<AttachmentSource>, batch: Option<Ulid>) -> Command {
+    Command::SendAttachments {
+        chat,
+        files,
+        text: None,
+        topic: None,
+        thread: None,
+        reply: None,
+        batch,
+    }
+}
+
+fn succeeded_seq(world: &World, p: usize, job: Ulid) -> u64 {
+    let Some(OutboxStatus::Succeeded { seq: Some(seq) }) = world.outbox_status(p, job) else {
+        panic!("send did not succeed: {:?}", world.outbox_status(p, job));
+    };
+    *seq
+}
+
+fn upload_id(world: &World, p: usize, action: Ulid) -> Ulid {
+    world.phones[p]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::FileJob {
+                job,
+                action: Some(id),
+                ..
+            } if *id == action => Some(*job),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn stage_job(world: &World, p: usize, name: &str) -> Option<Ulid> {
+    world.phones[p]
+        .archive_work
+        .iter()
+        .find_map(|work| match work {
+            Output::FileStore { request, .. } => match request.as_ref() {
+                FileStoreRequest::Stage { job, source, .. } if source.0 == name => Some(*job),
+                _ => None,
+            },
+            _ => None,
+        })
+}
+
+#[test]
+fn a_durable_upload_stages_after_its_intent_and_before_its_reply_dependency() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.offline(omid);
+    let (parent, action) = (id(), id());
+    world.submit(omid, parent, queued_text(chat, "parent", None), Vec::new());
+    world.settle();
+    let picked = source(&mut world, omid, "picked", ContentKind::File, 11);
+    world.phones[omid].stall_event_store = true;
+    world.submit(
+        omid,
+        action,
+        Command::SendAttachments {
+            chat,
+            files: vec![picked],
+            text: None,
+            topic: None,
+            thread: None,
+            reply: Some(Pointer::Queued(parent)),
+            batch: None,
+        },
+        vec![parent],
+    );
+    assert!(stage_job(&world, omid, "picked").is_none());
+    let (request, insert) = world.take_event_commit(omid);
+    assert_eq!(insert.outbox_insert.as_ref().unwrap().id, action);
+    let result = world.phones[omid].commit_events(insert);
+    world.input(omid, storage_reply(request, result));
+    let staged = stage_job(&world, omid, "picked").expect("staging before the reply target exists");
+    world.phones[omid].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.phones[omid].file_disk.staged[&staged], vec![b'p'; 11]);
+    assert!(world.files.is_empty());
+    world.phones[omid].file_disk.sources.clear();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let parent_seq = succeeded_seq(&world, omid, parent);
+    let seq = succeeded_seq(&world, omid, action);
+    assert_eq!(seq, parent_seq + 1);
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::Message { message }
+            if message.seq == seq && message.reply == Some(parent_seq)
+    )));
+    assert!(!world.phones[omid].file_disk.staged.contains_key(&staged));
+    assert!(world.phones[omid].file_disk.source_reads.is_empty());
+    assert_eq!(world.phones[omid].file_disk.stage_list, [staged]);
+}
+
+#[test]
+fn a_durable_upload_checks_server_progress_and_resolves_a_lost_final_send_without_the_source() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let picked = source(
+        &mut world,
+        omid,
+        "picked",
+        ContentKind::File,
+        file::CHUNK + 17,
+    );
+    let (action, text) = (id(), id());
+    world.fail_rest(omid, "PUT /api/v1/files/*", RestFault::Lose);
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![picked], None),
+        Vec::new(),
+    );
+    world.settle();
+    let file = world.files[0].id;
+    assert_eq!(world.files[0].held.len(), 1);
+    world.submit(
+        omid,
+        text,
+        queued_text(chat, "through first", None),
+        Vec::new(),
+    );
+    world.settle();
+    let text_seq = succeeded_seq(&world, omid, text);
+    assert!(matches!(
+        world.outbox_status(omid, action),
+        Some(OutboxStatus::Retrying { .. })
+    ));
+    let omid = world.reopen_with_event_store(omid, true);
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    world.settle();
+    world.advance(120 * SECOND);
+    assert_eq!(
+        world.outbox_status(omid, action),
+        Some(&OutboxStatus::Attempting)
+    );
+    let asked = &world.phones[omid].asked_list;
+    assert!(asked.contains(&format!("GET /api/v1/files/{file}")));
+    assert!(!asked.contains(&format!("PUT /api/v1/files/{file}/chunks/0")));
+    assert_eq!(world.files.len(), 1);
+    let received = shown_files(&world, mina, chat);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[&(text_seq + 1)].1[0].id, file);
+
+    world.phones[omid].file_disk.sources.clear();
+    world.phones[omid].file_disk.staged.clear();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(succeeded_seq(&world, omid, action), text_seq + 1);
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert!(
+        world.phones[omid]
+            .asked_list
+            .iter()
+            .all(|path| !path.contains("/files"))
+    );
+}
+
+#[test]
+fn a_durable_upload_rekeys_an_expired_upload_and_checks_the_original_at_the_copy_boundary() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let copied = source(
+        &mut world,
+        omid,
+        "copied",
+        ContentKind::File,
+        file::CHUNK + 4,
+    );
+    let big = source(&mut world, omid, "big", ContentKind::File, 50 << 20);
+    let (small_action, large_action) = (id(), id());
+    world.fail_rest(omid, "PUT /api/v1/files/*", RestFault::Lose);
+    world.submit(
+        omid,
+        small_action,
+        attachment_send(chat, vec![copied], None),
+        Vec::new(),
+    );
+    world.settle();
+    let expired = world.files[0].held[0].clone();
+    world.files[0].removed = true;
+    world.advance(120 * SECOND);
+    let seq = succeeded_seq(&world, omid, small_action);
+    let shown = shown_files(&world, mina, chat);
+    let sent = &shown[&seq].1[0];
+    assert_eq!(world.files.len(), 2);
+    assert_eq!(world.files[1].id, sent.id);
+    assert_ne!(world.files[1].held[0], expired);
+    assert!(file::open_chunk(&sent.key.0, 0, false, &expired).is_err());
+    assert_eq!(
+        file::open_chunk(&sent.key.0, 0, false, &world.files[1].held[0])
+            .unwrap()
+            .as_slice(),
+        vec![b'c'; file::CHUNK as usize]
+    );
+
+    world.submit(
+        omid,
+        large_action,
+        attachment_send(chat, vec![big], None),
+        Vec::new(),
+    );
+    let create = format!("POST /api/v1/chats/{chat}/files");
+    while !world.phones[omid]
+        .requests
+        .iter()
+        .any(|(_, method, path, _)| format!("{method} {path}") == create)
+    {
+        assert!(
+            world.step_one(omid),
+            "large source should be verified before creating an upload"
+        );
+    }
+    let disk = &mut world.phones[omid].file_disk;
+    assert_eq!(disk.stage_list.len(), 1);
+    assert_eq!(disk.source_reads.len(), 50);
+    disk.sources.get_mut("big").unwrap().byte = 0;
+    world.settle();
+    assert_eq!(world.files[2].held.len(), 0);
+    assert_eq!(
+        world.outbox_status(omid, large_action),
+        Some(&OutboxStatus::AttachmentPaused {
+            code: "source_changed".to_string()
+        })
+    );
+    world.phones[omid]
+        .file_disk
+        .sources
+        .get_mut("big")
+        .unwrap()
+        .denied = true;
+    world.input(omid, Input::RetryFile { job: large_action });
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, large_action),
+        Some(&OutboxStatus::AttachmentPaused {
+            code: "permission_denied".to_string()
+        })
+    );
+    assert_eq!(world.files[2].held.len(), 0);
+}
+
+#[test]
+fn an_offline_large_upload_preserves_its_source_digests_across_restart_and_retry() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.offline(omid);
+    let picked = source(&mut world, omid, "original", ContentKind::File, 50 << 20);
+    let action = id();
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![picked], None),
+        Vec::new(),
+    );
+    world.settle();
+    let disk = &mut world.phones[omid].file_disk;
+    assert!(disk.stage_list.is_empty());
+    assert_eq!(disk.source_reads.len(), 50);
+    assert!(world.files.is_empty());
+    let mut changed = disk.sources.remove("original").unwrap();
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, action),
+        Some(&OutboxStatus::AttachmentPaused {
+            code: "source_missing".to_string()
+        })
+    );
+    changed.byte = 0;
+    world.phones[omid]
+        .file_disk
+        .sources
+        .insert("original".to_string(), changed);
+    world.input(omid, Input::RetryFile { job: action });
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, action),
+        Some(&OutboxStatus::AttachmentPaused {
+            code: "source_changed".to_string()
+        })
+    );
+    assert!(world.files.iter().all(|file| file.held.is_empty()));
+    assert!(shown_files(&world, mina, chat).is_empty());
+}
+
+#[test]
+fn a_failed_durable_upload_blocks_its_batch_and_discard_keeps_a_receipt() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let first = source(&mut world, omid, "first", ContentKind::File, 21);
+    let next = source(&mut world, omid, "next", ContentKind::File, 21);
+    let other = source(&mut world, omid, "other", ContentKind::File, 21);
+    let (batch, first_id, next_id, other_id, reply_id) = (id(), id(), id(), id(), id());
+    let command = attachment_send(chat, vec![first], Some(batch));
+    world.fail_rest(
+        omid,
+        "PUT /api/v1/files/*",
+        RestFault::Answer(403, "no_permission"),
+    );
+    world.submit(omid, first_id, command.clone(), Vec::new());
+    world.submit(
+        omid,
+        next_id,
+        attachment_send(chat, vec![next], Some(batch)),
+        Vec::new(),
+    );
+    world.submit(
+        omid,
+        other_id,
+        attachment_send(chat, vec![other], None),
+        Vec::new(),
+    );
+    world.submit(
+        omid,
+        reply_id,
+        queued_text(chat, "dependent", Some(Pointer::Queued(first_id))),
+        vec![first_id],
+    );
+    world.settle();
+    let staged = upload_id(&world, omid, first_id);
+    assert!(world.phones[omid].file_disk.staged.contains_key(&staged));
+    assert_eq!(
+        world.outbox_status(omid, first_id),
+        Some(&OutboxStatus::AttachmentPaused {
+            code: "no_permission".to_string()
+        })
+    );
+    assert_eq!(
+        world.outbox_status(omid, next_id),
+        Some(&OutboxStatus::Queued)
+    );
+    assert_eq!(
+        world.outbox_status(omid, reply_id),
+        Some(&OutboxStatus::Queued)
+    );
+    let other_seq = succeeded_seq(&world, omid, other_id);
+    assert_eq!(shown_files(&world, mina, chat).len(), 1);
+    world.input(omid, Input::DiscardUpload { id: first_id });
+    world.settle();
+    assert!(!world.phones[omid].file_disk.staged.contains_key(&staged));
+    assert_eq!(succeeded_seq(&world, omid, next_id), other_seq + 1);
+    assert!(matches!(
+        world.outbox_status(omid, reply_id),
+        Some(OutboxStatus::Failed { .. })
+    ));
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.submit(omid, first_id, command, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, first_id),
+        Some(&OutboxStatus::Discarded)
+    );
+    assert_eq!(world.sent_frames(omid, "send"), 0);
+    assert!(world.phones[omid].outbox_records[&first_id].completed);
+}
+
+#[test]
+fn a_durable_album_sends_only_after_every_file_is_ready() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let first = source(&mut world, omid, "first", ContentKind::Image, 17);
+    let second = source(&mut world, omid, "second", ContentKind::Video, 19);
+    let action = id();
+    world.fail_rest(
+        omid,
+        "PUT /api/v1/files/*",
+        RestFault::Answer(403, "no_permission"),
+    );
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![first, second], None),
+        Vec::new(),
+    );
+    world.settle();
+    assert!(shown_files(&world, mina, chat).is_empty());
+    assert!(matches!(
+        world.outbox_status(omid, action),
+        Some(OutboxStatus::AttachmentPaused { .. })
+    ));
+    world.input(omid, Input::RetryFile { job: action });
+    world.settle();
+    let seq = succeeded_seq(&world, omid, action);
+    let all = shown_files(&world, mina, chat);
+    assert_eq!(all.len(), 1);
+    let files = &all[&seq].1;
+    assert_eq!(
+        files.iter().map(|file| file.kind).collect::<Vec<_>>(),
+        [ContentKind::Image, ContentKind::Video]
+    );
+    assert_eq!(world.files.len(), 2);
+    assert_eq!(world.files.iter().filter(|file| file.used).count(), 2);
+}
+
+fn send_for_download(
+    world: &mut World,
+    sender: usize,
+    receiver: usize,
+    chat: Ulid,
+    name: &str,
+    size: u64,
+) -> Attachment {
+    let action = id();
+    let picked = source(world, sender, name, ContentKind::File, size);
+    world.submit(
+        sender,
+        action,
+        attachment_send(chat, vec![picked], None),
+        Vec::new(),
+    );
+    world.settle();
+    let seq = succeeded_seq(world, sender, action);
+    Attachment {
+        chat,
+        seq,
+        file: shown_files(world, receiver, chat)[&seq].1[0].id,
+    }
+}
+
+fn file_state(world: &World, p: usize, attachment: Attachment) -> (Ulid, u64, &TransferStatus) {
+    world.phones[p]
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::FileJob {
+                job,
+                attachment: Some(key),
+                done,
+                status,
+                ..
+            } if *key == attachment => Some((*job, *done, status)),
+            _ => None,
+        })
+        .expect("file job event")
+}
+
+fn queued_chunks(world: &World, p: usize, attachment: Attachment) -> Vec<u64> {
+    let prefix = format!("/api/v1/files/{}/chunks/", attachment.file);
+    world.phones[p]
+        .gets
+        .iter()
+        .filter_map(|(_, path)| path.strip_prefix(&prefix).map(|n| n.parse().unwrap()))
+        .collect()
+}
+
+#[test]
+fn durable_downloads_obey_all_limits_and_restore_out_of_order_chunks() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let parallel_boundary = 10 << 20;
+    let boundary = send_for_download(&mut world, omid, mina, chat, "boundary", parallel_boundary);
+    let big = send_for_download(&mut world, omid, mina, chat, "big", parallel_boundary + 1);
+    let huge = send_for_download(&mut world, omid, mina, chat, "huge", parallel_boundary + 2);
+    let small = send_for_download(&mut world, omid, mina, chat, "small", 5);
+    assert!(
+        world.phones[mina].download_records.is_empty(),
+        "receive schedules bytes only on request"
+    );
+    world.phones[mina].stall_gets = true;
+    let attachments = [boundary, big, huge, small];
+    for attachment in attachments {
+        world.input(mina, Input::DownloadAttachment { attachment });
+        world.settle();
+    }
+    assert_eq!(world.phones[mina].gets.len(), 6);
+    assert_eq!(queued_chunks(&world, mina, boundary), [0]);
+    assert_eq!(queued_chunks(&world, mina, big), [0, 1, 2]);
+    assert_eq!(queued_chunks(&world, mina, huge), [0, 1]);
+    assert_eq!(file_state(&world, mina, small).2, &TransferStatus::Queued);
+    let (job, _, _) = file_state(&world, mina, big);
+    world.input(mina, Input::DownloadAttachment { attachment: big });
+    world.settle();
+    assert_eq!(file_state(&world, mina, big).0, job);
+    assert_eq!(world.phones[mina].download_records.len(), 4);
+
+    let chunk_two = format!("/api/v1/files/{}/chunks/2", big.file);
+    let index = world.phones[mina]
+        .gets
+        .iter()
+        .position(|(_, path)| *path == chunk_two)
+        .unwrap();
+    world.fetch_at(mina, index);
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, big),
+        (job, 1, &TransferStatus::Active)
+    );
+    assert!(world.phones[mina].file_disk.partial[&job].contains_key(&(2 * file::CHUNK)));
+    assert_eq!(world.phones[mina].gets.len(), 6);
+
+    let mina = world.reopen_with_event_store(mina, true);
+    world.phones[mina].stall_gets = true;
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, big),
+        (job, 1, &TransferStatus::Active)
+    );
+    assert_eq!(queued_chunks(&world, mina, big), [0, 1, 3]);
+    assert_eq!(world.phones[mina].gets.len(), 6);
+    world.phones[mina].stall_gets = false;
+    world.settle();
+    for (attachment, (byte, size)) in attachments.into_iter().zip([
+        (b'b', parallel_boundary),
+        (b'b', parallel_boundary + 1),
+        (b'h', parallel_boundary + 2),
+        (b's', 5),
+    ]) {
+        let (job, done, status) = file_state(&world, mina, attachment);
+        assert_eq!(done, file::chunks_for(size));
+        assert_eq!(status, &TransferStatus::Available);
+        let bytes = &world.phones[mina].file_disk.finished[&job];
+        assert_eq!(bytes.len() as u64, size);
+        assert!(bytes.iter().all(|value| *value == byte));
+    }
+    assert!(
+        !world.phones[mina]
+            .asked_list
+            .contains(&format!("GET {chunk_two}"))
+    );
+}
+
+#[test]
+fn a_durable_download_retries_a_full_disk_and_repeats_finalization_after_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let attachment = send_for_download(&mut world, omid, mina, chat, "file", file::CHUNK + 7);
+    world.phones[mina].stall_gets = true;
+    world.input(mina, Input::DownloadAttachment { attachment });
+    world.settle();
+    world.fetch_at(mina, 0);
+    world.settle();
+    let (job, _, _) = file_state(&world, mina, attachment);
+    world.phones[mina].file_disk.fail_write = Some(StorageError::Full);
+    world.fetch_at(mina, 0);
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, attachment),
+        (
+            job,
+            1,
+            &TransferStatus::Paused {
+                error: StorageError::Full
+            }
+        )
+    );
+    world.advance(120 * SECOND);
+    assert!(world.phones[mina].gets.is_empty());
+    world.input(mina, Input::RetryFile { job });
+    world.settle();
+    assert_eq!(queued_chunks(&world, mina, attachment), [1]);
+    world.fetch_at(mina, 0);
+
+    let index = loop {
+        if let Some(index) = world.phones[mina].archive_work.iter().position(|work| matches!(
+            work, Output::FileStore { request, .. } if matches!(**request, FileStoreRequest::Finalize { .. })
+        )) {
+            break index;
+        }
+        assert!(
+            world.step_one(mina),
+            "download should ask the platform to finalize"
+        );
+    };
+    let work = world.phones[mina].archive_work.remove(index).unwrap();
+    world.phones[mina].archive_do(work);
+    assert_eq!(
+        file_state(&world, mina, attachment),
+        (job, 2, &TransferStatus::Active)
+    );
+    assert!(world.phones[mina].file_disk.finished.contains_key(&job));
+
+    let mina = world.reopen_with_event_store(mina, true);
+    let index = loop {
+        if let Some(index) = world.phones[mina].archive_work.iter().position(|work| matches!(
+            work, Output::FileStore { request, .. } if matches!(**request, FileStoreRequest::Finalize { .. })
+        )) {
+            break index;
+        }
+        assert!(
+            world.step_one(mina),
+            "restart should repeat the finalization"
+        );
+    };
+    let work = world.phones[mina].archive_work.remove(index).unwrap();
+    let input = world.phones[mina].archive_do(work);
+    world.phones[mina].stall_event_store = true;
+    world.input(mina, input);
+    assert_eq!(
+        file_state(&world, mina, attachment),
+        (job, 2, &TransferStatus::Active)
+    );
+    world.phones[mina].stall_event_store = false;
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, attachment),
+        (job, 2, &TransferStatus::Available)
+    );
+    assert!(
+        world.phones[mina]
+            .asked_list
+            .iter()
+            .all(|path| !path.contains("/chunks/"))
+    );
+}
+
+#[test]
+fn hiding_an_archived_album_removes_finished_and_partial_files_across_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let image = source(&mut world, omid, "image", ContentKind::Image, 19);
+    let video = source(
+        &mut world,
+        omid,
+        "video",
+        ContentKind::Video,
+        file::CHUNK + 5,
+    );
+    let action = id();
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![image, video], None),
+        Vec::new(),
+    );
+    world.settle();
+    let seq = succeeded_seq(&world, omid, action);
+    let shown = shown_files(&world, mina, chat);
+    let attachments: Vec<_> = shown[&seq]
+        .1
+        .iter()
+        .map(|file| Attachment {
+            chat,
+            seq,
+            file: file.id,
+        })
+        .collect();
+    let [finished, partial] = attachments[..] else {
+        panic!("album")
+    };
+    world.input(
+        mina,
+        Input::DownloadAttachment {
+            attachment: finished,
+        },
+    );
+    world.settle();
+    let (finished_job, _, _) = file_state(&world, mina, finished);
+    assert!(
+        world.phones[mina]
+            .file_disk
+            .finished
+            .contains_key(&finished_job)
+    );
+    world.phones[mina].stall_gets = true;
+    world.input(
+        mina,
+        Input::DownloadAttachment {
+            attachment: partial,
+        },
+    );
+    world.settle();
+    world.fetch_at(mina, 0);
+    world.settle();
+    let (partial_job, _, _) = file_state(&world, mina, partial);
+    assert_eq!(queued_chunks(&world, mina, partial), [1]);
+    assert!(
+        world.phones[mina]
+            .file_disk
+            .partial
+            .contains_key(&partial_job)
+    );
+
+    let index = world.chat_index(chat).unwrap();
+    let row = &mut world.chats[index].message_list[seq as usize - 1];
+    let hidden = MessageFrame::hidden(chat, seq, row.server_saved_at);
+    *row = hidden.clone();
+    world.phones[mina].file_disk.fail_remove = Some(StorageError::PermissionDenied);
+    world.push(mina, ServerFrame::Message(Box::new(hidden)));
+    world.settle();
+    assert!(world.phones[mina].archive[&(chat, seq)].hidden);
+    assert_eq!(
+        file_state(&world, mina, partial).2,
+        &TransferStatus::Removed
+    );
+    assert_eq!(
+        file_state(&world, mina, finished).2,
+        &TransferStatus::Removed
+    );
+    assert!(
+        world.phones[mina]
+            .file_disk
+            .partial
+            .contains_key(&partial_job)
+    );
+    assert!(
+        world.phones[mina]
+            .file_disk
+            .finished
+            .contains_key(&finished_job)
+    );
+    world.fetch_at(mina, 0);
+    world.settle();
+    assert_eq!(world.phones[mina].file_disk.partial[&partial_job].len(), 1);
+
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    assert!(world.phones[mina].download_records.is_empty());
+    assert!(world.phones[mina].file_disk.partial.is_empty());
+    assert!(world.phones[mina].file_disk.finished.is_empty());
+    world.input(
+        mina,
+        Input::DownloadAttachment {
+            attachment: finished,
+        },
+    );
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, finished),
+        (
+            Ulid::ZERO,
+            0,
+            &TransferStatus::Failed {
+                code: "no_such_file".to_string()
+            }
+        )
+    );
+    assert!(world.phones[mina].gets.is_empty());
+}
+
+#[test]
+fn a_signed_album_edit_removes_only_dropped_files_and_a_delete_removes_the_rest() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let image = source(&mut world, omid, "image", ContentKind::Image, 19);
+    let video = source(&mut world, omid, "video", ContentKind::Video, 20);
+    let album = id();
+    world.submit(
+        omid,
+        album,
+        attachment_send(chat, vec![image, video], None),
+        Vec::new(),
+    );
+    world.settle();
+    let seq = succeeded_seq(&world, omid, album);
+    let shown = shown_files(&world, mina, chat);
+    let [kept, dropped] = shown[&seq].1.as_slice() else {
+        panic!("album")
+    };
+    let keep = Attachment {
+        chat,
+        seq,
+        file: kept.id,
+    };
+    let removed = Attachment {
+        chat,
+        seq,
+        file: dropped.id,
+    };
+    for attachment in [keep, removed] {
+        world.input(mina, Input::DownloadAttachment { attachment });
+    }
+    world.settle();
+    let (keep_job, _, state) = file_state(&world, mina, keep);
+    assert_eq!(state, &TransferStatus::Available);
+    let (drop_job, _, state) = file_state(&world, mina, removed);
+    assert_eq!(state, &TransferStatus::Available);
+    let edit = id();
+    world.submit(
+        omid,
+        edit,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(seq),
+            text: Secret("one file left".to_string()),
+            files: vec![kept.clone()],
+            remove: vec![dropped.id],
+        },
+        Vec::new(),
+    );
+    world.settle();
+    assert!(succeeded_seq(&world, omid, edit) > seq);
+    assert_eq!(
+        file_state(&world, mina, removed).2,
+        &TransferStatus::Removed
+    );
+    assert!(
+        !world.phones[mina]
+            .file_disk
+            .finished
+            .contains_key(&drop_job)
+    );
+    assert!(
+        world.phones[mina]
+            .file_disk
+            .finished
+            .contains_key(&keep_job)
+    );
+    world.input(
+        mina,
+        Input::DownloadAttachment {
+            attachment: removed,
+        },
+    );
+    world.input(mina, Input::DownloadAttachment { attachment: keep });
+    world.settle();
+    assert_eq!(
+        file_state(&world, mina, keep),
+        (keep_job, 1, &TransferStatus::Available)
+    );
+    assert_eq!(file_state(&world, mina, removed).0, Ulid::ZERO);
+    let delete = id();
+    world.submit(
+        omid,
+        delete,
+        Command::Delete {
+            chat,
+            target: Pointer::Seq(seq),
+            remove: vec![kept.id],
+        },
+        Vec::new(),
+    );
+    world.settle();
+    assert!(succeeded_seq(&world, omid, delete) > seq);
+    assert_eq!(file_state(&world, mina, keep).2, &TransferStatus::Removed);
+    assert!(world.phones[mina].download_records.is_empty());
+    assert!(world.phones[mina].file_disk.finished.is_empty());
+}
+
+#[test]
+fn ending_a_device_drains_pending_file_writes_then_clears_bytes_before_events() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let attachment = send_for_download(&mut world, omid, mina, chat, "file", 19);
+    world.phones[mina].stall_gets = true;
+    world.input(mina, Input::DownloadAttachment { attachment });
+    world.settle();
+    let (job, _, _) = file_state(&world, mina, attachment);
+    world.fetch_at(mina, 0);
+    let work = world.phones[mina]
+        .archive_work
+        .pop_front()
+        .expect("pending chunk write");
+    assert!(matches!(
+        &work, Output::FileStore { request, .. } if matches!(**request, FileStoreRequest::Write { .. })
+    ));
+    world.phones[mina].up = false;
+    world.input(
+        mina,
+        Input::Closed {
+            code: 4403,
+            reason: "device_ended".to_string(),
+        },
+    );
+    world.settle();
+    assert!(!world.phones[mina].wiped);
+    assert!(world.phones[mina].download_records.contains_key(&job));
+    assert!(world.phones[mina].archive_work.is_empty());
+    let written = world.phones[mina].archive_do(work);
+    assert!(world.phones[mina].file_disk.partial.contains_key(&job));
+    world.input(mina, written);
+    let clear = world.phones[mina]
+        .archive_work
+        .pop_front()
+        .expect("clear files");
+    assert!(matches!(
+        &clear, Output::FileStore { request, .. } if matches!(**request, FileStoreRequest::Clear)
+    ));
+    assert!(!world.phones[mina].wiped);
+    assert!(world.phones[mina].archive_work.is_empty());
+    let cleared = world.phones[mina].archive_do(clear);
+    assert!(world.phones[mina].file_disk.partial.is_empty());
+    world.input(mina, cleared);
+    assert!(matches!(
+        world.phones[mina].archive_work.front(),
+        Some(Output::EventStore { request, .. }) if matches!(**request, EventStoreRequest::Clear)
+    ));
+    world.settle();
+    assert!(world.phones[mina].wiped);
+    assert!(world.phones[mina].download_records.is_empty());
+    assert!(world.phones[mina].archive.is_empty());
 }
 
 #[test]
@@ -5626,16 +8892,20 @@ fn a_message_holds_one_file_or_a_bundle_and_a_client_with_no_device_sends_none()
     let image = |handle| spec(handle, ContentKind::Image, 1);
     let mut mp3 = spec(2, ContentKind::Music, 1);
     mp3.mime = file::MUSIC_TYPE.to_string();
-    for files in [
-        Vec::new(),
-        vec![spec(1, ContentKind::Reaction, 1)],
-        vec![image(1), spec(2, ContentKind::Doc, 1)],
-        (0..21).map(image).collect(),
+    let bad_shape = "A message holds one file, or up to 20 images and videos";
+    for (files, expected) in [
+        (Vec::new(), bad_shape),
+        (vec![spec(1, ContentKind::Reaction, 1)], bad_shape),
+        (vec![image(1), spec(2, ContentKind::Doc, 1)], bad_shape),
+        ((0..21).map(image).collect(), bad_shape),
         // Music is an MP3 only, and never in a bundle.
-        vec![spec(1, ContentKind::Music, 1)],
-        vec![image(1), mp3],
+        (
+            vec![spec(1, ContentKind::Music, 1)],
+            "Music is an MP3 only, of type audio/mpeg",
+        ),
+        (vec![image(1), mp3], bad_shape),
     ] {
-        let before = world.errors(omid).len();
+        let before = world.phones[omid].events.len();
         world.command(
             omid,
             Command::SendFiles {
@@ -5647,7 +8917,10 @@ fn a_message_holds_one_file_or_a_bundle_and_a_client_with_no_device_sends_none()
                 text: None,
             },
         );
-        assert_eq!(world.errors(omid)[before..], ["bad_files".to_string()]);
+        assert!(matches!(
+            &world.phones[omid].events[before..],
+            [Event::Error { code, message }] if code == "bad_files" && message == expected
+        ));
     }
     world.settle();
     assert_eq!(
@@ -5944,6 +9217,7 @@ fn a_call_rings_is_declined_joined_written_in_and_replayed() {
     );
     let event = relay_text(&mut world, omid, &[omid, mina]);
     world.input(mina, Input::CallEvent { event });
+    world.settle();
     let mina_saw = call_events(&world, mina);
     // The decline went to her other devices, not back to the one that sent it.
     assert_eq!(mina_saw.len(), 1);

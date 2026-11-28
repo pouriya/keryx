@@ -332,6 +332,9 @@ impl App {
         let mut todo: std::collections::VecDeque<Output> = outputs.into();
         while let Some(output) = todo.pop_front() {
             let input = match output {
+                Output::EventStore { .. } | Output::FileStore { .. } => {
+                    unreachable!("the driver uses legacy storage")
+                }
                 Output::Send { text } => {
                     if let Some(socket) = self.socket.as_mut() {
                         let _ = socket.send(Message::text(text.0.clone()));

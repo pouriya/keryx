@@ -120,6 +120,16 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 
 ## Identity and connection
 
+**First startup, chosen by the author.** The creator's core provisions an MLS device for the
+agent before it connects, so other devices can start a direct chat and add it to groups and
+channels. First startup opens the encrypted bootstrap with the configured words and saves the
+device through the durable event store. The agent can then log in as that device and recover
+Welcomes and messages. The snapshot is saved in `agent.db` on the configured persistent volume.
+Only after that save does core prove the device in a new login, which retires the bootstrap and
+its last-resort package. Messages received during first-start catch-up use the normal wake rules,
+chosen by the author, so earlier requests can run. The handoff still uses the token and words from the owner's app. Token
+renewal keeps the existing flow for ending the old device and restoring history.
+
 - **The URL, token and words sit in `agent.toml`, chosen by the author**, since nobody is there to type
   them. Whoever can read that file holds the account, as with the operator token. The words reach the
   owner from their own app when the agent is made: see Agent accounts in the root AGENTS.md.
@@ -132,12 +142,13 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 - **The token is a JWT, chosen by the author:** keryx-agent reads its `sub` to ask its device-login
   challenge by account, and logs in again with it whenever its session ends.
 - **It keeps its connection and retries forever**, as the author's first sketch said.
-- **Presence only, chosen by the author:** online while connected, offline when it is down, as any
-  device. No typing while it works.
+- **Presence, chosen by the author:** announce Online at startup and after reconnect when idle.
+  Announce Busy immediately before an observation loop, including a resumed loop, and return to
+  Online when it finishes. Trouble takes precedence. A disconnected agent is Offline.
 - **Yellow, having trouble, while something needs its owner, chosen by the author:** its LLM calls
   failing and backing off, which replaced away; storage full; storage past `storage_warn`, waiting for
   the owner's answer; and a run ended on the tool-call limit or unable to compact, waiting to be told to
-  continue. It goes back to green once the cause clears. **The reason is its presence text, sent to its
+  continue. Once the cause clears, it shows Busy during observation or Online while idle. **The reason is its presence text, sent to its
   owner alone, chosen by the author:** a code, `llm_failing`, `storage_full`, `storage_warn` or `stuck`,
   then a short detail, such as `llm_failing: HTTP 429 since 12m` or `storage_warn: 8.3 of 10 GiB`. Apps
   translate the code into the owner's language and show the detail as it is. See Presence in the root AGENTS.md.
@@ -148,9 +159,38 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
 
 ## Storage
 
+### Shared durable queues
+
+The author chose to adopt core's durable queues in the agent next, with the browser and
+development driver deferred. The author chose a fresh database with no migration from the old
+schema because there is no production deployment. The schema adds core queue records, submission
+order, archive problems and the account scope. The app version stays the same. A process holds
+`agent.lock` in its data directory and reports that the worker is already running if it cannot
+acquire that lock.
+
+Keep script-run records and use their action IDs when handing writes to core. Core owns network
+attempts, retry and recovery so a resumed script can observe the same action. If the result cannot
+be proved, preserve it as Outcome unknown. A script with `enqueue=False` still refuses a write
+while offline. Core persists accepted writes and the script keeps its existing timeout.
+The author chose to let `keryx.topic_create` queue offline. Keep its draft topic ID with the script
+action and let core allocate the server ID when ready. A confirmed call returns the server topic
+ID. A queued call returns the action ID through the existing script result.
+
+Commit the archive and wake records together so a restart cannot skip a wake after saving its
+message. Deduplicate wakes by their existing keys. Chat and sender names can be filled in before
+the wake is presented. `keryx.download` keeps returning the existing path under `chats/` after core
+authorizes the archive row and the file is available. Remove managed files if access is lost or
+the message is removed.
+
+The agent announces Online while idle and red Busy immediately before observation, without an LLM
+confirmation. It returns to Online on completion or shows Trouble when a problem applies. Calls
+use the same red Busy presence.
+
+### Existing storage
+
 - **One SQLite file, `agent.db`, with the server's `DELETE` journal, chosen by the author:** both
-  snapshot slots, the archive of raw frames as the server sent them, both queues, the run logs,
-  schedules and memory notes, so one transaction covers a loop step and its queue changes.
+  snapshot slots, raw archive rows, the shared core queues, wake and script action records, run logs,
+  schedules and memory notes.
 - **Its schema follows the server's rules in `agent/src/agent.sql`, chosen by the author:** ULIDs as
   `BLOB(16)`, unix milliseconds, enums as integers with their values listed, `WITHOUT ROWID` for small
   rows, every field naming the feature that needs it, and `PRAGMA user_version`. **The tables, approved
@@ -167,8 +207,14 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   event       (id PK, kind, chat?, topic?, thread_seq?, seq?, body JSON, received_at,
                state 0 waiting | 1 taken | 2 deferred, until?, run?, step?)
               index (state, received_at)
-  outgoing    (id PK, run?, step?, n?, chat, command JSON, client_at,
-               state 0 queued | 1 sent | 2 done | 3 refused, seq?, code?, at)
+  outgoing    (id PK, run?, step?, n?, chat?, command JSON, client_at,
+               state 0 queued | 1 attempting | 2 done | 3 refused | 4 outcome unknown, seq?, code?, at)
+  core_scope  (one row, hostname, account)
+  core_queue  (kind, id, submission_order, complete, sealed record) PK (kind, id)
+  core_queue_order (one row, submission_order)
+  message_problem  (chat, seq, problem) PK (chat, seq)
+  rules_seen       (chat, topic) PK (chat, topic)
+  download_path    (job PK, path)
   run         (id PK, started_at, ended_at?, state 0 running | 1 done | 2 limit | 3 failed,
                chat?, topic?, thread_seq?, prompt_inputs?, stale, model_calls, answered_at?,
                tokens_in?, tokens_out?)
@@ -238,11 +284,10 @@ agent/tests/            integration tests, the fake LLM, and AGENTS.md with the 
   On restart, after 1 or 2 the LLM call is sent again; after 3 the script runs; after 4 or 5 the script
   is never run again, and its output is what was saved, marked as cut by a restart, with its actions;
   after 6 the next step is built. An LLM failure at 2 backs off and retries, across restarts too.
-- **An unanswered send is matched before it goes again, chosen by the author.** After a restart, a
-  message in the outgoing queue with no sequence id is looked for by syncing its chat for this device's
-  message with the same client send time and body. Found, it takes that seq; otherwise it is sent.
-- **LLM failures back off forever, chosen by the author**, with a cap and honouring `Retry-After`, with
-  presence away until a call succeeds.
+- **An unanswered send is matched before it goes again, chosen by the author.** Core uses the exact
+  saved attempt and synced evidence to recover it. The script keeps its action ID across restart.
+- **LLM failures back off forever, chosen by the author**, with a cap and honouring `Retry-After`.
+  Trouble stays visible until a call succeeds.
 
 ## The loop
 

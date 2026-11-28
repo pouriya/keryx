@@ -49,8 +49,10 @@ internal data class Bubble(
     val mentions: List<String> = emptyList(),
     /** A membership line the server wrote: its action word, and whom it names. */
     val line: LineInfo? = null,
+    val queued: String? = null,
+    val replyQueued: String? = null,
 ) {
-    val key: String get() = if (seq != null) "s$seq" else "l$local"
+    val key: String get() = if (seq != null) "s$seq" else queued ?: "l$local"
 
     /** This device holds no key for it: nothing opened, and it is not a call or a file. */
     val locked: Boolean get() =
@@ -73,6 +75,8 @@ internal data class Reaction(
     val onLocal: Long?,
     val emoji: String,
     val mine: Boolean,
+    val queued: String? = null,
+    val onQueued: String? = null,
 )
 
 /** One ack in the open chat, folded into its suggestion's bubble: confirmed (a sequence id) or still waiting (a local id). */
@@ -174,6 +178,14 @@ internal class Talk {
         seeking = null
     }
 
+    fun reset() {
+        close()
+        drafts.clear()
+        actions.clear()
+        resolved.clear()
+        confirmed.clear()
+    }
+
     /** The newest draft known for each chat, so reopening one brings it back. */
     private val drafts = mutableMapOf<String, DraftText>()
 
@@ -208,7 +220,10 @@ internal class Talk {
     fun chips(bubble: Bubble): List<Chip> {
         val on =
             reactions.filter {
-                (bubble.seq != null && it.on == bubble.seq || bubble.local != null && it.onLocal == bubble.local) &&
+                (
+                    bubble.seq != null && it.on == bubble.seq || bubble.local != null && it.onLocal == bubble.local ||
+                        bubble.queued != null && it.onQueued == bubble.queued
+                ) &&
                     reactionKey(it) !in unreacting
             }
         if (on.isEmpty()) return emptyList()
@@ -243,7 +258,8 @@ internal class Talk {
         acks.add(AckMark(shown.seq, null, ack.suggestion, ack.accepted, shown.mine, shown.account))
     }
 
-    private fun reactionKey(reaction: Reaction): String = if (reaction.seq != null) "s${reaction.seq}" else "l${reaction.local}"
+    private fun reactionKey(reaction: Reaction): String =
+        if (reaction.seq != null) "s${reaction.seq}" else reaction.queued ?: "l${reaction.local}"
 
     private fun reacted(shown: Shown) {
         val emoji = shown.emoji ?: return
@@ -377,12 +393,91 @@ internal class Talk {
     /** This device's own edits and deletes by local id: the server never echoes them back. */
     private val actions = HashMap<Long, Event.Pending>()
     private val resolved = HashMap<Long, Long>()
+    private val confirmed = HashMap<String, Long>()
 
     private fun seqOf(pointer: Pointer?): Long? = pointer?.seq ?: pointer?.local?.let { resolved[it] }
 
     fun replyPointer(bubble: Bubble): Pointer {
-        val seq = bubble.seq ?: bubble.local?.let { resolved[it] }
-        return if (seq == null) Pointer(local = bubble.local) else Pointer(seq = seq)
+        val seq = bubble.seq ?: bubble.queued?.let(confirmed::get) ?: bubble.local?.let(resolved::get)
+        return if (seq == null) Pointer(local = bubble.local, queued = bubble.queued) else Pointer(seq = seq)
+    }
+
+    fun outbox(
+        event: Event.Outbox,
+        account: String?,
+    ) {
+        if (event.chat != chat || chat == null) return
+        val id = event.id
+        val status = event.status
+        val at = bubbles.indexOfFirst { it.queued == id }
+        if (status.state == "unsaved" || status.state == "discarded") {
+            if (at >= 0) bubbles.removeAt(at)
+            return
+        }
+        val seq = status.seq
+        if (status.state == "succeeded" && seq != null) {
+            confirmed[id] = seq
+            for (i in bubbles.indices) {
+                val bubble = bubbles[i]
+                if (bubble.replyQueued == id) bubbles[i] = bubble.copy(reply = seq, replyQueued = null)
+            }
+            for (i in reactions.indices) {
+                val reaction = reactions[i]
+                if (reaction.onQueued == id) reactions[i] = reaction.copy(on = seq, onQueued = null)
+            }
+        }
+        val command =
+            event.command?.let {
+                runCatching { wire.decodeFromJsonElement(Command.serializer(), it) }.getOrNull()
+            }
+        val failed = event.failureCode() != null
+        if (command is Command.SendReaction) {
+            reactions.removeAll { it.queued == id }
+            if (!failed && (seq == null || reactions.none { it.seq == seq })) {
+                reactions.add(Reaction(seq, null, command.on.seq, null, command.emoji, true, id.takeIf { seq == null }, command.on.queued))
+            }
+            return
+        }
+        if (seq != null && command is Command.Delete) {
+            (command.target.seq ?: command.target.queued?.let(confirmed::get))?.let(::removed)
+        }
+        if (seq != null && command is Command.Edit) {
+            val target = command.target.seq ?: command.target.queued?.let(confirmed::get)
+            val index = bubbles.indexOfFirst { it.seq == target && target != null }
+            if (index >= 0) bubbles[index] = bubbles[index].copy(text = command.text, edited = true)
+        }
+        val pending =
+            when (command) {
+                is Command.SendText ->
+                    Bubble(
+                        seq, null, true, account, CONTENT_TEXT, command.text, command.reply?.seq,
+                        at = event.stored?.server_saved_at ?: System.currentTimeMillis(), topic = command.topic, thread = command.thread,
+                        queued = id.takeIf { seq == null }, replyQueued = command.reply?.queued,
+                    )
+                is Command.SendSticker ->
+                    Bubble(
+                        seq, null, true, account, CONTENT_STICKER, null, command.reply?.seq,
+                        at = event.stored?.server_saved_at ?: System.currentTimeMillis(),
+                        topic = command.topic, thread = command.thread, sticker = command.sticker,
+                        queued = id.takeIf { seq == null }, replyQueued = command.reply?.queued,
+                    )
+                is Command.SendAnswer ->
+                    Bubble(
+                        seq, null, true, account, CONTENT_ANSWER, null,
+                        at = event.stored?.server_saved_at ?: System.currentTimeMillis(),
+                        answer = command.answer, queued = id.takeIf { seq == null },
+                    )
+                else -> return
+            }.copy(failed = failed)
+        if (at >= 0) bubbles.removeAt(at)
+        if (seq != null && (gone[seq] == true || bySeq(seq) != null)) return
+        val index =
+            if (seq == null) {
+                at.takeIf { it >= 0 } ?: bubbles.size
+            } else {
+                bubbles.indexOfFirst { it.seq == null || it.seq > seq }.takeIf { it >= 0 } ?: bubbles.size
+            }
+        bubbles.add(index, pending)
     }
 
     fun pending(event: Event.Pending) {

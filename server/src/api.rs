@@ -4,7 +4,7 @@
 //! check reads the role tables each time, so a role change applies at once. Secrets travel only in
 //! headers and bodies, because the access log records the path and the query.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -68,8 +68,7 @@ use tracing::Instrument;
 
 use crate::captcha;
 use crate::chat::{
-    Hub, Job, Out, Work, answer_of, encode, hand_welcomes, push, push_events, push_folders,
-    push_lines,
+    Hub, Job, Out, Work, answer_of, encode, push, push_events, push_folders, push_lines,
 };
 use crate::file;
 use crate::moq;
@@ -1249,6 +1248,7 @@ async fn start_session(
         account,
         device,
         token: None,
+        bootstrap: None,
     };
     Ok((reply, token))
 }
@@ -1387,41 +1387,13 @@ pub async fn run_account_keys(
     save_account_keys(app, session.account, input).await
 }
 
-/// `PUT /api/v1/accounts/{id}/keys`: the owner publishes its agent's keys, once, which its own core
-/// made from the agent's words.
-pub async fn run_agent_keys(
-    app: &App,
-    caller: &Caller,
-    id: Ulid,
-    input: AccountKeysBody,
-) -> Result<SelfChatReply, Refused> {
-    let (_, agent) = own_agent(app, caller, id).await?;
-    save_account_keys(app, agent.id, input).await
-}
-
 async fn save_account_keys(
     app: &App,
     account: Ulid,
     input: AccountKeysBody,
 ) -> Result<SelfChatReply, Refused> {
-    let master: [u8; 32] = fixed(&input.master_public, "master_public")?;
-    let public: [u8; 32] = fixed(&input.account_public, "account_public")?;
-    let stamp: [u8; 64] = fixed(&input.account_stamp, "account_stamp")?;
-    let invite_public: [u8; 32] = fixed(&input.invite_public, "invite_public")?;
-    let invite_stamp: [u8; 64] = fixed(&input.invite_stamp, "invite_stamp")?;
-    if verify_account_key(&master, &account, &public, &stamp).is_err()
-        || verify_invite_key(&master, &account, &invite_public, &invite_stamp).is_err()
-    {
-        return Err(refused(403, "bad_signature", "That stamp does not verify"));
-    }
+    let keys = checked_account_keys(account, input)?;
     let chat = new_id()?;
-    let keys = NewAccountKeys {
-        master_public: master.to_vec(),
-        account_public: public.to_vec(),
-        account_stamp: stamp.to_vec(),
-        invite_public: invite_public.to_vec(),
-        invite_stamp: invite_stamp.to_vec(),
-    };
     let saved = app
         .storage
         .set_account_keys(account, keys, chat, Ulid::now())
@@ -1434,6 +1406,26 @@ async fn save_account_keys(
         ));
     }
     Ok(SelfChatReply { self_chat: chat })
+}
+
+fn checked_account_keys(account: Ulid, input: AccountKeysBody) -> Result<NewAccountKeys, Refused> {
+    let master: [u8; 32] = fixed(&input.master_public, "master_public")?;
+    let public: [u8; 32] = fixed(&input.account_public, "account_public")?;
+    let stamp: [u8; 64] = fixed(&input.account_stamp, "account_stamp")?;
+    let invite_public: [u8; 32] = fixed(&input.invite_public, "invite_public")?;
+    let invite_stamp: [u8; 64] = fixed(&input.invite_stamp, "invite_stamp")?;
+    if verify_account_key(&master, &account, &public, &stamp).is_err()
+        || verify_invite_key(&master, &account, &invite_public, &invite_stamp).is_err()
+    {
+        return Err(refused(403, "bad_signature", "That stamp does not verify"));
+    }
+    Ok(NewAccountKeys {
+        master_public: master.to_vec(),
+        account_public: public.to_vec(),
+        account_stamp: stamp.to_vec(),
+        invite_public: invite_public.to_vec(),
+        invite_stamp: invite_stamp.to_vec(),
+    })
 }
 
 pub async fn run_account(app: &App, caller: &Caller, id: Ulid) -> Result<AccountInfo, Refused> {
@@ -1680,14 +1672,58 @@ pub async fn run_create_agent(
         Some(input.admin),
     )
     .await?;
-    let id = new_id()?;
+    let id = input.account;
+    let initial = input.bootstrap;
+    let device = initial.snapshot.device;
+    if id == Ulid::ZERO
+        || device == Ulid::ZERO
+        || initial.snapshot.sealed.0.is_empty()
+        || initial.last_resort.0.is_empty()
+        || initial.key_package_list.is_empty()
+        || initial
+            .key_package_list
+            .iter()
+            .any(|body| body.0.is_empty())
+    {
+        return Err(refused(
+            400,
+            "bad_body",
+            "The initial agent device is incomplete",
+        ));
+    }
+    if initial.key_package_list.len() as u64 > app.settings.limits.key_packages {
+        return Err(refused(
+            409,
+            "too_many_key_packages",
+            "That is more key packages than one device may keep",
+        ));
+    }
+    let keys = checked_account_keys(id, input.keys)?;
+    let master: [u8; 32] = stored_key(&keys.master_public)?;
+    let public: [u8; 32] = fixed(&initial.public_key, "public_key")?;
+    let stamp: [u8; 64] = fixed(&initial.stamp, "stamp")?;
+    if verify_device_stamp(&master, &id, &device, &public, &stamp).is_err() {
+        return Err(refused(403, "bad_signature", "That stamp does not verify"));
+    }
+    let mut package_list = Vec::with_capacity(initial.key_package_list.len());
+    for body in initial.key_package_list {
+        package_list.push((new_id()?, body.0));
+    }
     let jti = new_jti()?;
     let now = Ulid::now();
+    let token = agent_jwt(secret, id, &jti, now)?;
     let created = app
         .storage
         .create_agent(NewAgent {
             id,
             owner: session.account,
+            keys,
+            self_chat: new_id()?,
+            bootstrap: initial.snapshot,
+            device_public: public.to_vec(),
+            device_stamp: stamp.to_vec(),
+            package_list,
+            last_resort: initial.last_resort.0,
             username: input.username,
             display_name,
             admin: input.admin,
@@ -1703,6 +1739,13 @@ pub async fn run_create_agent(
         AgentCreated::UsernameTaken => {
             return Err(refused(409, "username_taken", "That username is taken"));
         }
+        AgentCreated::IdConflict => {
+            return Err(refused(
+                409,
+                "conflicting_id",
+                "The account or device ID is already in use",
+            ));
+        }
         AgentCreated::TooMany => {
             return Err(Refused {
                 status: 409,
@@ -1716,10 +1759,7 @@ pub async fn run_create_agent(
         }
     }
     tracing::info!(msg = "Created an agent", account = %id, owner = %session.account);
-    Ok(CreatedAgentReply {
-        account: id,
-        token: agent_jwt(secret, id, &jti, now)?,
-    })
+    Ok(CreatedAgentReply { account: id, token })
 }
 
 /// `GET /api/v1/agents`: the caller's own agents and what they may grant them.
@@ -1871,7 +1911,7 @@ pub async fn run_renew_agent_token(
     let jti = new_jti()?;
     let now = Ulid::now();
     app.storage
-        .end_agent_token(agent.id, Some(jti), false, now)
+        .end_agent_token(agent.id, Some(jti), false, now, None)
         .await?;
     tracing::info!(msg = "Renewed an agent's token", account = %agent.id);
     Ok(AgentTokenReply {
@@ -1888,10 +1928,17 @@ pub async fn run_revoke_agent_token(
 ) -> Result<EmptyReply, Refused> {
     let (_, agent) = running_agent(app, caller, id).await?;
     let ended = agent_statement(app, &agent, input.statement).await?;
-    end_agent_device(app, agent.id, ended).await?;
+    if input.target.is_none() {
+        end_agent_device(app, agent.id, ended).await?;
+    }
+    let guarded = input.target.is_some();
     app.storage
-        .end_agent_token(agent.id, None, false, Ulid::now())
-        .await?;
+        .end_agent_token(agent.id, None, false, Ulid::now(), input.target)
+        .await?
+        .ok_or_else(agent_target_changed)?;
+    if guarded {
+        end_agent_device(app, agent.id, ended).await?;
+    }
     tracing::info!(msg = "Revoked an agent's token", account = %agent.id);
     Ok(EmptyReply {})
 }
@@ -1908,8 +1955,9 @@ pub async fn run_disable_agent(
     let ended = agent_statement(app, &agent, input.statement).await?;
     let chat_list = app
         .storage
-        .end_agent_token(agent.id, None, true, Ulid::now())
-        .await?;
+        .end_agent_token(agent.id, None, true, Ulid::now(), input.target)
+        .await?
+        .ok_or_else(agent_target_changed)?;
     // A line names the device that left. An agent that never had one holds no keys, so it stays a
     // member of what it was added to, reading nothing.
     let newest = app
@@ -1928,6 +1976,14 @@ pub async fn run_disable_agent(
     presence_moved(app, agent.id).await;
     tracing::info!(msg = "Disabled an agent", account = %agent.id);
     Ok(EmptyReply {})
+}
+
+fn agent_target_changed() -> Refused {
+    refused(
+        409,
+        "agent_target_changed",
+        "The agent's token or device changed",
+    )
 }
 
 /// `POST /api/v1/login/agent`: the agent's JWT in, an ordinary session out, chosen by the author, so
@@ -1959,7 +2015,11 @@ pub async fn run_login_agent(
     if live != jti {
         return Err(wrong);
     }
-    start_session(app, agent, input.device).await
+    let (mut reply, token) = start_session(app, agent, input.device).await?;
+    if reply.device.is_none() {
+        reply.bootstrap = app.storage.agent_bootstrap(agent).await?;
+    }
+    Ok((reply, token))
 }
 
 /// Only its owner ends an agent's device, through a renew, a revoke or disabling, chosen by the
@@ -4519,10 +4579,17 @@ async fn announce(app: &App, session: Session, input: PresenceBody) -> Result<bo
         ));
     }
     let now = Ulid::now();
+    let busy = input.busy
+        && app
+            .storage
+            .account_by_id(session.account)
+            .await?
+            .is_some_and(|account| account.owner.is_some());
     let before = app.hub.announce(
         session.account,
         device,
         in_app,
+        busy,
         input.trouble,
         input.text.map(|text| text.0),
     );
@@ -4759,17 +4826,31 @@ pub async fn run_frame(
         }
         ClientFrame::Presence {
             in_app,
+            busy,
             trouble,
             text,
         } => {
             let input = PresenceBody {
                 in_app: *in_app,
+                busy: *busy,
                 trouble: *trouble,
                 text: text.clone(),
             };
             let result = operation!("Presence", "presence", run_presence(app, &caller, input));
             if let Err(refusal) = result {
                 tracing::debug!(msg = "Dropped a presence event", code = refusal.code);
+            }
+            return None;
+        }
+        ClientFrame::WelcomeReceived { welcome } => {
+            let result = operation!("WelcomeReceived", "welcome_received", async {
+                app.storage
+                    .receive_welcome(session.device()?, *welcome)
+                    .await?;
+                Ok(())
+            });
+            if let Err(refusal) = result {
+                tracing::debug!(msg = "Could not retire a Welcome", code = refusal.code);
             }
             return None;
         }
@@ -4905,6 +4986,38 @@ pub async fn run_frame(
                     chat_folders,
                     asked_list,
                     invitation_list,
+                })
+            });
+            return Some(answer_of(reference, result));
+        }
+        ClientFrame::MessageRange {
+            reference,
+            chat,
+            first_seq,
+            last_seq,
+        } => {
+            let (reference, chat, first_seq, last_seq) = (*reference, *chat, *first_seq, *last_seq);
+            let result = operation!("MessageRange", "message_range", async {
+                check(app, &caller, Need::Session).await?;
+                check(app, &caller, Need::Member(chat)).await?;
+                if first_seq == 0 || last_seq < first_seq {
+                    return Err(refused(400, "bad_body", "Invalid message sequence range"));
+                }
+                let (message_list, more) = app
+                    .storage
+                    .message_range(
+                        session.account,
+                        chat,
+                        first_seq,
+                        last_seq,
+                        app.settings.limits.history_page,
+                    )
+                    .await?;
+                Ok(ServerFrame::MessageRange {
+                    reference,
+                    chat,
+                    message_list,
+                    more,
                 })
             });
             return Some(answer_of(reference, result));
@@ -5443,18 +5556,6 @@ async fn disable_agent(
     respond(operation!("DisableAgent", "disable_agent", async {
         let caller = caller_of(&app, &headers).await?;
         run_disable_agent(&app, &caller, path_id(&id)?, parse(body)?).await
-    }))
-}
-
-async fn agent_keys(
-    State(app): Shared,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Body,
-) -> Response {
-    respond(operation!("AgentKeys", "agent_keys", async {
-        let caller = caller_of(&app, &headers).await?;
-        run_agent_keys(&app, &caller, path_id(&id)?, parse(body)?).await
     }))
 }
 
@@ -6420,9 +6521,13 @@ async fn connection(
     {
         tracing::error!(msg = "Could not write the device log", error = %error);
     }
-    if let Err(refusal) = hand_welcomes(&app, session.account, device).await {
-        tracing::error!(msg = "Could not hand over welcomes", code = refusal.code);
-    }
+    let mut welcomes = match app.storage.welcomes(device).await {
+        Ok(waiting) => VecDeque::from(waiting),
+        Err(error) => {
+            tracing::error!(msg = "Could not read waiting Welcomes", error = %error);
+            VecDeque::new()
+        }
+    };
 
     // Requests are handled one at a time on their own task, so that a slow one never stops this
     // connection's outgoing frames.
@@ -6490,6 +6595,12 @@ async fn connection(
                 Some(Out::Close(code, reason)) => Some(close_frame(code, reason)),
                 None => break,
             },
+            // Write saved Welcomes as the socket drains. A backlog can exceed the live buffer.
+            () = std::future::ready(()), if !welcomes.is_empty() => {
+                welcomes.pop_front().and_then(|(id, chat, body)| {
+                    encode(&ServerFrame::Welcome { id, chat, body: Bytes(body) }).map(Message::Text)
+                })
+            }
             _ = &mut timer => {
                 if answer_due {
                     tracing::debug!(msg = "A connection did not answer a ping", device = %device);
@@ -6657,7 +6768,6 @@ fn router(app: Arc<App>, www: &FilePath) -> Router {
             post(renew_agent_token).delete(revoke_agent_token),
         )
         .route("/api/v1/agents/{id}/disable", post(disable_agent))
-        .route("/api/v1/accounts/{id}/keys", put(agent_keys))
         .route("/api/v1/setup", post(setup))
         .route("/api/v1/challenge", post(challenge))
         .route("/api/v1/password/reset", post(password_reset))

@@ -53,6 +53,7 @@ const PRESENCE_TEXT_LABEL: &[u8] = b"keryx v1 presence text";
 const CHAT_PROFILE_LABEL: &[u8] = b"keryx v1 chat profile";
 const CHAT_KEY_LABEL: &[u8] = b"keryx v1 chat profile key";
 const TOPIC_PROFILE_LABEL: &[u8] = b"keryx v1 topic profile";
+const AGENT_BOOTSTRAP_LABEL: &[u8] = b"keryx v1 agent bootstrap";
 const BODY_VERSION: u8 = 1;
 /// The account id, device id, master public key and stamp.
 const CREDENTIAL_SIZE: usize = 128;
@@ -644,6 +645,22 @@ fn device_statement_bytes(label: &[u8], account: &Ulid, device: &Ulid) -> Vec<u8
     bytes
 }
 
+/// Transfers the agent's initial device state under its words, bound to the account and device.
+pub(crate) fn agent_bootstrap_payload(
+    keys: &AccountKeys,
+    account: Ulid,
+    device: Ulid,
+    bytes: &[u8],
+    opening: bool,
+) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+    let data = device_statement_bytes(AGENT_BOOTSTRAP_LABEL, &account, &device);
+    if opening {
+        open_under(keys.agent_bootstrap(), &data, bytes)
+    } else {
+        seal_under(keys.agent_bootstrap(), &data, bytes).map(Zeroizing::new)
+    }
+}
+
 fn password_reset_bytes(account: &Ulid, challenge: &[u8; 32], new_password: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(PASSWORD_RESET_LABEL.len() + 80);
     bytes.extend_from_slice(PASSWORD_RESET_LABEL);
@@ -1040,15 +1057,31 @@ impl Device {
 
     /// A one-use package other people add this device to a chat with.
     pub fn key_package(&self) -> Result<Vec<u8>, MlsError> {
-        let bundle = match KeyPackage::builder().build(
-            CIPHERSUITE,
-            &self.provider,
-            &self.signer,
-            self.credential(),
-        ) {
-            Ok(bundle) => bundle,
-            Err(source) => return Err(group_error("build a key package", source)),
-        };
+        self.issue_key_package(false)
+    }
+
+    pub(crate) fn last_resort_key_package(&self) -> Result<Vec<u8>, MlsError> {
+        self.issue_key_package(true)
+    }
+
+    fn issue_key_package(&self, last_resort: bool) -> Result<Vec<u8>, MlsError> {
+        let mut builder = KeyPackage::builder();
+        if last_resort {
+            builder = builder
+                .leaf_node_capabilities(Capabilities::new(
+                    None,
+                    None,
+                    Some(&[ExtensionType::LastResort]),
+                    None,
+                    None,
+                ))
+                .mark_as_last_resort();
+        }
+        let bundle =
+            match builder.build(CIPHERSUITE, &self.provider, &self.signer, self.credential()) {
+                Ok(bundle) => bundle,
+                Err(source) => return Err(group_error("build a key package", source)),
+            };
         match bundle.key_package().tls_serialize_detached() {
             Ok(bytes) => Ok(bytes),
             Err(source) => Err(group_error("encode a key package", source)),
@@ -1376,9 +1409,17 @@ impl Device {
     /// is dropped and anything else cleared, so the next commit can be built. If the server did
     /// accept one, the client finds it among the messages and rejoins. True if anything went.
     pub fn drop_pending_commits(&mut self) -> Result<bool, MlsError> {
+        self.drop_untracked_commits(|_| false)
+    }
+
+    /// Keep pending MLS state that has an exact attempt in the durable outbox.
+    pub(crate) fn drop_untracked_commits(
+        &mut self,
+        tracked: impl Fn(Ulid) -> bool,
+    ) -> Result<bool, MlsError> {
         let mut chat_list = Vec::new();
         for (chat, state) in &self.chats {
-            if state.joining || state.group.pending_commit().is_some() {
+            if (state.joining || state.group.pending_commit().is_some()) && !tracked(*chat) {
                 chat_list.push(*chat);
             }
         }
@@ -1554,6 +1595,18 @@ impl Device {
             list.push(read_leaf(&member.credential, &member.signature_key)?);
         }
         Ok(list)
+    }
+
+    /// Joined groups whose MLS membership still includes this device.
+    pub(crate) fn chats_with_device(&self, device: Ulid) -> Vec<Ulid> {
+        self.chats
+            .keys()
+            .copied()
+            .filter(|chat| {
+                self.member_list(*chat)
+                    .is_ok_and(|members| members.iter().any(|member| member.device == device))
+            })
+            .collect()
     }
 
     /// The current epoch's SFrame base secret for one call and every member device's MLS index,
@@ -2046,6 +2099,62 @@ impl Device {
         data.extend_from_slice(self.record.device.bytes());
         data.push(u8::from(upload));
         data.extend_from_slice(&handle.to_be_bytes());
+        if opening {
+            open_under(profile_key, &data, bytes)
+        } else {
+            seal_under(profile_key, &data, bytes).map(Zeroizing::new)
+        }
+    }
+
+    /// An account's inbox data, bound to the worker and the item for which it was queued.
+    pub(crate) fn inbox_payload(
+        &self,
+        hostname: &str,
+        id: Ulid,
+        bytes: &[u8],
+        opening: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        self.queue_payload(b"keryx v1 inbox", hostname, id, bytes, opening)
+    }
+
+    /// An outgoing intent or attempt belongs to the same worker that prepared it.
+    pub(crate) fn outbox_payload(
+        &self,
+        hostname: &str,
+        id: Ulid,
+        bytes: &[u8],
+        opening: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        self.queue_payload(b"keryx v1 outbox", hostname, id, bytes, opening)
+    }
+
+    pub(crate) fn download_payload(
+        &self,
+        hostname: &str,
+        id: Ulid,
+        bytes: &[u8],
+        opening: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        self.queue_payload(b"keryx v1 download", hostname, id, bytes, opening)
+    }
+
+    fn queue_payload(
+        &self,
+        label: &[u8],
+        hostname: &str,
+        id: Ulid,
+        bytes: &[u8],
+        opening: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        let account = self.record.account;
+        let Some(profile_key) = self.profile_keys.get(&account) else {
+            return Err(MlsError::NoProfileKey { account });
+        };
+        let mut data = label.to_vec();
+        data.extend_from_slice(account.bytes());
+        data.extend_from_slice(self.record.device.bytes());
+        data.extend_from_slice(id.bytes());
+        data.extend_from_slice(hostname.as_bytes());
         if opening {
             open_under(profile_key, &data, bytes)
         } else {

@@ -75,6 +75,7 @@ fn reference_of(frame: &ServerFrame) -> Option<Ulid> {
         | ServerFrame::Done { reference }
         | ServerFrame::Refused { reference, .. }
         | ServerFrame::Chats { reference, .. }
+        | ServerFrame::MessageRange { reference, .. }
         | ServerFrame::FolderId { reference, .. }
         | ServerFrame::PresenceOf { reference, .. } => Some(*reference),
         ServerFrame::Kv { reference, .. } => *reference,
@@ -1456,6 +1457,8 @@ fn seen_and_received_keep_the_highest_and_tell_the_sender_and_typing_is_not_save
         _ => unreachable!(),
     };
 
+    // The real clients in the pair setup can already have acknowledged the chat's first commit.
+    done(received(&mut pair.sara_socket, seq - 1));
     done(received(&mut pair.babak_socket, seq));
     let mark = marks(&mut pair.sara_socket);
     assert_eq!(mark.account, pair.babak.id);
@@ -1481,7 +1484,7 @@ fn seen_and_received_keep_the_highest_and_tell_the_sender_and_typing_is_not_save
     let item = chat_item(&mut pair.babak_socket, chat);
     assert_eq!(item.seen_seq, Some(seq));
     assert_eq!(item.mark_list[0].account, pair.sara.id);
-    assert_eq!(item.mark_list[0].received_seq, 0);
+    assert_eq!(item.mark_list[0].received_seq, seq - 1);
 
     pair.sara_socket.send(&ClientFrame::Typing {
         chat,
@@ -5230,6 +5233,7 @@ fn is_state(state: PresenceState) -> impl Fn(&PresenceItem) -> bool {
 /// This device's `presence`, an event with no answer.
 fn announce(socket: &mut Socket, in_app: bool) {
     socket.send(&ClientFrame::Presence {
+        busy: false,
         in_app,
         trouble: false,
         text: None,
@@ -5299,11 +5303,11 @@ fn presence_counts_once_a_device_announces_itself_and_reaches_whoever_shares_a_c
     let asked = presence_answer(presence_asked(&mut pair.babak_socket, sara));
     assert_eq!(asked.state, Some(PresenceState::Away));
 
-    // In a call, red; the call ending brings her back.
+    // Joining a call makes her busy until it ends.
     let call_seq = seq_of(post(&mut pair.sara_socket, call_frame(&pair.sara, chat)));
     pair.babak_socket.message(chat, call_seq);
     let call = join_call(&pair.server, &pair.sara, chat, call_seq);
-    presence_about(&mut pair.babak_socket, sara, is_state(PresenceState::Call));
+    presence_about(&mut pair.babak_socket, sara, is_state(PresenceState::Busy));
     done(decline(&mut pair.babak_socket, chat, call_seq));
     call_closed(&call);
     presence_about(&mut pair.babak_socket, sara, is_state(PresenceState::Away));
@@ -5785,7 +5789,13 @@ fn core_seals_settings_shows_them_on_every_device_and_hands_presence_back() {
     assert_eq!(status, 200);
     let sealed: KvItem = serde_json::from_value(reply["data"]["kv_list"][0].clone()).unwrap();
     assert_eq!(sealed.key, "lang");
-    assert!(!sealed.value.0.windows(2).any(|pair| pair == b"fa"));
+    let plaintext = sara
+        .client
+        .device()
+        .unwrap()
+        .open_kv(&sealed.key, &sealed.value.0)
+        .unwrap();
+    assert_eq!(plaintext.as_slice(), br#""fa""#);
 
     // A change on one device reaches the other live.
     let stickers = json!([Ulid::new().unwrap().to_string()]);
@@ -8617,6 +8627,163 @@ fn a_topic_has_its_own_options_moderators_and_profile_and_a_hidden_one_is_withhe
 }
 
 #[test]
+fn hidden_rows_keep_their_sequence_in_live_delivery_sync_and_range_repair() {
+    let server = Server::start(
+        "",
+        "[registration]\nallow = true\n[limits]\nhistory_page = 2\n",
+    );
+    let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
+    let mut mina = App::sign_up(&server, "mina_x", MINA_WORDS);
+    let babak = sign_up(&server, "babak_x", BABAK_WORDS);
+    let member_device = second_device(&server, "mina_x", MINA_WORDS);
+    let owner_device = second_device(&server, "sara_x", SARA_WORDS);
+    let chat = make_group(&mut sara, &server, ChatType::Group, vec![mina.id()]);
+    ready_in(&mut mina, &server, chat);
+    let topic = topic_made(&mut sara, &server, chat, "Launch");
+    let mut member = connect(&server, member_device.token.as_deref().unwrap());
+    let mut owner = connect(&server, owner_device.token.as_deref().unwrap());
+    let mut outsider = connect(&server, &babak.token);
+    let range = |socket: &mut Socket, first_seq, last_seq| {
+        let wanted = reference();
+        socket.request(
+            &ClientFrame::MessageRange {
+                reference: wanted,
+                chat,
+                first_seq,
+                last_seq,
+            },
+            wanted,
+        )
+    };
+    let rows = |socket: &mut Socket, first_seq, last_seq| {
+        let answer = range(socket, first_seq, last_seq);
+        let ServerFrame::MessageRange {
+            chat: of,
+            message_list,
+            more,
+            ..
+        } = answer
+        else {
+            panic!("Wanted a message range, and got {answer:?}");
+        };
+        assert_eq!(of, chat);
+        (message_list, more)
+    };
+    let minimal = |message: &MessageFrame, hidden| {
+        let mut expected = json!({
+            "chat": chat,
+            "seq": message.seq,
+            "server_saved_at": message.server_saved_at.unwrap()
+        });
+        if hidden {
+            expected["hidden"] = json!(true);
+        }
+        assert_eq!(serde_json::to_value(message).unwrap(), expected);
+    };
+
+    assert_refused(range(&mut outsider, 1, 1), "not_member");
+    assert_refused(range(&mut member, 0, 1), "bad_body");
+    assert_refused(range(&mut member, 2, 1), "bad_body");
+
+    let first = try_topic_text(&mut sara, &server, chat, topic, "first", None).unwrap();
+    let shown = member.message(chat, first);
+    assert_eq!(shown.topic, Some(topic));
+    assert!(!shown.hidden);
+    topic_options_set(
+        &mut sara,
+        &mut mina,
+        &server,
+        chat,
+        topic,
+        TopicOptionsBody {
+            hidden: true,
+            ..TopicOptionsBody::default()
+        },
+    );
+    let secret = try_topic_text(&mut sara, &server, chat, topic, "secret", None).unwrap();
+    let placeholder = member.message(chat, secret);
+    minimal(&placeholder, true);
+    sara.command(
+        &server,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(secret),
+            text: Secret("edited secret".to_string()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+    );
+    let edit = answered(&mut sara, &server, chat).unwrap();
+    let hidden_edit = member.message(chat, edit);
+    minimal(&hidden_edit, true);
+    let public = try_text(&mut sara, &server, chat, "public", None).unwrap();
+    let visible = member.message(chat, public);
+    assert!(!visible.hidden);
+    assert_eq!([secret, edit, public], [first + 1, first + 2, first + 3]);
+
+    let (page, more) = rows(&mut member, first, public);
+    assert!(more);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].seq, first);
+    minimal(&page[0], true);
+    assert_eq!(page[1], placeholder);
+    let (tail, more) = rows(&mut member, edit, u64::MAX);
+    assert!(!more);
+    assert_eq!(tail, [hidden_edit, visible]);
+    assert_eq!(rows(&mut member, u64::MAX, u64::MAX), (vec![], false));
+    let (synced, calls) = sync_chat(&mut member, chat);
+    assert!(calls.is_empty());
+    assert_eq!(
+        synced
+            .into_iter()
+            .filter(|message| message.seq >= first)
+            .collect::<Vec<_>>(),
+        [page, tail].concat()
+    );
+
+    let delete = try_delete(&mut sara, &server, chat, secret).unwrap();
+    assert_eq!(delete, public + 1);
+    let hidden_delete = member.message(chat, delete);
+    minimal(&hidden_delete, true);
+    let signed_delete = owner.message(chat, delete);
+    assert_eq!(signed_delete.kind, Some(Kind::Delete));
+    assert_eq!(signed_delete.pointer_seq, Some(secret));
+    assert!(signed_delete.signature.is_some());
+
+    let (deleted, more) = rows(&mut member, secret, edit);
+    assert!(!more);
+    assert_eq!(deleted.len(), 2);
+    for message in &deleted {
+        minimal(message, false);
+    }
+    assert_eq!(
+        rows(&mut member, delete, delete),
+        (vec![hidden_delete.clone()], false)
+    );
+    assert_eq!(
+        rows(&mut owner, delete, delete),
+        (vec![signed_delete.clone()], false)
+    );
+    let (synced, _) = sync_chat(&mut member, chat);
+    assert_eq!(synced.last(), Some(&hidden_delete));
+
+    topic_options_set(
+        &mut sara,
+        &mut mina,
+        &server,
+        chat,
+        topic,
+        TopicOptionsBody::default(),
+    );
+    assert_eq!(rows(&mut member, first, first), (vec![shown], false));
+    assert_eq!(rows(&mut member, secret, edit), (deleted, false));
+    assert_eq!(
+        rows(&mut member, delete, delete),
+        (vec![signed_delete], false)
+    );
+}
+
+#[test]
 fn every_delete_and_edit_in_a_group_keeps_what_it_changed_for_owners_and_moderators() {
     let server = open_server();
     let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
@@ -8831,6 +8998,61 @@ fn agent_chat(agent: &mut App, other: &mut App, server: &Server) -> Ulid {
     let chat = ready_chat(agent, server);
     ready_in(other, server, chat);
     chat
+}
+
+#[test]
+fn a_new_agent_can_receive_direct_and_group_messages_before_its_first_connection() {
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara", SARA_WORDS);
+    let (account, token, words) = make_agent(&mut owner, &server, "waiting_agent", &[]);
+    let agent = &agent_list(&mut owner, &server)[0];
+    let device = agent.device.unwrap();
+    assert!(agent.last_connected_at.is_none());
+
+    let login = serde_json::to_vec(&json!({"token": token})).unwrap();
+    let (status, body) = raw(&server, "POST", "/api/v1/login/agent", "", Some(&login));
+    assert_eq!(status, 200);
+    let first: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first["data"]["bootstrap"]["device"], device.to_string());
+    assert_eq!(first["data"]["device"], Value::Null);
+    assert!(first["data"]["bootstrap"]["sealed"].is_string());
+
+    // Exhaust the ordinary pool so both offline chats have to use the same last-resort package.
+    let route = format!("/api/v1/accounts/{account}/key_packages/claim");
+    let bearer = owner.token.as_deref().unwrap();
+    let claim = || {
+        let (status, body) = raw(&server, "POST", &route, bearer, Some(b"{}"));
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&body).unwrap()["data"]["key_package_list"][0]["body"]
+            .clone()
+    };
+    let first = claim();
+    let mut last = first.clone();
+    for _ in 1..=10 {
+        last = claim();
+    }
+    assert_ne!(first, last);
+    assert_eq!(last, claim());
+
+    owner.command(&server, Command::StartChat { account });
+    let direct = ready_chat(&mut owner, &server);
+    send_text(&mut owner, &server, direct, "direct before activation");
+    let group = make_group(&mut owner, &server, ChatType::Group, vec![account]);
+    send_text(&mut owner, &server, group, "group before activation");
+    assert!(
+        agent_list(&mut owner, &server)[0]
+            .last_connected_at
+            .is_none()
+    );
+
+    let mut agent = run_agent(&server, &token, &words);
+    assert_eq!(agent.client.device().unwrap().record().device, device);
+    read_text(&mut agent, &server, direct, "direct before activation");
+    read_text(&mut agent, &server, group, "group before activation");
+    let (status, body) = raw(&server, "POST", "/api/v1/login/agent", "", Some(&login));
+    assert_eq!(status, 200);
+    let after: Value = serde_json::from_slice(&body).unwrap();
+    assert!(after["data"].get("bootstrap").is_none());
 }
 
 #[test]
@@ -9101,6 +9323,57 @@ fn renewing_revoking_and_disabling_end_the_agents_device_and_token() {
         },
     );
     refused_with(&mut revoked, &server, "bad_login");
+}
+
+#[test]
+fn a_guarded_agent_end_never_revokes_or_disables_a_replacement_token() {
+    let server = agent_server("");
+    let mut sara = App::sign_up(&server, "sara", SARA_WORDS);
+    let (id, _, words) = make_agent(&mut sara, &server, "helper_agent", &[]);
+    let initial = agent_list(&mut sara, &server).remove(0);
+    assert!(initial.device.is_some());
+    assert!(initial.token_at.is_some());
+
+    sara.command(
+        &server,
+        Command::RenewAgentToken {
+            agent: id,
+            words: Secret(words.clone()),
+        },
+    );
+    let Event::AgentToken { token, .. } =
+        sara.wait(&server, |event| matches!(event, Event::AgentToken { .. }))
+    else {
+        unreachable!();
+    };
+    let current = agent_list(&mut sara, &server).remove(0);
+    assert!(current.token_at > initial.token_at);
+    assert_eq!(current.device, None);
+    let revoke = format!("/api/v1/agents/{id}/token");
+    let disable = format!("/api/v1/agents/{id}/disable");
+    let old = json!({"target": {"token_at": initial.token_at, "device": initial.device}});
+    for (method, path) in [("DELETE", &revoke), ("POST", &disable)] {
+        let (status, reply) = server.call(method, path, sara.token.as_deref(), Some(&old));
+        assert_eq!(status, 409, "{reply}");
+        assert_eq!(reply["code"], "agent_target_changed");
+    }
+    let unchanged = agent_list(&mut sara, &server).remove(0);
+    assert_eq!(unchanged.token_at, current.token_at);
+    assert!(!unchanged.disabled);
+    let mut agent = run_agent(&server, &token.0, &words);
+    let running = agent_list(&mut sara, &server).remove(0);
+    let device = running.device.unwrap();
+    let statement =
+        keryx_core::mls::sign_revocation(&keryx_core::seed::derive(&words).unwrap(), &id, &device);
+    let ending = json!({
+        "target": {"token_at": running.token_at, "device": device},
+        "statement": {"device": device, "signature": Bytes(statement.to_vec())}
+    });
+    let (status, reply) = server.call("DELETE", &revoke, sara.token.as_deref(), Some(&ending));
+    assert_eq!(status, 200, "{reply}");
+    agent.wait(&server, |event| matches!(event, Event::LoggedOut));
+    let revoked = agent_list(&mut sara, &server).remove(0);
+    assert!(revoked.token_at.is_none() && revoked.device.is_none() && !revoked.disabled);
 }
 
 #[test]

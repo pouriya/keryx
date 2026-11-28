@@ -37,6 +37,53 @@ CREATE TABLE session (
     token               TEXT NOT NULL
 ) WITHOUT ROWID;
 
+-- [Durable queues] the account and hostname this worker's sealed records belong to.
+CREATE TABLE core_scope (
+    only_row            INTEGER PRIMARY KEY CHECK (only_row = 1),
+    hostname            TEXT NOT NULL,
+    account             BLOB NOT NULL
+) WITHOUT ROWID;
+
+-- [Durable queues] the core's sealed inbox, outbox and download records.
+CREATE TABLE core_queue (
+    -- 0 inbox | 1 outbox | 2 download.
+    kind                INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 2),
+    id                  BLOB NOT NULL,
+    submission_order    INTEGER NOT NULL CHECK (submission_order > 0),
+    complete            INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    record              BLOB NOT NULL,
+    PRIMARY KEY (kind, id)
+);
+
+CREATE INDEX core_queue_pending ON core_queue (kind, submission_order) WHERE complete = 0;
+
+-- [Durable queues] the greatest allocated order, even when none of its rows still exists.
+CREATE TABLE core_queue_order (
+    only_row            INTEGER PRIMARY KEY CHECK (only_row = 1),
+    submission_order    INTEGER NOT NULL
+) WITHOUT ROWID;
+
+-- [Durable archive] verified permanent unreadable results.
+CREATE TABLE message_problem (
+    chat                BLOB NOT NULL,
+    seq                 INTEGER NOT NULL,
+    problem             TEXT NOT NULL,
+    PRIMARY KEY (chat, seq)
+) WITHOUT ROWID;
+
+-- [Durable rules] the places where this device's own rules save was confirmed.
+CREATE TABLE rules_seen (
+    chat                BLOB NOT NULL,
+    topic               BLOB NOT NULL,
+    PRIMARY KEY (chat, topic)
+) WITHOUT ROWID;
+
+-- [Durable files] the script-visible link to a managed download, removed with the job.
+CREATE TABLE download_path (
+    job                 BLOB PRIMARY KEY,
+    path                TEXT NOT NULL UNIQUE
+) WITHOUT ROWID;
+
 -- [Archive] every message as the server sent it, ciphertext, header and signature, as Android's.
 -- A removed message keeps only its chat, seq and server time.
 CREATE TABLE message (
@@ -139,14 +186,16 @@ CREATE TABLE outgoing (
     run                 BLOB,
     step                INTEGER,
     n                   INTEGER,
-    -- [Writes] its chat.
-    chat                BLOB NOT NULL,
+    -- [Writes] its chat, if it is a chat action.
+    chat                BLOB,
     -- [Writes] core's command, as JSON.
     command             TEXT NOT NULL,
-    -- [Restart] when it was handed to core, to match a stored copy by.
+    -- [Writes] draft ULIDs in the command, concatenated in 16-byte form.
+    new_ids             BLOB NOT NULL CHECK (length(new_ids) % 16 = 0),
+    -- [Writes] when the action was submitted.
     client_at           INTEGER NOT NULL,
-    -- [Writes] 0 queued | 1 sent | 2 done | 3 refused.
-    state               INTEGER NOT NULL DEFAULT 0 CHECK (state IN (0, 1, 2, 3)),
+    -- [Writes] 0 queued | 1 attempting | 2 done | 3 refused | 4 outcome unknown.
+    state               INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 4),
     -- [Writes] the stored message's seq, once it has one.
     seq                 INTEGER,
     -- [Writes] the server's refusal.

@@ -160,6 +160,9 @@ impl App {
         let mut todo: VecDeque<Output> = outputs.into();
         while let Some(output) = todo.pop_front() {
             let input = match output {
+                Output::EventStore { .. } | Output::FileStore { .. } => {
+                    unreachable!("the fixture uses legacy storage")
+                }
                 Output::Send { text } => {
                     if let Some(socket) = self.socket.as_mut() {
                         let _ = socket.send(Message::text(text.0.clone()));
@@ -314,7 +317,7 @@ impl App {
                 } => {
                     for message in message_list {
                         let key = (message.chat, message.seq);
-                        if message.kind.is_none() {
+                        if message.kind.is_none() && !message.hidden {
                             self.archive_calls
                                 .retain(|(chat, call_seq, _), _| (*chat, *call_seq) != key);
                             for kept in self.archive.values_mut() {
@@ -325,6 +328,7 @@ impl App {
                                     *kept = MessageFrame {
                                         chat: kept.chat,
                                         seq: kept.seq,
+                                        hidden: false,
                                         device: None,
                                         kind: None,
                                         content_kind: None,
@@ -340,6 +344,10 @@ impl App {
                                     };
                                 }
                             }
+                            self.archive.insert(key, message);
+                        } else if self.archive.get(&key).is_some_and(|kept| {
+                            kept.hidden || (message.hidden && kept.kind.is_some())
+                        }) {
                             self.archive.insert(key, message);
                         } else {
                             self.archive.entry(key).or_insert(message);

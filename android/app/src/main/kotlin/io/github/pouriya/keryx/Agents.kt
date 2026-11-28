@@ -310,7 +310,7 @@ internal fun AgentsScreen(
                 }
             AgentPage.Edit, AgentPage.Name, AgentPage.Bio, AgentPage.Links ->
                 if (agent != null) {
-                    AgentEditPage(state, agent, profiles, page, online, ::back, ::open, choosePhoto)
+                    AgentEditPage(state, agent, profiles, page, ::back, ::open, choosePhoto)
                 }
         }
         val ending = action
@@ -550,7 +550,7 @@ private fun AgentPermissionsPage(
     val available = capabilities.grantable_permission_list.toSet()
     val unavailable = (selected + agent?.permission_list.orEmpty()) - available
     val unavailableAdmin = (admin || agent?.admin == true) && !capabilities.can_grant_admin
-    val maySave = !state.busy && !state.loading && (draft != null || (online && agent?.disabled == false))
+    val maySave = !state.busy && !state.loading && (draft != null || agent?.disabled == false)
     Over(onBack, kit().ground) {
         PageBar(stringResource(R.string.agent_permissions), ink, onBack) {
             IconButton(stringResource(R.string.agent_permissions_save), {
@@ -649,8 +649,8 @@ private fun AgentManagePage(
     onToken: (AgentTokenAction) -> Unit,
 ) {
     val ink = ink()
-    val canChange = online && !agent.disabled && !state.busy
-    val canRenew = canChange && state.listing?.capabilities?.enabled == true
+    val canChange = !agent.disabled && !state.busy
+    val canRenew = online && canChange && state.listing?.capabilities?.enabled == true
     BackHandler(onBack = onBack)
     LaunchedEffect(agent.id, online) { if (online) profiles.open(agent.id, refreshPresence = true) }
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -779,7 +779,11 @@ private fun AgentEndDialog(
         onBack,
         listOf(
             DialogAct(stringResource(R.string.chat_cancel), enabled = !state.busy, onClick = onBack),
-            DialogAct(label, red = action != AgentTokenAction.Renew, enabled = online && !state.busy && (!required || phrase.size == 12)) {
+            DialogAct(
+                label,
+                red = action != AgentTokenAction.Renew,
+                enabled = (online || action != AgentTokenAction.Renew) && !state.busy && (!required || phrase.size == 12),
+            ) {
                 val proof = if (required) phrase.joinToString(" ") else ""
                 val command =
                     when (action) {
@@ -818,14 +822,13 @@ private fun AgentEditPage(
     agent: AgentItem,
     profiles: Profiles,
     page: AgentPage,
-    online: Boolean,
     onBack: () -> Unit,
     onPage: (AgentPage) -> Unit,
     choosePhoto: () -> Unit,
 ) {
     val ink = ink()
     val profile = profiles.shown[agent.id]
-    val ready = online && !agent.disabled && !state.busy
+    val ready = !agent.disabled && !state.busy
     if (page == AgentPage.Edit) {
         Over(onBack, kit().ground) {
             PageBar(stringResource(R.string.agent_edit), ink, onBack)

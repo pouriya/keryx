@@ -22,9 +22,13 @@ use jni::objects::{JByteArray, JClass, JObjectArray, JString};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_str};
 use keryx_core::call::{CallIndex, CallKey, RecordingKey, State, open_recording};
-use keryx_core::client::{Auth, Client, Command, Input, Output, Platform, Secret, Thumbnail};
+use keryx_core::client::{
+    Auth, Client, Command, FileStoreRequest, FileStoreResult, Input, Output, Platform, Secret,
+    StorageScope, Thumbnail,
+};
 use keryx_core::file;
 use keryx_core::graph::{Graph, Theme};
+use keryx_core::protocol::Bytes;
 use keryx_core::ulid::Ulid;
 use keryx_moq::{Call, Event};
 use serde_json::Value;
@@ -101,6 +105,7 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_create<'caller>(
     mut unowned: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     platform: JString<'caller>,
+    scope: JString<'caller>,
 ) -> jlong {
     unowned
         .with_env(|env: &mut Env| -> jni::errors::Result<jlong> {
@@ -111,9 +116,21 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_create<'caller>(
                 )?;
                 return Ok(-1);
             };
+            let scope = scope.to_string();
+            let client = if scope.is_empty() {
+                Client::new(Auth::Token, platform)
+            } else if let Ok(scope) = serde_json::from_str::<StorageScope>(&scope) {
+                Client::with_storage(Auth::Token, platform, scope)
+            } else {
+                env.throw_new(
+                    jni_str!("java/lang/IllegalArgumentException"),
+                    jni_str!("keryx: that is not an account storage scope"),
+                )?;
+                return Ok(-1);
+            };
             let mut clients = clients();
-            clients.push(Some(Entry {
-                client: Client::new(Auth::Token, platform),
+            let entry = Entry {
+                client,
                 join: None,
                 wanted: None,
                 call: None,
@@ -121,9 +138,34 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_create<'caller>(
                 chunks: HashMap::new(),
                 next_chunk: 0,
                 file_keys: HashMap::new(),
-            }));
+            };
+            clients.push(Some(entry));
             Ok(clients.len() as jlong - 1)
         })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// The caller keeps this identifier so an unconfirmed local save can be submitted again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_pouriya_keryx_Core_ulid<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+) -> JString<'caller> {
+    unowned
+        .with_env(
+            |env: &mut Env<'caller>| -> jni::errors::Result<JString<'caller>> {
+                match Ulid::new() {
+                    Ok(id) => env.new_string(id.to_string()),
+                    Err(_) => {
+                        env.throw_new(
+                            jni_str!("java/lang/IllegalStateException"),
+                            jni_str!("keryx: could not make a local ID"),
+                        )?;
+                        Ok(JString::default())
+                    }
+                }
+            },
+        )
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
@@ -181,15 +223,30 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_stepBytes<'caller>(
                             status: u16::try_from(number("status")?).ok()?,
                             bytes,
                         }),
-                        "set_photo" => Some(Input::Command {
-                            command: Command::SetPhoto {
+                        "file_store_read" => Some(Input::FileStoreResult {
+                            id: number("id")?,
+                            result: FileStoreResult::Read {
+                                bytes: Bytes(bytes),
+                            },
+                        }),
+                        "set_photo" => {
+                            let command = Command::SetPhoto {
                                 jpeg: bytes,
                                 thumbnail: serde_json::from_value::<Thumbnail>(
                                     input.get("thumbnail")?.clone(),
                                 )
                                 .ok()?,
-                            },
-                        }),
+                            };
+                            match input.get("id") {
+                                Some(id) => Some(Input::Submit {
+                                    id: serde_json::from_value(id.clone()).ok()?,
+                                    command: Box::new(command),
+                                    depends_on: Vec::new(),
+                                    new_ids: Vec::new(),
+                                }),
+                                None => Some(Input::Command { command }),
+                            }
+                        }
                         _ => None,
                     }
                 })
@@ -487,8 +544,30 @@ fn run<'caller>(
                     "chunk": chunk,
                 }))
             }
+            Output::FileStore { id, request } => match *request {
+                FileStoreRequest::Write { job, offset, bytes } => {
+                    let chunk = entry.park(bytes.0);
+                    Ok(serde_json::json!({
+                        "type": "file_store",
+                        "id": id,
+                        "request": { "type": "write", "job": job, "offset": offset, "chunk": chunk },
+                    }))
+                }
+                other => serde_json::to_value(Output::FileStore {
+                    id,
+                    request: Box::new(other),
+                }),
+            },
             other => serde_json::to_value(other).map(|mut value| {
                 keep_keys(&mut value, &mut entry.file_keys);
+                if let Some(files) = value
+                    .pointer_mut("/event/command/files")
+                    .and_then(Value::as_array_mut)
+                {
+                    for file in files.iter_mut().filter_map(Value::as_object_mut) {
+                        file.remove("key");
+                    }
+                }
                 value
             }),
         };

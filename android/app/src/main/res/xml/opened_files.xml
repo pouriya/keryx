@@ -2,4 +2,5 @@
 <!-- Only downloaded files, in the app's cache, can be handed to another app to open. -->
 <paths>
     <cache-path name="files" path="files/" />
+    <files-path name="attachments" path="attachments/" />
 </paths>

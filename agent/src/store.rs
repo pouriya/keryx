@@ -5,10 +5,15 @@
 
 use std::path::Path;
 
-use keryx_core::client::ScanAt;
-use keryx_core::protocol::{CallEvent, ChatEvent, ContentKind, Kind, MessageFrame};
+use keryx_core::client::{
+    ArchiveProblem, ArchiveRows, EventStoreRequest, EventStoreResult, EventTransaction,
+    PreviewScope, ScanAt, StorageError, StorageScope,
+};
+use keryx_core::protocol::{
+    Bytes, CallEvent, CallEventKind, ChatEvent, ContentKind, Kind, MessageFrame,
+};
 use keryx_core::ulid::Ulid;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 
 /// The schema, run once on a new file.
 const SCHEMA: &str = include_str!("agent.sql");
@@ -19,11 +24,107 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
     #[error("agent.db holds a row it cannot read: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("agent.db is version {0}, and this keryx-agent reads version 2")]
+    #[error("agent.db is version {0}, and this keryx-agent reads version 3")]
     Version(i64),
+    #[error("agent.db belongs to a different server or account")]
+    Scope,
+}
+
+impl Error {
+    pub fn storage(&self) -> StorageError {
+        match self {
+            Self::Json(_) | Self::Version(_) => StorageError::Corrupt,
+            Self::Scope => StorageError::ConflictingId,
+            Self::Database(error) => match error.sqlite_error_code() {
+                Some(ErrorCode::DiskFull) => StorageError::Full,
+                Some(
+                    ErrorCode::PermissionDenied
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::AuthorizationForStatementDenied,
+                ) => StorageError::PermissionDenied,
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => StorageError::Busy,
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => StorageError::Corrupt,
+                _ => StorageError::Io,
+            },
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy)]
+enum QueueKind {
+    Inbox = 0,
+    Outbox = 1,
+    Download = 2,
+}
+
+impl QueueKind {
+    fn record<T: serde::de::DeserializeOwned>(
+        self,
+        db: &Connection,
+        id: Ulid,
+    ) -> Result<Option<T>> {
+        let bytes: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT record FROM core_queue WHERE kind = ?1 AND id = ?2",
+                params![self as u8, blob(id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match bytes {
+            Some(bytes) => Some(serde_json::from_slice(&bytes)?),
+            None => None,
+        })
+    }
+
+    fn pending<T: serde::de::DeserializeOwned>(self, db: &Connection) -> Result<Vec<T>> {
+        let mut query = db.prepare(
+            "SELECT record FROM core_queue WHERE kind = ?1 AND complete = 0 ORDER BY submission_order",
+        )?;
+        let rows = query.query_map([self as u8], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(serde_json::from_slice(&row?)?);
+        }
+        Ok(result)
+    }
+
+    fn save(
+        self,
+        tx: &Transaction<'_>,
+        id: Ulid,
+        order: u64,
+        complete: bool,
+        record: &impl serde::Serialize,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT OR REPLACE INTO core_queue (kind, id, submission_order, complete, record)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                self as u8,
+                blob(id),
+                int(order),
+                complete,
+                serde_json::to_vec(record)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO core_queue_order (only_row, submission_order) VALUES (1, ?1)
+             ON CONFLICT (only_row) DO UPDATE SET submission_order = MAX(submission_order, excluded.submission_order)",
+            [int(order)],
+        )?;
+        Ok(())
+    }
+
+    fn remove(self, tx: &Transaction<'_>, id: Ulid) -> Result<()> {
+        tx.execute(
+            "DELETE FROM core_queue WHERE kind = ?1 AND id = ?2",
+            params![self as u8, blob(id)],
+        )?;
+        Ok(())
+    }
+}
 
 /// What may wake the loop, as the `event.kind` column numbers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +229,7 @@ pub enum OutgoingState {
     Sent = 1,
     Done = 2,
     Refused = 3,
+    Uncertain = 4,
 }
 
 /// One write in the outgoing queue.
@@ -137,8 +239,9 @@ pub struct OutgoingRow {
     pub run: Option<Ulid>,
     pub step: Option<u64>,
     pub n: Option<u64>,
-    pub chat: Ulid,
+    pub chat: Option<Ulid>,
     pub command: serde_json::Value,
+    pub new_ids: Vec<Ulid>,
     pub client_at: i64,
     pub state: OutgoingState,
     pub seq: Option<u64>,
@@ -382,26 +485,29 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
     })
 }
 
-const OUTGOING_COLUMNS: &str = "id, run, step, n, chat, command, client_at, state, seq, code";
+const OUTGOING_COLUMNS: &str =
+    "id, run, step, n, chat, command, client_at, state, seq, code, new_ids";
 
 fn outgoing_row(row: &Row<'_>) -> rusqlite::Result<OutgoingRow> {
     let state = match row.get::<_, i64>(7)? {
         0 => OutgoingState::Queued,
         1 => OutgoingState::Sent,
         2 => OutgoingState::Done,
-        _ => OutgoingState::Refused,
+        3 => OutgoingState::Refused,
+        _ => OutgoingState::Uncertain,
     };
     Ok(OutgoingRow {
         id: ulid_at(row, 0)?,
         run: opt_ulid_at(row, 1)?,
         step: opt_u64_at(row, 2)?,
         n: opt_u64_at(row, 3)?,
-        chat: ulid_at(row, 4)?,
+        chat: opt_ulid_at(row, 4)?,
         command: json_at(row, 5)?,
         client_at: row.get(6)?,
         state,
         seq: opt_u64_at(row, 8)?,
         code: row.get(9)?,
+        new_ids: chats_of(&row.get::<_, Vec<u8>>(10)?),
     })
 }
 
@@ -567,15 +673,273 @@ impl Store {
         let connection = Connection::open(directory.join("agent.db"))?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "DELETE")?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => connection.execute_batch(&format!(
-                "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version = 2;\nCOMMIT;"
+                "BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version = 3;\nCOMMIT;"
             ))?,
-            2 => {}
+            3 => {}
             other => return Err(Error::Version(other)),
         }
         Ok(Self { connection })
+    }
+
+    pub fn bind_scope(&self, scope: &StorageScope) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO core_scope (only_row, hostname, account) VALUES (1, ?1, ?2)",
+            params![scope.hostname, blob(scope.account)],
+        )?;
+        let matches = self.connection.query_row(
+            "SELECT hostname = ?1 AND account = ?2 FROM core_scope WHERE only_row = 1",
+            params![scope.hostname, blob(scope.account)],
+            |row| row.get(0),
+        )?;
+        match matches {
+            true => Ok(()),
+            false => Err(Error::Scope),
+        }
+    }
+
+    pub fn core_request(
+        &mut self,
+        request: EventStoreRequest,
+        wakes: &[NewEvent],
+        now: i64,
+    ) -> Result<EventStoreResult> {
+        match request {
+            EventStoreRequest::Load => {
+                let [first, second] = self.slots()?.map(|slot| slot.map(Bytes));
+                let last_order: i64 = self.connection.query_row(
+                    "SELECT COALESCE(MAX(submission_order), 0) FROM core_queue_order",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let last_order =
+                    u64::try_from(last_order).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok(EventStoreResult::Loaded {
+                    first,
+                    second,
+                    last_order,
+                    inbox: QueueKind::Inbox.pending(&self.connection)?,
+                    outbox: QueueKind::Outbox.pending(&self.connection)?,
+                    downloads: QueueKind::Download.pending(&self.connection)?,
+                })
+            }
+            EventStoreRequest::ReadOutbox { id } => Ok(EventStoreResult::Outbox {
+                record: QueueKind::Outbox.record(&self.connection, id)?,
+            }),
+            EventStoreRequest::Commit { transaction } => self.core_commit(*transaction, wakes, now),
+            EventStoreRequest::ReadRows {
+                chat,
+                before_seq,
+                limit,
+            } => self.core_rows(self.read_rows(chat, before_seq, limit)?),
+            EventStoreRequest::ScanRows { before, limit } => {
+                let (message_list, total) = self.scan_rows(before, limit)?;
+                Ok(EventStoreResult::Scanned {
+                    message_list,
+                    total,
+                })
+            }
+            EventStoreRequest::ReadAttachment { chat, seq } => self.core_rows(Rows {
+                message_list: self.attachment_rows(chat, seq)?,
+                call_list: Vec::new(),
+                chat_event_list: Vec::new(),
+            }),
+            EventStoreRequest::ReadPreviews { chat_list } => self.core_previews(&chat_list),
+            EventStoreRequest::Clear => {
+                let tx = self.connection.transaction()?;
+                tx.execute_batch(
+                    "DELETE FROM core_queue; DELETE FROM core_queue_order; DELETE FROM snapshot;
+                     DELETE FROM session; DELETE FROM rules_seen; DELETE FROM download_path;",
+                )?;
+                tx.commit()?;
+                Ok(EventStoreResult::Cleared)
+            }
+        }
+    }
+
+    pub fn download_paths(&self, job: Option<Ulid>) -> Result<Vec<String>> {
+        let mut query = self
+            .connection
+            .prepare("SELECT path FROM download_path WHERE ?1 IS NULL OR job = ?1")?;
+        let rows = query.query_map([opt_blob(job)], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn remember_download_path(&self, job: Ulid, path: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO download_path (job, path) VALUES (?1, ?2)",
+            params![blob(job), path],
+        )?;
+        if self.download_paths(Some(job))? != [path] {
+            return Err(Error::Scope);
+        }
+        Ok(())
+    }
+
+    pub fn forget_download_path(&self, job: Ulid) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM download_path WHERE job = ?1", [blob(job)])?;
+        Ok(())
+    }
+
+    fn core_commit(
+        &mut self,
+        changes: EventTransaction,
+        wakes: &[NewEvent],
+        now: i64,
+    ) -> Result<EventStoreResult> {
+        let tx = self.connection.transaction()?;
+        if let Some(record) = changes.inbox_insert {
+            if let Some(existing) = QueueKind::Inbox.record(&tx, record.id)? {
+                return Ok(EventStoreResult::Duplicate { existing });
+            }
+            QueueKind::Inbox.save(&tx, record.id, record.order, false, &record)?;
+        }
+        if let Some(record) = changes.outbox_insert {
+            if let Some(existing) = QueueKind::Outbox.record(&tx, record.id)? {
+                return Ok(EventStoreResult::DuplicateOutbox { existing });
+            }
+            QueueKind::Outbox.save(&tx, record.id, record.order, record.completed, &record)?;
+        }
+        for record in changes.inbox_update {
+            QueueKind::Inbox.save(&tx, record.id, record.order, false, &record)?;
+        }
+        for id in changes.inbox_complete {
+            QueueKind::Inbox.remove(&tx, id)?;
+        }
+        for record in changes.outbox_update {
+            QueueKind::Outbox.save(&tx, record.id, record.order, record.completed, &record)?;
+        }
+        for record in changes.download_update {
+            QueueKind::Download.save(&tx, record.id, record.order, false, &record)?;
+        }
+        for id in changes.download_remove {
+            QueueKind::Download.remove(&tx, id)?;
+        }
+        if let Some(archive) = changes.archive {
+            Self::write_rows(
+                &tx,
+                &archive.message_list,
+                &archive.call_list,
+                &archive.chat_event_list,
+            )?;
+            for problem in archive.message_problem_list {
+                match problem.problem {
+                    Some(reason) => tx.execute(
+                        "INSERT OR REPLACE INTO message_problem (chat, seq, problem) VALUES (?1, ?2, ?3)",
+                        params![blob(problem.chat), int(problem.seq), serde_json::to_string(&reason)?],
+                    )?,
+                    None => tx.execute(
+                        "DELETE FROM message_problem WHERE chat = ?1 AND seq = ?2",
+                        params![blob(problem.chat), int(problem.seq)],
+                    )?,
+                };
+            }
+        }
+        if let Some(snapshot) = changes.snapshot {
+            Self::write_slot(&tx, snapshot.slot, &snapshot.bytes.0, now)?;
+        }
+        for marker in changes.rules_seen {
+            tx.execute(
+                "INSERT OR IGNORE INTO rules_seen (chat, topic) VALUES (?1, ?2)",
+                params![blob(marker.chat), blob(marker.topic.unwrap_or(Ulid::ZERO))],
+            )?;
+        }
+        let mut kept = Vec::new();
+        for wake in wakes {
+            if let Some(id) = Self::write_event(&tx, wake, now)? {
+                kept.push((id, wake.kind));
+            }
+        }
+        tx.commit()?;
+        for (id, kind) in kept {
+            tracing::debug!(event = %id, kind = kind.name(), "event kept");
+        }
+        Ok(EventStoreResult::Committed)
+    }
+
+    fn attachment_rows(&self, chat: Ulid, seq: u64) -> Result<Vec<MessageFrame>> {
+        let mut statement = self.connection.prepare(
+            "SELECT frame FROM message WHERE chat = ?1 AND (seq = ?2 OR (kind = 1 AND pointer = ?2)) ORDER BY seq",
+        )?;
+        let rows = statement.query_map(params![blob(chat), int(seq)], |row| row.get(0))?;
+        frames(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn problems(&self, messages: &[MessageFrame]) -> Result<Vec<ArchiveProblem>> {
+        let mut query = self
+            .connection
+            .prepare("SELECT problem FROM message_problem WHERE chat = ?1 AND seq = ?2")?;
+        let mut list = Vec::new();
+        for row in messages {
+            let problem: Option<String> = query
+                .query_row(params![blob(row.chat), int(row.seq)], |row| row.get(0))
+                .optional()?;
+            if let Some(problem) = problem {
+                list.push(ArchiveProblem {
+                    chat: row.chat,
+                    seq: row.seq,
+                    problem: Some(serde_json::from_str(&problem)?),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn core_rows(&self, rows: Rows) -> Result<EventStoreResult> {
+        Ok(EventStoreResult::Archive {
+            rows: ArchiveRows {
+                message_problem_list: self.problems(&rows.message_list)?,
+                message_list: rows.message_list,
+                call_list: rows.call_list,
+                chat_event_list: rows.chat_event_list,
+            },
+        })
+    }
+
+    fn core_previews(&self, scopes: &[PreviewScope]) -> Result<EventStoreResult> {
+        let mut rows = ArchiveRows::default();
+        let mut newest = self.connection.prepare(
+            "SELECT seq, topic, content_kind FROM message WHERE chat = ?1 AND seq <= ?2
+             AND thread_seq IS NULL AND (kind IN (4, 5) OR (kind = 0 AND content_kind IS NOT 14)) ORDER BY seq DESC",
+        )?;
+        for scope in scopes {
+            let mut candidates = newest.query(params![blob(scope.chat), int(scope.through_seq)])?;
+            let mut last = None;
+            while let Some(candidate) = candidates.next()? {
+                let topic = opt_ulid_at(candidate, 1)?;
+                if topic.is_some_and(|topic| !scope.topic_list.contains(&topic)) {
+                    continue;
+                }
+                let seq = opt_u64_at(candidate, 0)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                let kind: Option<u8> = candidate.get(2)?;
+                if last.is_none() {
+                    last = Some(seq);
+                    rows.message_list
+                        .extend(self.attachment_rows(scope.chat, seq)?);
+                    if kind == Some(ContentKind::Call.into()) {
+                        let calls = self.read_rows(scope.chat, seq.checked_add(1), 1)?.call_list;
+                        rows.call_list.extend(
+                            calls
+                                .into_iter()
+                                .filter(|row| row.kind == CallEventKind::End),
+                        );
+                    }
+                }
+                if kind != Some(ContentKind::Call.into()) {
+                    if last != Some(seq) {
+                        rows.message_list
+                            .extend(self.attachment_rows(scope.chat, seq)?.into_iter().take(1));
+                    }
+                    break;
+                }
+            }
+        }
+        rows.message_problem_list = self.problems(&rows.message_list)?;
+        Ok(EventStoreResult::Previews { rows })
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -599,7 +963,11 @@ impl Store {
     }
 
     pub fn save_slot(&self, slot: u8, bytes: &[u8], now: i64) -> Result<()> {
-        self.connection.execute(
+        Self::write_slot(&self.connection, slot, bytes, now)
+    }
+
+    fn write_slot(db: &Connection, slot: u8, bytes: &[u8], now: i64) -> Result<()> {
+        db.execute(
             "INSERT OR REPLACE INTO snapshot (slot, bytes, saved_at) VALUES (?1, ?2, ?3)",
             params![slot, bytes, now],
         )?;
@@ -647,6 +1015,17 @@ impl Store {
         chat_event_list: &[ChatEvent],
     ) -> Result<()> {
         let transaction = self.connection.transaction()?;
+        Self::write_rows(&transaction, message_list, call_list, chat_event_list)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn write_rows(
+        transaction: &Transaction<'_>,
+        message_list: &[MessageFrame],
+        call_list: &[CallEvent],
+        chat_event_list: &[ChatEvent],
+    ) -> Result<()> {
         for message in message_list {
             let chat = blob(message.chat);
             let removed = message.kind.is_none();
@@ -658,7 +1037,7 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 if !was_removed {
-                    stale_loops(&transaction, message.chat, message.seq)?;
+                    stale_loops(transaction, message.chat, message.seq)?;
                 }
                 transaction.execute(
                     "DELETE FROM call_row WHERE chat = ?1 AND call_seq = ?2",
@@ -676,6 +1055,7 @@ impl Store {
                     let wiped = MessageFrame {
                         chat: message.chat,
                         seq: u64::try_from(seq).unwrap_or(0),
+                        hidden: message.hidden,
                         device: None,
                         kind: None,
                         content_kind: None,
@@ -702,16 +1082,15 @@ impl Store {
                     )?;
                 }
             }
-            let verb = if removed {
-                "INSERT OR REPLACE"
-            } else {
-                "INSERT OR IGNORE"
-            };
             let changed = transaction.execute(
-                &format!(
-                    "{verb} INTO message (chat, seq, kind, content_kind, device, pointer, topic, \
-                     thread_seq, saved_at, frame) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
-                ),
+                "INSERT INTO message (chat, seq, kind, content_kind, device, pointer, topic,
+                 thread_seq, saved_at, frame) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (chat, seq) DO UPDATE SET kind = excluded.kind,
+                   content_kind = excluded.content_kind, device = excluded.device, pointer = excluded.pointer,
+                   topic = excluded.topic, thread_seq = excluded.thread_seq, saved_at = excluded.saved_at,
+                   frame = excluded.frame
+                 WHERE json_extract(message.frame, '$.hidden') = 1
+                    OR (message.kind IS NOT NULL AND excluded.kind IS NULL)",
                 params![
                     chat,
                     int(message.seq),
@@ -729,7 +1108,7 @@ impl Store {
                 && matches!(message.kind, Some(Kind::Edit | Kind::Delete))
                 && let Some(seq) = message.pointer_seq
             {
-                stale_loops(&transaction, message.chat, seq)?;
+                stale_loops(transaction, message.chat, seq)?;
             }
         }
         for event in call_list {
@@ -759,7 +1138,6 @@ impl Store {
                 ],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -1105,9 +1483,12 @@ impl Store {
     /// Keeps an event, unless one of the same kind about the same message is kept already, as a
     /// sync's step back hands over what was already here. Answers its id when kept.
     pub fn add_event(&self, event: &NewEvent, now: i64) -> Result<Option<Ulid>> {
+        Self::write_event(&self.connection, event, now)
+    }
+
+    fn write_event(db: &Connection, event: &NewEvent, now: i64) -> Result<Option<Ulid>> {
         if let (Some(chat), Some(seq)) = (event.chat, event.seq) {
-            let kept: Option<i64> = self
-                .connection
+            let kept: Option<i64> = db
                 .query_row(
                     "SELECT 1 FROM event WHERE kind = ?1 AND chat = ?2 AND seq = ?3",
                     params![event.kind as u8, blob(chat), int(seq)],
@@ -1120,7 +1501,7 @@ impl Store {
         }
         let id = new_id();
         let state = if event.until.is_some() { 2 } else { 0 };
-        self.connection.execute(
+        db.execute(
             "INSERT INTO event (id, kind, chat, topic, thread_seq, seq, body, received_at, state, \
              until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
@@ -1293,60 +1674,95 @@ impl Store {
     pub fn add_outgoing(&self, row: &OutgoingRow, now: i64) -> Result<()> {
         self.connection.execute(
             "INSERT INTO outgoing (id, run, step, n, chat, command, client_at, state, seq, code, \
-             at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             at, new_ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 blob(row.id),
                 opt_blob(row.run),
                 opt_int(row.step),
                 opt_int(row.n),
-                blob(row.chat),
+                opt_blob(row.chat),
                 serde_json::to_string(&row.command)?,
                 row.client_at,
                 row.state as u8,
                 opt_int(row.seq),
                 row.code,
-                now
+                now,
+                chats_blob(&row.new_ids)
             ],
         )?;
         Ok(())
     }
 
-    pub fn set_outgoing(
-        &self,
+    pub fn update_script_action(
+        &mut self,
         id: Ulid,
         state: OutgoingState,
         seq: Option<u64>,
         code: Option<&str>,
+        wake: bool,
         now: i64,
-    ) -> Result<()> {
-        self.connection.execute(
-            "UPDATE outgoing SET state = ?2, seq = COALESCE(?3, seq), code = ?4, at = ?5 \
-             WHERE id = ?1",
+    ) -> Result<bool> {
+        let tx = self.connection.transaction()?;
+        let row = tx
+            .query_row(
+                &format!("SELECT {OUTGOING_COLUMNS} FROM outgoing WHERE id = ?1"),
+                [blob(id)],
+                outgoing_row,
+            )
+            .optional()?;
+        let Some(row) = row else { return Ok(false) };
+        let wake = wake && (row.run.is_some() || row.n.is_some());
+        if row.state == state && row.seq == seq && row.code.as_deref() == code {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE outgoing SET state = ?2, seq = COALESCE(?3, seq), code = ?4, at = ?5 WHERE id = ?1",
             params![blob(id), state as u8, opt_int(seq), code, now],
         )?;
         if state == OutgoingState::Done
             && let Some(seq) = seq
         {
-            self.connection.execute(
-                "INSERT OR IGNORE INTO run_message (run, chat, seq) \
-                 SELECT run.id, outgoing.chat, ?2 FROM outgoing JOIN run ON run.id = outgoing.run \
-                 WHERE outgoing.id = ?1 AND run.chat IS NOT NULL AND run.stale = 0",
+            tx.execute(
+                "INSERT OR IGNORE INTO run_message (run, chat, seq)
+                 SELECT run.id, outgoing.chat, ?2 FROM outgoing JOIN run ON run.id = outgoing.run
+                 WHERE outgoing.id = ?1 AND outgoing.chat IS NOT NULL AND run.chat IS NOT NULL AND run.stale = 0",
                 params![blob(id), int(seq)],
             )?;
         }
-        Ok(())
-    }
-
-    pub fn outgoing_run(&self, id: Ulid) -> Result<Option<Ulid>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT run FROM outgoing WHERE id = ?1",
-                params![blob(id)],
-                |row| opt_ulid_at(row, 0),
-            )
-            .optional()?
-            .flatten())
+        if wake {
+            let scope = match row.run {
+                Some(run) => tx
+                    .query_row(
+                        "SELECT chat, topic, thread_seq FROM run WHERE id = ?1",
+                        [blob(run)],
+                        |row| {
+                            Ok((
+                                opt_ulid_at(row, 0)?,
+                                opt_ulid_at(row, 1)?,
+                                opt_u64_at(row, 2)?,
+                            ))
+                        },
+                    )
+                    .optional()?,
+                None => None,
+            };
+            let (chat, topic, thread_seq) = scope.unwrap_or((None, None, None));
+            Self::write_event(
+                &tx,
+                &NewEvent {
+                    kind: EventKind::Sent,
+                    chat,
+                    topic,
+                    thread_seq,
+                    seq: None,
+                    until: None,
+                    body: serde_json::json!({ "outgoing": id.to_string(), "seq": seq, "code": code, "seconds": null }),
+                },
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(wake)
     }
 
     /// What is still to go or to be answered, oldest first.

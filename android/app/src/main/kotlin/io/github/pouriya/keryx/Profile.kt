@@ -211,14 +211,24 @@ internal class Profiles(
                 presence.clear()
                 presenceText.clear()
             }
-            is Event.ProfileSaved -> {
-                saving.value = false
-                uploading.value = null
-                saves.value += 1
-                me?.let { shown[it]?.photo?.id }?.let(::bump)
+            is Event.Outbox -> {
+                if (event.id == pendingSave) {
+                    val code = event.failureCode()
+                    if (event.status.state == "succeeded") {
+                        pendingSave = null
+                        saving.value = false
+                        uploading.value = null
+                        saves.value += 1
+                        me?.let { shown[it]?.photo?.id }?.let(::bump)
+                    } else if (code != null) {
+                        pendingSave = null
+                        saving.value = false
+                        refusal.value = Event.Error(code, "")
+                    }
+                }
             }
             is Event.Error ->
-                if (saving.value || uploading.value != null) {
+                if (pendingSave == null && (saving.value || uploading.value != null)) {
                     refusal.value = event
                     saving.value = false
                     uploading.value = null
@@ -281,10 +291,12 @@ internal class Profiles(
     }
 
     /** Sends an editor's change, which closes it once saved or shows the refusal. */
+    private var pendingSave: String? = null
+
     fun save(command: Command) {
         refusal.value = null
         saving.value = true
-        engine.send(command)
+        pendingSave = engine.submit(command)
     }
 
     fun setPhoto(
@@ -294,10 +306,10 @@ internal class Profiles(
     ) {
         refusal.value = null
         uploading.value = cropped.asImageBitmap()
-        engine.setPhoto(jpeg, thumbnail)
+        pendingSave = engine.setPhoto(jpeg, thumbnail)
     }
 
-    fun removePhoto() = engine.send(Command.RemovePhoto)
+    fun removePhoto() = save(Command.RemovePhoto)
 }
 
 internal val LocalProfiles = staticCompositionLocalOf<Profiles?> { null }
@@ -404,6 +416,8 @@ internal fun ProfileScreen(
     onAgents: () -> Unit,
     onOwner: (String) -> Unit,
     onLogOut: () -> Unit,
+    onAccounts: () -> Unit,
+    onQueue: () -> Unit,
     theme: String,
     onTheme: (String) -> Unit,
     language: String,
@@ -494,6 +508,8 @@ internal fun ProfileScreen(
                     onAgents,
                     onOwner,
                     onLogOut,
+                    onAccounts,
+                    onQueue,
                     Looks(theme, onTheme, language, onLanguage),
                 )
             }
@@ -543,6 +559,8 @@ private fun Page(
     onAgents: () -> Unit,
     onOwner: (String) -> Unit,
     onLogOut: () -> Unit,
+    onAccounts: () -> Unit,
+    onQueue: () -> Unit,
     looks: Looks,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -650,6 +668,12 @@ private fun Page(
                         },
                         { Line(Glyphs.devices, stringResource(R.string.devices), null, ink, chevron = true, onClick = onDevices) },
                         { Line(Glyphs.cpu, stringResource(R.string.agents_title), null, ink, chevron = true, onClick = onAgents) },
+                        {
+                            Line(Glyphs.person, stringResource(R.string.queue_accounts), null, ink, chevron = true, onClick = onAccounts)
+                        },
+                        {
+                            Line(Glyphs.info, stringResource(R.string.queue_actions), null, ink, chevron = true, onClick = onQueue)
+                        },
                     ),
                 )
                 Spacer(Modifier.height(12.dp))
@@ -854,7 +878,7 @@ private fun FullPhoto(
 private fun heroTone(state: String?): Color? =
     when (state) {
         "online" -> Color(0xFF7EE2A0)
-        "call" -> Color(0xFFFF8A8A)
+        "busy" -> Color(0xFFFF8A8A)
         "away" -> Color(0xFFFFC27A)
         "trouble" -> troubleTone(dark = true)
         else -> null
@@ -1245,37 +1269,26 @@ private fun UsernameEditor(
     close: () -> Unit,
 ) {
     var name by remember { mutableStateOf(current) }
-    var password by remember { mutableStateOf("") }
-    var noPassword by remember { mutableStateOf(false) }
     var waitFor by remember { mutableStateOf<Int?>(null) }
     val focus = remember { FocusRequester() }
     ClosesWhenSaved(profiles, waitFor, close)
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val saving = profiles.saving.value
     val refusal = profiles.refusal.value?.takeIf { waitFor != null && !saving }
-    val wrongPassword = refusal?.code == "bad_password"
     val nameError =
-        when {
-            refusal == null || wrongPassword -> null
-            refusal.code == "username_taken" -> stringResource(R.string.profile_username_taken)
-            else -> refusal.message
-        }
-    val passwordError =
-        when {
-            noPassword -> stringResource(R.string.setup_need_password)
-            wrongPassword -> stringResource(R.string.profile_password_wrong)
-            else -> null
+        when (refusal?.code) {
+            null -> null
+            "username_taken" -> stringResource(R.string.profile_username_taken)
+            else -> queueError(refusal.code, refusal.message)
         }
     EditorPage {
         EditorBar(stringResource(R.string.username), ink, saving, close) {
             val wanted = name.trim()
-            when {
-                wanted == current -> close()
-                password.isEmpty() -> noPassword = true
-                else -> {
-                    waitFor = profiles.saves.value + 1
-                    profiles.save(Command.SetNames(username = wanted, password = password))
-                }
+            if (wanted == current) {
+                close()
+            } else {
+                waitFor = profiles.saves.value + 1
+                profiles.save(Command.SetNames(username = wanted))
             }
         }
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -1294,25 +1307,18 @@ private fun UsernameEditor(
                 keyboard = KeyboardType.Ascii,
             )
             if (nameError != null) Under(nameError, null, ink) else Hint(stringResource(R.string.profile_username_rules), ink)
-            Label(stringResource(R.string.password), ink, 18.dp)
-            Field(
-                password,
-                {
-                    password = it
-                    noPassword = false
-                    if (wrongPassword) waitFor = null
-                },
-                ink,
-                bad = passwordError != null,
-                ltr = true,
-                keyboard = KeyboardType.Password,
-                hidden = true,
-            )
-            Under(passwordError, null, ink)
             Hint(stringResource(R.string.profile_username_note), ink, 14.dp)
         }
     }
 }
+
+@Composable
+private fun queueError(
+    code: String,
+    message: String,
+): String =
+    StorageError.entries.firstOrNull { it.code() == code }?.let { stringResource(storageLabel(it)) }
+        ?: message.ifBlank { stringResource(R.string.queue_failed, code) }
 
 @Composable
 private fun BioEditor(
@@ -1826,11 +1832,11 @@ internal fun Glyph(
     }
 }
 
-/** Each state's dot, from `tmp/design/presence.html`: green online, red in a call, orange away. */
+/** Each state's dot, from `tmp/design/presence.html`: green online, red busy, orange away. */
 internal fun presenceTone(state: String?): Color? =
     when (state) {
         "online" -> Color(0xFF2EAD5B)
-        "call" -> Color(0xFFD94040)
+        "busy" -> Color(0xFFD94040)
         "away" -> Color(0xFFE8912D)
         "trouble" -> Color(0xFFF1BF40)
         else -> null
@@ -1903,7 +1909,7 @@ internal fun presenceLine(item: PresenceItem?): String? {
     item ?: return null
     when (item.state) {
         "online" -> return stringResource(R.string.presence_online)
-        "call" -> return stringResource(R.string.presence_call)
+        "busy" -> return stringResource(R.string.presence_busy)
         "away" -> return stringResource(R.string.presence_away)
         "trouble" -> return stringResource(R.string.agent_trouble)
     }
@@ -1924,7 +1930,7 @@ internal fun presenceLine(item: PresenceItem?): String? {
 internal fun presenceState(state: String?): String? =
     when (state) {
         "online" -> stringResource(R.string.presence_state_online)
-        "call" -> stringResource(R.string.presence_state_call)
+        "busy" -> stringResource(R.string.presence_state_busy)
         "away" -> stringResource(R.string.presence_state_away)
         "trouble" -> stringResource(R.string.agent_trouble)
         else -> null

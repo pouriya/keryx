@@ -7,11 +7,59 @@
 //! | 1 | Is typing, stop typing | Next |
 //! | 2 | Content of any kind, edit, delete | In the order sent |
 //!
-//! **Memory only**, so a client must show a message as pending until its sequence id arrives.
-//! The queue knows nothing about what it carries, and the encrypted reply or reaction is built
-//! only once [`Queue::take_next`] hands back its target's sequence id.
+//! `Queue` is the legacy in-memory scheduler. It knows nothing about what it carries and hands
+//! back a reply or reaction once its target has a sequence id. Storage-bound workers use durable
+//! inbox and outbox records.
 
 use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::Bytes;
+use crate::ulid::Ulid;
+
+/// The incoming scheduler processes ready inbox records in this order.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxPriority {
+    Keys,
+    Result,
+    Update,
+}
+
+/// One locally committed incoming batch. The order number breaks ties within a priority.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(missing_as_null))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxRecord {
+    pub id: Ulid,
+    pub order: u64,
+    pub priority: InboxPriority,
+    pub chat: Option<Ulid>,
+    pub sealed: Bytes,
+}
+
+/// Key changes are considered before ordinary outgoing actions.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxPriority {
+    Keys,
+    Action,
+}
+
+/// A durable outgoing action and its current attempt, sealed together by core.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(missing_as_null))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub id: Ulid,
+    pub order: u64,
+    pub priority: OutboxPriority,
+    pub chat: Option<Ulid>,
+    /// Completed records are local duplicate receipts, excluded from the queue load.
+    pub completed: bool,
+    pub sealed: Bytes,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -68,10 +116,15 @@ impl<T> Default for Queue<T> {
 }
 
 impl<T: Clone> Queue<T> {
-    /// Add something to send, and get the id later calls refer to it by.
-    pub fn push(&mut self, level: Level, item: T, target: Target) -> u64 {
+    pub(crate) fn reserve_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// Add something to send, and get the id later calls refer to it by.
+    pub fn push(&mut self, level: Level, item: T, target: Target) -> u64 {
+        let id = self.reserve_id();
         let entry = Entry {
             id,
             level,

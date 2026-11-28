@@ -7,6 +7,10 @@ use std::fs;
 use std::time::Duration;
 
 use common::{FakeHttp, World, request_text, scripted, step_of, system_of, tool_output, wake_on};
+use keryx_agent::store::{OutgoingRow, OutgoingState, Store};
+use keryx_core::client::Command;
+use keryx_core::protocol::TopicName;
+use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -357,6 +361,33 @@ show(file.remove("tmp/missing.txt"))
     for action in &step.actions {
         assert!(!action.to_string().contains("hello"), "{action}");
     }
+}
+
+#[test]
+fn scripts_can_upload_then_download_through_the_durable_queue() {
+    let mut world = World::start(
+        scripted(some(&[r#"
+c = "$CHAT"
+show(file.write("tmp/durable-file.txt", "durable upload"))
+sent, error = keryx.send_files(c, ["tmp/durable-file.txt"], kind="doc")
+show((sent, error))
+downloaded, error = keryx.download(c, sent["seq"])
+show((downloaded, error))
+show(file.read(downloaded["path"]))
+show(keryx.download(c, sent["seq"]))
+"#])),
+        "",
+        "",
+    );
+    let step = &world.steps("transfer files", 1)[0];
+    let seq = step.value(1)["seq"].as_u64().unwrap();
+    let downloaded = step.value(2);
+    assert_eq!(
+        downloaded["path"],
+        format!("chats/{}/{seq}-durable-file.txt", world.chat)
+    );
+    assert_eq!(step.value(3)["text"], "durable upload");
+    assert_eq!(step.value(4), downloaded);
 }
 
 #[test]
@@ -1270,6 +1301,45 @@ show(keryx.message_list(g, topic="general"))
     // The owner was put straight in and reads the agent's messages there.
     world.owner.pump_until(&format!("ready {group}"));
     world.owner.pump_until(&format!("msg {group} "));
+
+    // Recover a topic creation saved before core could ask for the server ID.
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+    world.agent.kill();
+    let chat = Ulid::parse(&group).unwrap();
+    let draft = Ulid::new().unwrap();
+    let command = Command::Topics {
+        chat,
+        on: true,
+        topic_list: vec![TopicName {
+            id: draft,
+            name: "After restart".to_string(),
+            place: 1,
+        }],
+    };
+    {
+        let store = Store::open(&world.agent.directory).unwrap();
+        store
+            .add_outgoing(
+                &OutgoingRow {
+                    id: Ulid::new().unwrap(),
+                    run: None,
+                    step: None,
+                    n: Some(0),
+                    chat: Some(chat),
+                    command: serde_json::to_value(command).unwrap(),
+                    new_ids: vec![draft],
+                    client_at: Ulid::now(),
+                    state: OutgoingState::Queued,
+                    seq: None,
+                    code: None,
+                },
+                Ulid::now(),
+            )
+            .unwrap();
+    }
+    world.agent.restart();
+    let prefix = format!("topics {group} ");
+    while !world.owner.pump_until(&prefix).ends_with("count=2") {}
 }
 
 #[test]

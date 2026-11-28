@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keryx_core::protocol::{
-    AccountBrief, ActionKind, AgentItem, Audience, Bytes, CallEvent, CallEventKind, ChatAction,
-    ChatDevice, ChatEvent, ChatFolders, ChatItem, ChatOptions, ChatProfileItem, ChatRole, ChatType,
-    ContentKind, DeviceItem, DeviceLogItem, DraftItem, FindableItem, FolderItem, FoundChat,
-    GENERAL_TOPIC, InvitationItem, KeyPackageItem, Kind, KvChange, KvItem, KvReply, LineAction,
-    LineBody, MarkItem, MessageFrame, PlaceSeen, ProfileKeyItem, ProfileReply, RequestItem,
-    RequestState, SessionItem, SignedProfile, StickerItem, StickerPack, SyncPosition, TimesItem,
-    TopicItem, TopicOptionsBody, TopicProfileItem, TopicWrite, WrapEntry,
+    AccountBrief, ActionKind, AgentBootstrap, AgentEndTarget, AgentItem, Audience, Bytes,
+    CallEvent, CallEventKind, ChatAction, ChatDevice, ChatEvent, ChatFolders, ChatItem,
+    ChatOptions, ChatProfileItem, ChatRole, ChatType, ContentKind, DeviceItem, DeviceLogItem,
+    DraftItem, FindableItem, FolderItem, FoundChat, GENERAL_TOPIC, InvitationItem, KeyPackageItem,
+    Kind, KvChange, KvItem, KvReply, LineAction, LineBody, MarkItem, MessageFrame, PlaceSeen,
+    ProfileKeyItem, ProfileReply, RequestItem, RequestState, SessionItem, SignedProfile,
+    StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicOptionsBody,
+    TopicProfileItem, TopicWrite, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 use rusqlite::types::Type;
@@ -36,6 +37,8 @@ use super::{
 
 /// How long a connection waits for a lock another process holds, such as a backup.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The 84-day lifetime OpenMLS gives each initial package.
+const KEY_PACKAGE_LIFETIME_MS: i64 = 84 * 24 * 60 * 60 * 1000;
 
 const MESSAGE_COLUMNS: &str = "conversation_id, seq, device_id, kind, content_kind, encrypted, \
      epoch, pointer_seq, client_sent_at, server_saved_at, body, signature, topic_id, thread_seq";
@@ -404,6 +407,7 @@ fn message_frame(row: &Row<'_>) -> rusqlite::Result<MessageFrame> {
     Ok(MessageFrame {
         chat: Ulid::from_bytes(row.get(0)?),
         seq: unsigned(row.get(1)?),
+        hidden: false,
         device: opt_id(row.get(2)?),
         kind: opt_numbered(row.get(3)?)?,
         content_kind: opt_numbered(row.get(4)?)?,
@@ -417,6 +421,18 @@ fn message_frame(row: &Row<'_>) -> rusqlite::Result<MessageFrame> {
         body: body.map(Bytes),
         signature: signature.map(Bytes),
     })
+}
+
+/// Uses the visibility column selected for a member's sync or range repair.
+fn member_message(row: &Row<'_>) -> rusqlite::Result<MessageFrame> {
+    if row.get(14)? {
+        return Ok(MessageFrame::hidden(
+            Ulid::from_bytes(row.get(0)?),
+            unsigned(row.get(1)?),
+            row.get(9)?,
+        ));
+    }
+    message_frame(row)
 }
 
 fn chat_event_row(row: &Row<'_>) -> rusqlite::Result<ChatEvent> {
@@ -590,6 +606,7 @@ fn write_line(
     Ok(Some(MessageFrame {
         chat,
         seq: unsigned(seq),
+        hidden: false,
         device: Some(device),
         kind: Some(Kind::Line),
         content_kind: None,
@@ -684,19 +701,25 @@ fn chat_options(connection: &Connection, chat: Ulid) -> rusqlite::Result<ChatOpt
 /// General's id where its own settings are kept, as SQL: all zeros. Lists of live topics leave it out.
 const GENERAL_SQL: &str = "X'00000000000000000000000000000000'";
 
-/// Leaves out a message in a hidden topic, or an edit of one, unless the account in `?9` sees it:
-/// the chat's owners and moderators, and the topic's own moderators.
-const HIDDEN_FROM: &str = "NOT EXISTS (SELECT 1 FROM topic t
-     WHERE t.conversation_id = message.conversation_id AND t.hidden = 1 AND t.removed = 0
-     AND t.id = COALESCE(message.topic_id, (SELECT p.topic_id FROM message p
-                WHERE p.conversation_id = message.conversation_id AND p.seq = message.pointer_seq
-                AND message.kind = 1))
-     AND NOT EXISTS (SELECT 1 FROM member m WHERE m.conversation_id = t.conversation_id
-                     AND m.account_id = ?9 AND m.is_owner = 1)
-     AND NOT EXISTS (SELECT 1 FROM member_role r WHERE r.conversation_id = t.conversation_id
-                     AND r.account_id = ?9)
-     AND NOT EXISTS (SELECT 1 FROM topic_moderator d WHERE d.conversation_id = t.conversation_id
-                     AND d.topic_id = t.id AND d.account_id = ?9))";
+/// The topic governing a message, edit or delete. A delete keeps its own visibility even after
+/// it has wiped the target.
+const MESSAGE_TOPIC: &str = "COALESCE(message.topic_id, message.delete_topic_id,
+    (SELECT p.topic_id FROM message p WHERE p.conversation_id = message.conversation_id
+     AND p.seq = message.pointer_seq AND message.kind = 1))";
+
+/// A hidden topic's rows are visible to its moderators and the chat's owners and moderators.
+fn topic_hidden_from(chat: &str, topic: &str, viewer: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM topic t WHERE t.conversation_id = {chat}
+         AND t.id = {topic} AND t.hidden = 1
+         AND NOT EXISTS (SELECT 1 FROM member own WHERE own.conversation_id = t.conversation_id
+                         AND own.account_id = {viewer} AND own.is_owner = 1)
+         AND NOT EXISTS (SELECT 1 FROM member_role r WHERE r.conversation_id = t.conversation_id
+                         AND r.account_id = {viewer})
+         AND NOT EXISTS (SELECT 1 FROM topic_moderator d WHERE d.conversation_id = t.conversation_id
+                         AND d.topic_id = t.id AND d.account_id = {viewer}))"
+    )
+}
 
 /// One topic's settings, moderators and sealed profile, General's under the all-zero id. `None` when
 /// it is not a live topic of the chat.
@@ -801,13 +824,9 @@ fn hidden_from(
     topic: Ulid,
     account: Ulid,
 ) -> rusqlite::Result<bool> {
+    let hidden = topic_hidden_from("?1", "?2", "?3");
     connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM topic WHERE conversation_id = ?1 AND id = ?2 AND hidden = 1)
-         AND NOT EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1 AND account_id = ?3
-                         AND is_owner = 1)
-         AND NOT EXISTS (SELECT 1 FROM member_role WHERE conversation_id = ?1 AND account_id = ?3)
-         AND NOT EXISTS (SELECT 1 FROM topic_moderator WHERE conversation_id = ?1 AND topic_id = ?2
-                         AND account_id = ?3)",
+        &format!("SELECT {hidden}"),
         params![chat.bytes(), topic.bytes(), account.bytes()],
         |row| row.get(0),
     )
@@ -1024,7 +1043,10 @@ fn sync_rows<T>(
     };
     let n = n.unwrap_or("0");
     let scope = match chat {
-        Some(_) => "conversation_id = ?1",
+        Some(_) => {
+            "conversation_id = ?1 AND EXISTS (SELECT 1 FROM member
+                    WHERE conversation_id = ?1 AND account_id = ?9)"
+        }
         None => "conversation_id IN (SELECT conversation_id FROM member WHERE account_id = ?1)",
     };
     let scope_id = match chat {
@@ -1057,13 +1079,13 @@ fn sync_rows<T>(
             )
         }
     };
-    if !seen.is_empty() {
+    let mut statement = connection.prepare(&query)?;
+    if statement.parameter_index("?9")?.is_some() {
         while value_list.len() < 8 {
             value_list.push(rusqlite::types::Value::Null);
         }
         value_list.push(account.bytes().to_vec().into());
     }
-    let mut statement = connection.prepare(&query)?;
     let mut row_list = Vec::new();
     for row in statement.query_map(rusqlite::params_from_iter(value_list), row_of)? {
         row_list.push(row?);
@@ -1366,6 +1388,15 @@ impl Storage for Sqlite {
             if taken {
                 return Ok(AgentCreated::UsernameTaken);
             }
+            let conflicting: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM account WHERE id = ?1)
+                      OR EXISTS (SELECT 1 FROM device WHERE id = ?2)",
+                params![agent.id.bytes(), agent.bootstrap.device.bytes()],
+                |row| row.get(0),
+            )?;
+            if conflicting {
+                return Ok(AgentCreated::IdConflict);
+            }
             let running: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM account WHERE owner_id = ?1 AND disabled_at IS NULL",
                 params![agent.owner.bytes()],
@@ -1375,14 +1406,21 @@ impl Storage for Sqlite {
                 return Ok(AgentCreated::TooMany);
             }
             connection.execute(
-                "INSERT INTO account (id, username, display_name, owner_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO account (id, username, display_name, owner_id, created_at, token_last_at,
+                 master_public_key, account_public_key, account_key_stamp, invite_public_key,
+                 invite_key_stamp, words_set_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?5)",
                 params![
                     agent.id.bytes(),
                     agent.username,
                     agent.display_name,
                     agent.owner.bytes(),
-                    agent.now
+                    agent.now,
+                    agent.keys.master_public,
+                    agent.keys.account_public,
+                    agent.keys.account_stamp,
+                    agent.keys.invite_public,
+                    agent.keys.invite_stamp,
                 ],
             )?;
             if agent.admin {
@@ -1402,9 +1440,53 @@ impl Storage for Sqlite {
                  VALUES (?1, ?2, 0, NULL, NULL, x'', 1)",
                 params![agent.all_folder.bytes(), agent.id.bytes()],
             )?;
+            let device = agent.bootstrap.device;
+            connection.execute(
+                "INSERT INTO device (id, account_id, signing_public_key, master_stamp, platform,
+                 os, os_version, first_ip, last_ip, created_at, last_active_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 'keryx-agent', '', '', '', ?5, ?5)",
+                params![device.bytes(), agent.id.bytes(), agent.device_public, agent.device_stamp, agent.now],
+            )?;
+            connection.execute(
+                "INSERT INTO conversation (id, type, direct_low, direct_high, created_at,
+                 last_seq, last_kind, last_at, last_content_seq)
+                 VALUES (?1, 0, ?2, ?2, ?3, 1, 4, ?3, 1)",
+                params![agent.self_chat.bytes(), agent.id.bytes(), agent.now],
+            )?;
+            connection.execute(
+                "INSERT INTO member (conversation_id, account_id, joined_seq) VALUES (?1, ?2, 0)",
+                params![agent.self_chat.bytes(), agent.id.bytes()],
+            )?;
+            connection.execute(
+                "INSERT INTO message (conversation_id, seq, device_id, kind, encrypted,
+                 client_sent_at, server_saved_at, signature, body)
+                 VALUES (?1, 1, ?2, 4, 0, ?3, ?3, ?4, x'')",
+                params![agent.self_chat.bytes(), device.bytes(), agent.now, agent.device_stamp],
+            )?;
+            for (id, body) in agent.package_list {
+                connection.execute(
+                    "INSERT INTO key_package (id, device_id, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id.bytes(), device.bytes(), body, agent.now],
+                )?;
+            }
+            connection.execute(
+                "INSERT INTO agent_bootstrap (device_id, sealed, last_resort) VALUES (?1, ?2, ?3)",
+                params![device.bytes(), agent.bootstrap.sealed.0, agent.last_resort],
+            )?;
             Ok(AgentCreated::Saved)
         })
         .await
+    }
+
+    async fn agent_bootstrap(&self, agent: Ulid) -> Result<Option<AgentBootstrap>> {
+        self.read(move |connection| {
+            connection.query_row(
+                "SELECT d.id, b.sealed FROM agent_bootstrap b JOIN device d ON d.id = b.device_id
+                 WHERE d.account_id = ?1 AND d.terminated_at IS NULL",
+                params![agent.bytes()],
+                |row| Ok(AgentBootstrap { device: Ulid::from_bytes(row.get(0)?), sealed: Bytes(row.get(1)?) }),
+            ).optional()
+        }).await
     }
 
     async fn agents(&self, owner: Ulid) -> Result<Vec<AgentItem>> {
@@ -1495,16 +1577,34 @@ impl Storage for Sqlite {
         jti: Option<[u8; 16]>,
         disable: bool,
         now: i64,
-    ) -> Result<Vec<Ulid>> {
+        target: Option<AgentEndTarget>,
+    ) -> Result<Option<Vec<Ulid>>> {
         self.write(move |connection| {
+            if let Some(target) = target {
+                let (token_at, device) = connection.query_row(
+                    "SELECT (SELECT created_at FROM agent_token WHERE account_id = ?1),
+                            (SELECT id FROM device WHERE account_id = ?1 AND terminated_at IS NULL)",
+                    params![agent.bytes()],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<[u8; 16]>>(1)?)),
+                )?;
+                if token_at != target.token_at || device.map(Ulid::from_bytes) != target.device {
+                    return Ok(None);
+                }
+            }
             connection.execute(
                 "DELETE FROM agent_token WHERE account_id = ?1",
                 params![agent.bytes()],
             )?;
             if let Some(jti) = jti {
+                let token_at: i64 = connection.query_row(
+                    "UPDATE account SET token_last_at = MAX(?2, COALESCE(token_last_at + 1, ?2))
+                     WHERE id = ?1 RETURNING token_last_at",
+                    params![agent.bytes(), now],
+                    |row| row.get(0),
+                )?;
                 connection.execute(
                     "INSERT INTO agent_token (account_id, jti, created_at) VALUES (?1, ?2, ?3)",
-                    params![agent.bytes(), jti, now],
+                    params![agent.bytes(), jti, token_at],
                 )?;
             }
             connection.execute(
@@ -1512,7 +1612,7 @@ impl Storage for Sqlite {
                 params![agent.bytes()],
             )?;
             if !disable {
-                return Ok(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             connection.execute(
                 "UPDATE account SET disabled_at = ?2 WHERE id = ?1 AND disabled_at IS NULL",
@@ -1527,7 +1627,7 @@ impl Storage for Sqlite {
             for chat in statement.query_map(params![agent.bytes()], |row| row.get(0))? {
                 chat_list.push(Ulid::from_bytes(chat?));
             }
-            Ok(chat_list)
+            Ok(Some(chat_list))
         })
         .await
     }
@@ -1772,6 +1872,12 @@ impl Storage for Sqlite {
                     session.expires_at
                 ],
             )?;
+            if let Some(device) = device {
+                connection.execute(
+                    "DELETE FROM agent_bootstrap WHERE device_id = ?1",
+                    params![device],
+                )?;
+            }
             Ok(())
         })
         .await
@@ -1975,6 +2081,7 @@ impl Storage for Sqlite {
             Ok(Registered::Saved(Box::new(MessageFrame {
                 chat: Ulid::from_bytes(chat),
                 seq: unsigned(seq),
+                hidden: false,
                 device: Some(device.id),
                 kind: Some(Kind::DeviceNotice),
                 content_kind: None,
@@ -2077,6 +2184,14 @@ impl Storage for Sqlite {
                 "DELETE FROM key_package WHERE device_id = ?1",
                 params![id.bytes()],
             )?;
+            connection.execute(
+                "DELETE FROM agent_bootstrap WHERE device_id = ?1",
+                params![id.bytes()],
+            )?;
+            connection.execute(
+                "DELETE FROM mls_welcome WHERE device_id = ?1",
+                params![id.bytes()],
+            )?;
             Ok(true)
         })
         .await
@@ -2101,7 +2216,8 @@ impl Storage for Sqlite {
     async fn device_online(&self, id: Ulid, ip: String, now: i64, grace_ms: i64) -> Result<()> {
         self.write(move |connection| {
             connection.execute(
-                "UPDATE device SET last_ip = ?2, last_active_at = ?3 WHERE id = ?1",
+                "UPDATE device SET last_ip = ?2, last_active_at = ?3,
+                 first_ip = CASE WHEN first_ip = '' THEN ?2 ELSE first_ip END WHERE id = ?1",
                 params![id.bytes(), ip, now],
             )?;
             let last: Option<(i64, Option<i64>)> = connection
@@ -2263,6 +2379,10 @@ impl Storage for Sqlite {
         now: i64,
     ) -> Result<Option<u64>> {
         self.write(move |connection| {
+            connection.execute(
+                "DELETE FROM key_package WHERE device_id = ?1 AND created_at <= ?2",
+                params![device.bytes(), now.saturating_sub(KEY_PACKAGE_LIFETIME_MS)],
+            )?;
             let stored: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM key_package WHERE device_id = ?1",
                 params![device.bytes()],
@@ -2285,6 +2405,7 @@ impl Storage for Sqlite {
     }
 
     async fn claim_key_packages(&self, account: Ulid) -> Result<Vec<KeyPackageItem>> {
+        let oldest = Ulid::now().saturating_sub(KEY_PACKAGE_LIFETIME_MS);
         self.write(move |connection| {
             let mut devices = connection
                 .prepare("SELECT id FROM device WHERE account_id = ?1 AND terminated_at IS NULL")?;
@@ -2297,12 +2418,24 @@ impl Storage for Sqlite {
                 let body: Option<Vec<u8>> = connection
                     .query_row(
                         "DELETE FROM key_package WHERE id = (
-                             SELECT id FROM key_package WHERE device_id = ?1 ORDER BY id LIMIT 1
+                             SELECT id FROM key_package WHERE device_id = ?1 AND created_at > ?2
+                             ORDER BY id LIMIT 1
                          ) RETURNING body",
-                        params![device],
+                        params![device, oldest],
                         |row| row.get(0),
                     )
                     .optional()?;
+                let body = match body {
+                    Some(body) => Some(body),
+                    None => connection
+                        .query_row(
+                            "SELECT b.last_resort FROM agent_bootstrap b JOIN device d ON d.id = b.device_id
+                             WHERE b.device_id = ?1 AND d.created_at > ?2",
+                            params![device, oldest],
+                            |row| row.get(0),
+                        )
+                        .optional()?,
+                };
                 if let Some(body) = body {
                     package_list.push(KeyPackageItem {
                         device: Ulid::from_bytes(device),
@@ -4079,8 +4212,8 @@ impl Storage for Sqlite {
             connection.execute(
                 "INSERT INTO message (conversation_id, seq, device_id, kind, content_kind,
                  encrypted, epoch, pointer_seq, client_sent_at, server_saved_at,
-                 signature, body, topic_id, thread_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 signature, body, topic_id, thread_seq, delete_topic_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     chat.bytes(),
                     seq,
@@ -4095,7 +4228,11 @@ impl Storage for Sqlite {
                     message.signature,
                     message.body,
                     message.topic.as_ref().map(|topic| topic.bytes().to_vec()),
-                    opt_int(message.thread_seq)
+                    opt_int(message.thread_seq),
+                    message
+                        .delete_topic
+                        .as_ref()
+                        .map(|topic| topic.bytes().to_vec())
                 ],
             )?;
             if message.slow {
@@ -4337,15 +4474,14 @@ impl Storage for Sqlite {
                 from,
                 limit: limit.saturating_add(1),
             };
-            // A hidden topic's messages, and edits of them, reach only its moderators and the chat's
-            // owners and moderators.
+            let hidden = topic_hidden_from("message.conversation_id", MESSAGE_TOPIC, "?9");
             let message_list = sync_rows(
                 connection,
-                &format!("SELECT {MESSAGE_COLUMNS} FROM message"),
+                &format!("SELECT {MESSAGE_COLUMNS}, {hidden} FROM message"),
                 ("server_saved_at", "seq", None),
-                Some(HIDDEN_FROM),
+                None,
                 ask,
-                message_frame,
+                member_message,
             )?;
             let call_list = sync_rows(
                 connection,
@@ -4419,6 +4555,70 @@ impl Storage for Sqlite {
                 }
             }
             Ok(page)
+        })
+        .await
+    }
+
+    async fn message_range(
+        &self,
+        account: Ulid,
+        chat: Ulid,
+        first_seq: u64,
+        last_seq: u64,
+        limit: u32,
+    ) -> Result<(Vec<MessageFrame>, bool)> {
+        let Ok(first_seq) = i64::try_from(first_seq) else {
+            return Ok((Vec::new(), false));
+        };
+        self.read(move |connection| {
+            let hidden = topic_hidden_from("message.conversation_id", MESSAGE_TOPIC, "?4");
+            let mut statement = connection.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS}, {hidden} FROM message
+                 WHERE conversation_id = ?1 AND seq BETWEEN ?2 AND ?3
+                 AND EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1 AND account_id = ?4)
+                 ORDER BY seq LIMIT ?5"
+            ))?;
+            let rows = statement.query_map(
+                params![
+                    chat.bytes(),
+                    first_seq,
+                    int(last_seq),
+                    account.bytes(),
+                    i64::from(limit) + 1
+                ],
+                member_message,
+            )?;
+            let mut message_list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let more = message_list.len() > limit;
+            message_list.truncate(limit);
+            Ok((message_list, more))
+        })
+        .await
+    }
+
+    async fn topic_message_recipients(
+        &self,
+        chat: Ulid,
+        topic: Ulid,
+    ) -> Result<(Vec<Ulid>, Vec<Ulid>)> {
+        self.read(move |connection| {
+            let hidden = topic_hidden_from("?1", "?2", "m.account_id");
+            let mut statement = connection.prepare(&format!(
+                "SELECT account_id, {hidden} FROM member m WHERE m.conversation_id = ?1"
+            ))?;
+            let mut full = Vec::new();
+            let mut placeholders = Vec::new();
+            let mut rows = statement.query(params![chat.bytes(), topic.bytes()])?;
+            while let Some(row) = rows.next()? {
+                let account = Ulid::from_bytes(row.get(0)?);
+                if row.get(1)? {
+                    placeholders.push(account);
+                } else {
+                    full.push(account);
+                }
+            }
+            Ok((full, placeholders))
         })
         .await
     }
@@ -4673,19 +4873,34 @@ impl Storage for Sqlite {
             .await
     }
 
-    async fn take_welcomes(&self, device: Ulid) -> Result<Vec<(Ulid, Vec<u8>)>> {
-        self.write(move |connection| {
+    async fn welcomes(&self, device: Ulid) -> Result<Vec<(Ulid, Ulid, Vec<u8>)>> {
+        self.read(move |connection| {
             let mut statement = connection.prepare(
-                "DELETE FROM mls_welcome WHERE device_id = ?1 RETURNING conversation_id, body",
+                "SELECT id, conversation_id, body FROM mls_welcome WHERE device_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map(params![device.bytes()], |row| {
-                Ok((Ulid::from_bytes(row.get(0)?), row.get(1)?))
+                Ok((
+                    Ulid::from_bytes(row.get(0)?),
+                    Ulid::from_bytes(row.get(1)?),
+                    row.get(2)?,
+                ))
             })?;
             let mut welcome_list = Vec::new();
             for welcome in rows {
                 welcome_list.push(welcome?);
             }
             Ok(welcome_list)
+        })
+        .await
+    }
+
+    async fn receive_welcome(&self, device: Ulid, id: Ulid) -> Result<()> {
+        self.write(move |connection| {
+            connection.execute(
+                "DELETE FROM mls_welcome WHERE id = ?1 AND device_id = ?2",
+                params![id.bytes(), device.bytes()],
+            )?;
+            Ok(())
         })
         .await
     }

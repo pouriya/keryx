@@ -65,18 +65,20 @@ struct Connection {
     /// `None` until the device sends its first `presence`, XMPP's way: until then it is not there
     /// to anyone. Then whether its app is open.
     in_app: Option<bool>,
+    /// An agent is running its observation loop.
+    busy: bool,
     /// Whether the device said it is having trouble, and its sealed text. Kept here only, never on
     /// disk, and gone with the connection.
     trouble: bool,
     text: Option<Vec<u8>>,
 }
 
-/// One connection's own state, before its account's devices are merged: having trouble ranks over
-/// online, and only a call over it.
+/// One connection's own state, before its account's devices are merged.
 fn connection_state(connection: &Connection) -> PresenceState {
     match connection.in_app {
         None => PresenceState::Offline,
         Some(_) if connection.trouble => PresenceState::Trouble,
+        Some(true) if connection.busy => PresenceState::Busy,
         Some(true) => PresenceState::Online,
         Some(false) => PresenceState::Away,
     }
@@ -186,6 +188,7 @@ impl Hub {
             outgoing,
             kill,
             in_app: None,
+            busy: false,
             trouble: false,
             text: None,
         };
@@ -223,11 +226,13 @@ impl Hub {
         account: Ulid,
         device: Ulid,
         in_app: bool,
+        busy: bool,
         trouble: bool,
         text: Option<Vec<u8>>,
     ) -> Option<Option<bool>> {
         let mut connections = locked(&self.connections);
         let connection = connections.get_mut(&account)?.get_mut(&device)?;
+        connection.busy = busy;
         connection.trouble = trouble;
         connection.text = text;
         Some(connection.in_app.replace(in_app))
@@ -259,15 +264,14 @@ impl Hub {
         }
     }
 
-    /// Where an account is now, its devices merged: in a call over having trouble over in the app over
-    /// connected with
-    /// the app in the background. A connection that has not announced itself counts for nothing.
+    /// An active call makes the account busy. Otherwise, take the highest state among its devices.
+    /// A connection that has not announced itself counts for nothing.
     pub fn presence_state(&self, account: Ulid) -> PresenceState {
         if locked(&self.calls)
             .values()
             .any(|(holder, _)| *holder == account)
         {
-            return PresenceState::Call;
+            return PresenceState::Busy;
         }
         let connections = locked(&self.connections);
         let Some(devices) = connections.get(&account) else {
@@ -324,14 +328,6 @@ impl Hub {
             }
         });
         account_list
-    }
-
-    pub fn is_online(&self, account: Ulid, device: Ulid) -> bool {
-        let connections = locked(&self.connections);
-        match connections.get(&account) {
-            Some(devices) => devices.contains_key(&device),
-            None => false,
-        }
     }
 
     /// To every online device of these accounts, except one.
@@ -825,8 +821,9 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                     Some(answer_of(reference, result))
                 }
                 // Never reaches a chat's task, and an event has no answer to refuse with.
-                ClientFrame::Presence { .. } => None,
+                ClientFrame::Presence { .. } | ClientFrame::WelcomeReceived { .. } => None,
                 ClientFrame::Sync { reference, .. }
+                | ClientFrame::MessageRange { reference, .. }
                 | ClientFrame::Draft { reference, .. }
                 | ClientFrame::FolderId { reference }
                 | ClientFrame::ChatFolders { reference, .. }
@@ -1003,6 +1000,9 @@ async fn run_send(
                 .map(|brief| brief.topic.unwrap_or(GENERAL_TOPIC)),
             _ => None,
         };
+        if let Some(topic) = topic {
+            rules_topic = topic;
+        }
         if let Some(topic) = topic
             && let Some(rules) = app
                 .storage
@@ -1032,7 +1032,6 @@ async fn run_send(
                 ));
             }
             topic_rules = Some((rules, moderator));
-            rules_topic = topic;
         }
     }
     let topic_moderator = topic_rules
@@ -1367,7 +1366,7 @@ async fn run_send(
         .map(|(account, _)| *account)
         .collect();
     let mut welcome_list = Vec::with_capacity(frame.welcome_list.len());
-    let mut welcome_devices = Vec::with_capacity(frame.welcome_list.len());
+    let mut welcome_deliveries = Vec::with_capacity(frame.welcome_list.len());
     if !frame.welcome_list.is_empty() {
         let mut device_list = Vec::new();
         for known in app.storage.chat_devices(chat).await? {
@@ -1396,9 +1395,18 @@ async fn run_send(
                     "A Welcome is for a device not in this chat",
                 ));
             };
-            welcome_devices.push((account, device));
+            let id = new_id()?;
+            welcome_deliveries.push((
+                account,
+                device,
+                ServerFrame::Welcome {
+                    id,
+                    chat,
+                    body: body.clone(),
+                },
+            ));
             welcome_list.push(NewWelcome {
-                id: new_id()?,
+                id,
                 device,
                 body: body.0,
             });
@@ -1516,6 +1524,8 @@ async fn run_send(
             persist: frame.persist,
             remove: frame.remove.clone(),
             topic: frame.topic,
+            delete_topic: (frame.kind == Kind::Delete && rules_topic != GENERAL_TOPIC)
+                .then_some(rules_topic),
             thread_seq: frame.thread_seq,
             slow,
             history,
@@ -1602,31 +1612,31 @@ async fn run_send(
             });
         }
     }
-    // A hidden topic's messages reach only the chat's owners and moderators and its own.
-    let mut seen_by = member_list.clone();
-    if let Some((rules, _)) = &topic_rules
-        && rules.hidden
-    {
-        let mut mod_list = Vec::new();
-        for mods in app.storage.topic_moderators(chat).await? {
-            if mods.topic == rules_topic {
-                mod_list.extend(mods.mod_list);
-            }
+    let full;
+    let seen_by = if rules_topic == GENERAL_TOPIC {
+        &member_list
+    } else {
+        let (recipients, placeholders) = app
+            .storage
+            .topic_message_recipients(chat, rules_topic)
+            .await?;
+        if !placeholders.is_empty() {
+            app.hub.deliver(
+                &placeholders,
+                Some(device),
+                &ServerFrame::Message(Box::new(MessageFrame::hidden(chat, seq, Some(now)))),
+            );
         }
-        let roles = app.storage.member_roles(chat).await?;
-        seen_by.retain(|account| {
-            mod_list.contains(account)
-                || roles
-                    .iter()
-                    .any(|(member, role)| member == account && *role != ChatRole::Member)
-        });
-    }
+        full = recipients;
+        &full
+    };
     app.hub.deliver(
-        &seen_by,
+        seen_by,
         Some(device),
         &ServerFrame::Message(Box::new(MessageFrame {
             chat,
             seq,
+            hidden: false,
             device: Some(device),
             kind: Some(frame.kind),
             content_kind: frame.content_kind,
@@ -1669,8 +1679,8 @@ async fn run_send(
     for file in frame.remove {
         file::remove(app, chat, file).await;
     }
-    for (account, device) in welcome_devices {
-        hand_welcomes(app, account, device).await?;
+    for (account, device, welcome) in welcome_deliveries {
+        app.hub.deliver_to_device(account, device, &welcome);
     }
     Ok(ServerFrame::Sent {
         reference: frame.reference,
@@ -2318,25 +2328,6 @@ fn check_profile_keys(
         checked.push((account, sealed.0));
     }
     Ok(checked)
-}
-
-/// Gives an online device its waiting Welcomes. Each is deleted as it is handed to the connection,
-/// and if that connection then dies, the device joins by external commit instead.
-pub async fn hand_welcomes(app: &App, account: Ulid, device: Ulid) -> Result<(), Refused> {
-    if !app.hub.is_online(account, device) {
-        return Ok(());
-    }
-    for (chat, body) in app.storage.take_welcomes(device).await? {
-        app.hub.deliver_to_device(
-            account,
-            device,
-            &ServerFrame::Welcome {
-                chat,
-                body: Bytes(body),
-            },
-        );
-    }
-    Ok(())
 }
 
 /// A `seen` or `received`: keeps the highest, and tells the other members' online devices when it

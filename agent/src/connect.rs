@@ -6,23 +6,26 @@
 //! incoming queue. Scripts and the loop ask through [`Ask`]: a command is tagged, so its caller
 //! learns when the server took it or why it refused. See agent/AGENTS.md.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use keryx_core::client::{
-    Auth, Client, Command, Event, Folder, Hit, Input, Output, Platform, Problem, Secret, Shown,
-    ShownChatProfile, ShownTopicProfile,
+    Attachment, Auth, Client, Command, Event, EventStoreRequest, EventStoreResult,
+    FileStoreRequest, FileStoreResult, Folder, Hit, Input, OutboxStatus, Output, Platform, Problem,
+    Secret, Shown, ShownChatProfile, ShownTopicProfile, StorageError, StorageScope, TransferStatus,
 };
 use keryx_core::graph::Graph;
 use keryx_core::protocol::{
-    ChatItem, ChatOptions, ChatRole, ChatType, ContentKind, FindableItem, InvitationShown, Kind,
-    LineAction, MemberItem, RequestItem, RequestState, StickerPack, TopicName, TopicOptionsBody,
+    Bytes, ChatItem, ChatOptions, ChatRole, ChatType, ContentKind, FindableItem, InvitationShown,
+    LineAction, MemberItem, MessageFrame, RequestItem, RequestState, StickerPack, TopicName,
+    TopicOptionsBody,
 };
 use keryx_core::ulid::Ulid;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -30,7 +33,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::index::{Covered, DocKind, Document, Index};
-use crate::store::{EventKind, NewEvent, OutgoingState, Rows, Store};
+use crate::store::{EventKind, EventRow, NewEvent, OutgoingRow, OutgoingState, Rows, Store};
 
 /// How long an idle loop waits for core's timer before looking again.
 const IDLE: Duration = Duration::from_secs(3600);
@@ -303,7 +306,7 @@ impl View {
 
 /// A chat type as `[[wake]]` and results name it.
 /// How long an event waits for its chat or sender to be known before it is kept as it is.
-const HOLD_FOR: Duration = Duration::from_secs(5);
+pub const WAKE_NAME_WAIT_MS: i64 = 5_000;
 
 /// Where an event's body names a person: under `message` its sender, elsewhere the key itself.
 const PEOPLE: [&str; 4] = ["message", "sender", "by", "inviter"];
@@ -317,33 +320,37 @@ fn person_id(body: &Value, key: &str) -> Option<Ulid> {
     Ulid::parse(person["id"].as_str()?).ok()
 }
 
-/// The event has no chat, or the view lists it.
-fn listed_in(view: &View, event: &NewEvent) -> bool {
-    match event.chat {
-        Some(chat) => view.chats.contains_key(&chat),
-        None => true,
+/// Refreshes the saved wake with the names available before its rule is evaluated.
+pub fn fill_wake(view: &View, event: &mut EventRow, stamp: i64) -> bool {
+    if matches!(
+        event.kind,
+        EventKind::Schedule | EventKind::Storage | EventKind::Sent
+    ) {
+        return true;
     }
-}
-
-/// The event has the usernames it needs, and a chat name when it adds the agent.
-fn named_in(view: &View, event: &NewEvent) -> bool {
-    if event.kind == EventKind::Added
-        && let Some(chat) = event.chat
-        && view.chat_name(chat).is_none()
-    {
-        return false;
-    }
-    for key in PEOPLE {
-        if let Some(id) = person_id(&event.body, key)
-            && view
-                .accounts
-                .get(&id)
-                .is_none_or(|known| known.username.is_none())
-        {
-            return false;
+    let mut ready = true;
+    if let Some(chat) = event.chat {
+        let listed = view.chats.get(&chat);
+        let name = view.chat_name(chat);
+        ready = listed.is_some() && (event.kind != EventKind::Added || name.is_some());
+        if let Some(listed) = listed {
+            event.body["chat_type"] = json!(chat_type_name(listed.item.chat_type));
+        }
+        if let Some(name) = name {
+            event.body["chat_name"] = json!(name);
         }
     }
-    true
+    for key in PEOPLE {
+        if let Some(id) = person_id(&event.body, key) {
+            let person = view.person(id);
+            ready &= person["username"].is_string();
+            match key {
+                "message" => event.body["message"]["sender"] = person,
+                _ => event.body[key] = person,
+            }
+        }
+    }
+    ready || stamp >= event.received_at.saturating_add(WAKE_NAME_WAIT_MS)
 }
 
 pub fn chat_type_name(chat_type: ChatType) -> &'static str {
@@ -478,6 +485,7 @@ pub struct Answer {
     pub message: Option<String>,
     pub seconds: Option<u64>,
     pub event_list: Vec<Event>,
+    pub allocated: BTreeMap<Ulid, Ulid>,
 }
 
 type ScanReply = oneshot::Sender<Result<(Vec<Hit>, bool), crate::store::Error>>;
@@ -485,13 +493,13 @@ type ScanReply = oneshot::Sender<Result<(Vec<Hit>, bool), crate::store::Error>>;
 /// What scripts and the loop ask of the task that drives core.
 pub enum Ask {
     /// A command, answered once core says everything it asked was answered. `outgoing` names its
-    /// row in the outgoing queue, kept current as it goes. `handles` are the files it reads or
-    /// writes, by the handles its command names.
+    /// row in the outgoing queue, kept current as it goes. `new_ids` lists draft IDs in the command
+    /// that need server allocations.
     Command {
         command: Box<Command>,
         reply: Option<oneshot::Sender<Answer>>,
         outgoing: Option<Ulid>,
-        handles: Vec<(u64, PathBuf)>,
+        new_ids: Vec<Ulid>,
     },
     /// Opens rows of the archive through core, answering with what it showed of them.
     Open {
@@ -504,8 +512,18 @@ pub enum Ask {
         text: Option<Secret>,
         reply: ScanReply,
     },
+    Download {
+        attachment: Attachment,
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The agent's trouble, its presence text sent to its owner, or none once it cleared.
     Trouble { text: Option<String> },
+    /// Set the observation loop's presence before letting the loop continue.
+    Busy {
+        busy: bool,
+        applied: oneshot::Sender<()>,
+    },
 }
 
 /// What every part shares: the store, what core showed, the index, and the way to ask.
@@ -533,7 +551,7 @@ impl Shared {
             command: Box::new(command),
             reply: Some(reply),
             outgoing: None,
-            handles: Vec::new(),
+            new_ids: Vec::new(),
         };
         if self.asks.send(ask).is_err() {
             return None;
@@ -560,8 +578,12 @@ enum Inner {
 /// A tagged command not yet answered.
 struct Waiter {
     reply: Option<oneshot::Sender<Answer>>,
-    outgoing: Option<Ulid>,
     event_list: Vec<Event>,
+}
+
+struct DownloadWaiter {
+    path: PathBuf,
+    reply: oneshot::Sender<Result<(), String>>,
 }
 
 /// An open of archive rows under way, or waiting its turn.
@@ -587,17 +609,16 @@ pub struct Driver {
     wake_at: Option<i64>,
     next_tag: u64,
     waiters: HashMap<u64, Waiter>,
-    /// Content's local ids, for its outgoing row once the waiter is gone.
-    locals: HashMap<u64, Ulid>,
+    outbox_waiters: HashMap<Ulid, Waiter>,
+    downloads: HashMap<Attachment, Vec<DownloadWaiter>>,
+    retryable_downloads: HashMap<Attachment, Ulid>,
     opening: Option<Opening>,
     opens: VecDeque<Opening>,
     scanning: Option<(ScanReply, Vec<Hit>)>,
-    handles: HashMap<u64, PathBuf>,
     /// Messages saved after this are new and may wake the loop.
     watermark: i64,
-    /// The first sync since starting has ended, so unanswered sends can be matched.
-    synced: bool,
-    sync_tag: Option<u64>,
+    /// The script actions have been handed over to the core outbox this run.
+    submitted: bool,
     covered: Covered,
     index_dirty: bool,
     last_commit: std::time::Instant,
@@ -605,23 +626,22 @@ pub struct Driver {
     reindex: VecDeque<(Ulid, i64)>,
     trouble: Option<String>,
     later: VecDeque<Input>,
-    /// This device's own messages the first sync showed, to match unanswered sends against.
-    own_seen: Vec<OwnSeen>,
-    /// Verified deletes that core showed before their archive rows were saved.
-    pending_deletes: HashMap<(Ulid, u64), u64>,
+    wake_rows: HashMap<(Ulid, u64), Event>,
+    wake_updates: Vec<Event>,
     /// Profiles core opened before their chat first appeared on the list.
     unlisted_profiles: HashMap<Ulid, ShownChatProfile>,
-    /// Events whose chat the view does not list yet, such as a direct chat joined by its Welcome,
-    /// or whose sender's name core is still fetching, with when each came. Each is kept once both
-    /// are known, so a wake rule sees them, or after [`HOLD_FOR`] as it is.
-    held: Vec<(NewEvent, std::time::Instant)>,
-    /// A chat list was asked for a held event and not yet answered.
     listing: bool,
 }
 
 impl Driver {
     /// Sets up the task: what `agent.db` held is loaded into core when [`Driver::run`] starts.
-    pub fn new(shared: Arc<Shared>, url: &str, token: &str, words: &str) -> (Self, Inbox) {
+    pub fn new(
+        shared: Arc<Shared>,
+        url: &str,
+        token: &str,
+        words: &str,
+        scope: StorageScope,
+    ) -> (Self, Inbox) {
         let (inner, inbox) = mpsc::unbounded_channel();
         let platform = Platform {
             platform: 0,
@@ -634,13 +654,14 @@ impl Driver {
             let store = lock(&shared.store);
             match store.newest_saved_at() {
                 Ok(Some(at)) => at,
-                _ => now(),
+                Ok(None) => i64::MIN,
+                Err(_) => now(),
             }
         };
         let covered = lock(&shared.index).covered();
         let driver = Self {
             shared,
-            client: Client::new(Auth::Token, platform),
+            client: Client::with_storage(Auth::Token, platform, scope),
             base: url.trim_end_matches('/').to_string(),
             token: Secret(token.to_string()),
             words: Secret(words.to_string()),
@@ -652,24 +673,23 @@ impl Driver {
             wake_at: None,
             next_tag: 0,
             waiters: HashMap::new(),
-            locals: HashMap::new(),
+            outbox_waiters: HashMap::new(),
+            downloads: HashMap::new(),
+            retryable_downloads: HashMap::new(),
             opening: None,
             opens: VecDeque::new(),
             scanning: None,
-            handles: HashMap::new(),
             watermark,
-            synced: false,
-            sync_tag: None,
+            submitted: false,
             covered,
             index_dirty: false,
             last_commit: std::time::Instant::now(),
             reindex: VecDeque::new(),
             trouble: None,
             later: VecDeque::new(),
-            own_seen: Vec::new(),
-            pending_deletes: HashMap::new(),
+            wake_rows: HashMap::new(),
+            wake_updates: Vec::new(),
             unlisted_profiles: HashMap::new(),
-            held: Vec::new(),
             listing: false,
         };
         (driver, Inbox(inbox))
@@ -677,28 +697,17 @@ impl Driver {
 
     /// Runs until every sender of asks is gone.
     pub async fn run(mut self, mut inbox: Inbox, mut asks: mpsc::UnboundedReceiver<Ask>) {
-        let (slots, session) = {
-            let store = lock(&self.shared.store);
-            (store.slots(), store.session())
-        };
-        let [first, second] = match slots {
-            Ok(slots) => slots,
-            Err(error) => {
-                tracing::error!(error = %error, "could not read the snapshot");
-                [None, None]
-            }
-        };
+        let session = lock(&self.shared.store).session();
         let token = match session {
             Ok(token) => token.map(Secret),
             Err(_) => None,
         };
         self.prepare_index();
-        self.pump(Input::Loaded {
-            first,
-            second,
+        self.pump(Input::StartStorage {
             resume: true,
             token,
         });
+        self.announce_presence();
         loop {
             let sleep = match self.wake_at {
                 Some(at) => Duration::from_millis(u64::try_from(at - now()).unwrap_or(0)),
@@ -708,14 +717,11 @@ impl Driver {
             if commit_due {
                 self.commit_index();
             }
-            let mut tick = if self.index_dirty {
+            let tick = if self.index_dirty {
                 COMMIT_EVERY.min(sleep)
             } else {
                 sleep
             };
-            if let Some((_, since)) = self.held.first() {
-                tick = tick.min(HOLD_FOR.saturating_sub(since.elapsed()));
-            }
             tokio::select! {
                 ask = asks.recv() => match ask {
                     Some(ask) => self.ask(ask),
@@ -740,9 +746,6 @@ impl Driver {
                     None => break,
                 },
                 _ = tokio::time::sleep(tick) => {
-                    if !self.held.is_empty() {
-                        self.release(false);
-                    }
                     if let Some(at) = self.wake_at
                         && now() >= at
                     {
@@ -763,12 +766,9 @@ impl Driver {
                 command,
                 reply,
                 outgoing,
-                handles,
+                new_ids,
             } => {
-                for (handle, path) in handles {
-                    self.handles.insert(handle, path);
-                }
-                self.tagged(*command, reply, outgoing);
+                self.route(*command, reply, outgoing, new_ids);
             }
             Ask::Open { chat, rows, reply } => {
                 self.opens.push_back(Opening {
@@ -790,41 +790,126 @@ impl Driver {
                 };
                 self.pump(Input::Command { command });
             }
+            Ask::Download {
+                attachment,
+                path,
+                reply,
+            } => {
+                self.downloads
+                    .entry(attachment)
+                    .or_default()
+                    .push(DownloadWaiter { path, reply });
+                let input = match self.retryable_downloads.remove(&attachment) {
+                    Some(job) => Input::RetryFile { job },
+                    None => Input::DownloadAttachment { attachment },
+                };
+                self.pump(input);
+            }
             Ask::Trouble { text } => {
                 if self.trouble == text {
                     return;
                 }
-                self.trouble = text.clone();
+                self.trouble = text;
+                self.announce_presence();
+            }
+            Ask::Busy { busy, applied } => {
                 self.pump(Input::Command {
-                    command: Command::InApp {
-                        in_app: true,
-                        trouble: text.is_some(),
-                        text,
-                    },
+                    command: Command::AgentBusy { busy },
                 });
+                let _ = applied.send(());
             }
         }
     }
 
     /// Feeds a command tagged, so its answer comes back.
-    fn tagged(
-        &mut self,
-        command: Command,
-        reply: Option<oneshot::Sender<Answer>>,
-        outgoing: Option<Ulid>,
-    ) -> u64 {
+    fn tagged(&mut self, command: Command, reply: Option<oneshot::Sender<Answer>>) -> u64 {
         self.next_tag += 1;
         let tag = self.next_tag;
         self.waiters.insert(
             tag,
             Waiter {
                 reply,
-                outgoing,
                 event_list: Vec::new(),
             },
         );
         self.pump(Input::Tagged { tag, command });
         tag
+    }
+
+    fn route(
+        &mut self,
+        command: Command,
+        reply: Option<oneshot::Sender<Answer>>,
+        outgoing: Option<Ulid>,
+        new_ids: Vec<Ulid>,
+    ) {
+        let Some(chat) = command.outbox_scope() else {
+            self.tagged(command, reply);
+            return;
+        };
+        if let Some(id) = outgoing {
+            self.submit(id, command, reply, new_ids);
+            return;
+        }
+        let id = new_id();
+        let row = OutgoingRow {
+            id,
+            run: None,
+            step: None,
+            n: None,
+            chat,
+            command: match serde_json::to_value(&command) {
+                Ok(command) => command,
+                Err(error) => {
+                    tracing::error!(%error, "could not encode a write");
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Answer {
+                            code: Some("internal".to_string()),
+                            ..Answer::default()
+                        });
+                    }
+                    return;
+                }
+            },
+            new_ids,
+            client_at: now(),
+            state: OutgoingState::Queued,
+            seq: None,
+            code: None,
+        };
+        if let Err(error) = lock(&self.shared.store).add_outgoing(&row, now()) {
+            let error = error.storage();
+            if let Some(reply) = reply {
+                let _ = reply.send(Answer {
+                    code: Some(error.code().to_string()),
+                    ..Answer::default()
+                });
+            }
+            return;
+        }
+        self.submit(id, command, reply, row.new_ids);
+    }
+
+    fn submit(
+        &mut self,
+        id: Ulid,
+        command: Command,
+        reply: Option<oneshot::Sender<Answer>>,
+        new_ids: Vec<Ulid>,
+    ) {
+        self.outbox_waiters.insert(
+            id,
+            Waiter {
+                reply,
+                event_list: Vec::new(),
+            },
+        );
+        self.pump(Input::Submit {
+            id,
+            command: Box::new(command),
+            depends_on: Vec::new(),
+            new_ids,
+        });
     }
 
     /// Starts the next open of archive rows, one at a time.
@@ -878,9 +963,195 @@ impl Driver {
         }
     }
 
+    fn announce_presence(&mut self) {
+        self.pump(Input::Command {
+            command: Command::InApp {
+                in_app: true,
+                trouble: self.trouble.is_some(),
+                text: self.trouble.clone(),
+            },
+        });
+    }
+
+    fn file_request(&mut self, request: FileStoreRequest) -> Result<FileStoreResult, StorageError> {
+        let job = match request {
+            FileStoreRequest::Remove { job } => Some(job),
+            FileStoreRequest::Clear => None,
+            request => return store_file(&self.shared.directory, request),
+        };
+        let paths = lock(&self.shared.store)
+            .download_paths(job)
+            .map_err(|error| error.storage())?;
+        for path in paths {
+            let path = self.shared.directory.join(path);
+            remove_file(&path)?;
+            if let Some(parent) = path.parent().filter(|parent| parent.is_dir()) {
+                sync_directory(parent)?;
+            }
+        }
+        let result = store_file(&self.shared.directory, request)?;
+        if let Some(job) = job {
+            lock(&self.shared.store)
+                .forget_download_path(job)
+                .map_err(|error| error.storage())?;
+        }
+        Ok(result)
+    }
+
+    fn download_event(&mut self, job: Ulid, attachment: Attachment, status: &TransferStatus) {
+        let code = match status {
+            TransferStatus::Available => None,
+            TransferStatus::Paused { error } => Some(error.code()),
+            TransferStatus::Failed { code } => Some(code.as_str()),
+            TransferStatus::Removed => Some("no_such_file"),
+            _ => return,
+        };
+        if matches!(
+            status,
+            TransferStatus::Failed { .. } | TransferStatus::Paused { .. }
+        ) && job != Ulid::ZERO
+        {
+            self.retryable_downloads.insert(attachment, job);
+        } else {
+            self.retryable_downloads.remove(&attachment);
+        }
+        if let Some(waiters) = self.downloads.remove(&attachment) {
+            for waiter in waiters {
+                let result = match code {
+                    Some(code) => Err(code.to_string()),
+                    None => self
+                        .publish_download(job, &waiter.path)
+                        .map_err(|error| error.code().to_string()),
+                };
+                let _ = waiter.reply.send(result);
+            }
+        }
+    }
+
+    fn publish_download(&self, job: Ulid, path: &Path) -> Result<(), StorageError> {
+        let relative = path
+            .strip_prefix(&self.shared.directory)
+            .map_err(|_| StorageError::PermissionDenied)?;
+        let relative = relative.to_str().ok_or(StorageError::PermissionDenied)?;
+        let parent = path.parent().ok_or(StorageError::PermissionDenied)?;
+        fs::create_dir_all(parent).map_err(file_error)?;
+        lock(&self.shared.store)
+            .remember_download_path(job, relative)
+            .map_err(|error| error.storage())?;
+        let ready = stored_file(&self.shared.directory, job, "ready");
+        match fs::hard_link(&ready, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if ready.metadata().map_err(file_error)?.len()
+                    != path.metadata().map_err(file_error)?.len()
+                {
+                    return Err(StorageError::ConflictingId);
+                }
+            }
+            Err(error) => return Err(file_error(error)),
+        }
+        sync_directory(parent)
+    }
+
+    fn store_events(&mut self, request: EventStoreRequest) -> EventStoreResult {
+        let scanning = matches!(&request, EventStoreRequest::ScanRows { .. });
+        let mut wakes = Vec::new();
+        let mut keys = Vec::new();
+        let mut updates = 0;
+        if let EventStoreRequest::Commit { transaction } = &request {
+            if let Some(archive) = &transaction.archive {
+                for row in &archive.message_list {
+                    let key = (row.chat, row.seq);
+                    if let Some(event) = self.wake_rows.get(&key) {
+                        keys.push(key);
+                        if let Some(wake) = self.wake_event(event, Some(row), &archive.message_list)
+                        {
+                            wakes.push(wake);
+                        }
+                    }
+                }
+            }
+            if transaction.snapshot.is_some() {
+                updates = self.wake_updates.len();
+                for event in &self.wake_updates {
+                    if let Some(wake) = self.wake_event(event, None, &[]) {
+                        wakes.push(wake);
+                    }
+                }
+            }
+        }
+        let stored = {
+            let mut store = lock(&self.shared.store);
+            match request {
+                EventStoreRequest::ReadRows { .. }
+                    if self
+                        .opening
+                        .as_ref()
+                        .is_some_and(|opening| opening.rows.is_some()) =>
+                {
+                    let rows = self
+                        .opening
+                        .as_mut()
+                        .and_then(|open| open.rows.take())
+                        .expect("opening rows");
+                    store.core_rows(rows)
+                }
+                request => store.core_request(request, &wakes, now()),
+            }
+        };
+        match stored {
+            Ok(result) => {
+                if matches!(result, EventStoreResult::Committed) {
+                    for key in keys {
+                        self.wake_rows.remove(&key);
+                    }
+                    self.wake_updates.drain(..updates);
+                    if !wakes.is_empty() {
+                        if !self.listing
+                            && wakes.iter().any(|wake| {
+                                wake.chat.is_some_and(|chat| {
+                                    !lock(&self.shared.view).chats.contains_key(&chat)
+                                })
+                            })
+                        {
+                            self.listing = true;
+                            self.later.push_back(Input::Command {
+                                command: Command::ChatList,
+                            });
+                        }
+                        self.shared.wake.notify_one();
+                    }
+                }
+                result
+            }
+            Err(error) => {
+                let reason = error.storage();
+                tracing::warn!(code = reason.code(), "agent event storage failed");
+                if scanning && let Some((reply, _)) = self.scanning.take() {
+                    let _ = reply.send(Err(error));
+                }
+                EventStoreResult::Failed { error: reason }
+            }
+        }
+    }
+
     /// Does what one output asks, answering at once where the answer is local.
     fn output(&mut self, output: Output) -> Option<Input> {
         match output {
+            Output::EventStore { id, request } => {
+                let stored = self.store_events(*request);
+                Some(Input::EventStoreResult {
+                    id,
+                    result: Box::new(stored),
+                })
+            }
+            Output::FileStore { id, request } => {
+                let result = match self.file_request(*request) {
+                    Ok(result) => result,
+                    Err(error) => FileStoreResult::Failed { error },
+                };
+                Some(Input::FileStoreResult { id, result })
+            }
             Output::Send { text } => {
                 if let Some(socket) = &self.socket {
                     let _ = socket.send(Message::text(text.0.clone()));
@@ -998,31 +1269,12 @@ impl Driver {
                 self.event(*event);
                 None
             }
-            Output::ReadChunk {
+            Output::ReadChunk { handle, n, .. } => Some(Input::ChunkRead {
                 handle,
                 n,
-                offset,
-                length,
-            } => {
-                let bytes = match self.handles.get(&handle) {
-                    Some(path) => read_at(path, offset, length),
-                    None => Vec::new(),
-                };
-                Some(Input::ChunkRead { handle, n, bytes })
-            }
-            Output::WriteChunk {
-                handle,
-                offset,
-                bytes,
-                ..
-            } => {
-                if let Some(path) = self.handles.get(&handle)
-                    && let Err(error) = write_at(path, offset, &bytes)
-                {
-                    tracing::error!(handle, error = %error, "could not write a download");
-                }
-                None
-            }
+                bytes: Vec::new(),
+            }),
+            Output::WriteChunk { .. } => None,
             Output::SaveTransfer { id, upload, .. } => Some(Input::TransferSaved {
                 id,
                 upload,
@@ -1038,37 +1290,7 @@ impl Driver {
             | Output::LeaveCall { .. }
             | Output::CallText { .. }
             | Output::RecordingKeys { .. } => None,
-            Output::SaveRows {
-                id,
-                message_list,
-                call_list,
-                chat_event_list,
-            } => {
-                let saved =
-                    lock(&self.shared.store).save_rows(&message_list, &call_list, &chat_event_list);
-                match saved {
-                    Ok(()) => {
-                        for message in &message_list {
-                            if message.kind == Some(Kind::Delete)
-                                && let Some(target_seq) =
-                                    self.pending_deletes.remove(&(message.chat, message.seq))
-                                && message.pointer_seq == Some(target_seq)
-                            {
-                                self.incoming(&Event::Deleted {
-                                    chat: message.chat,
-                                    seq: message.seq,
-                                    target_seq,
-                                });
-                            }
-                        }
-                        Some(Input::RowsSaved { id })
-                    }
-                    Err(error) => {
-                        tracing::error!(error = %error, "could not save rows to the archive");
-                        Some(Input::RowsSaveFailed { id })
-                    }
-                }
-            }
+            Output::SaveRows { .. } => None,
             Output::ReadRows {
                 id,
                 chat,
@@ -1240,8 +1462,18 @@ impl Driver {
     /// Handles one event core showed.
     fn event(&mut self, event: Event) {
         if !matches!(event, Event::Answered { .. }) {
-            for waiter in self.waiters.values_mut() {
-                waiter.event_list.push(event.clone());
+            for waiter in self
+                .waiters
+                .values_mut()
+                .chain(self.outbox_waiters.values_mut())
+            {
+                if waiter
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| !reply.is_closed())
+                {
+                    waiter.event_list.push(event.clone());
+                }
             }
             if let Some(opening) = self.opening.as_mut() {
                 opening.event_list.push(event.clone());
@@ -1323,16 +1555,6 @@ impl Driver {
             Event::Online => {
                 tracing::info!("connected");
                 lock(&self.shared.view).connected = true;
-                if let Some(text) = self.trouble.clone() {
-                    self.later.push_back(Input::Command {
-                        command: Command::InApp {
-                            in_app: true,
-                            trouble: true,
-                            text: Some(text),
-                        },
-                    });
-                }
-                self.later_requeue();
             }
             Event::Offline => {
                 tracing::info!("disconnected");
@@ -1350,26 +1572,37 @@ impl Driver {
             Event::Error { code, .. } => {
                 tracing::warn!(code = %code, "core reported an error");
             }
-            Event::Message { message } if !self.synced && message.mine => {
-                let device = lock(&self.shared.view).device;
-                if message.device.is_some() && message.device == device {
-                    self.own_seen.push(OwnSeen {
-                        chat: message.chat,
-                        seq: message.seq,
-                        sent_at: message.sent_at,
-                        text: message.text.as_ref().map(|text| text.0.clone()),
-                        graph: message.graph.clone(),
-                    });
-                }
+            Event::ArchiveSynced => self.recover_outgoing(),
+            Event::Outbox {
+                id,
+                status,
+                allocated,
+                ..
+            } => self.outbox_event(*id, status, allocated),
+            Event::FileJob {
+                job,
+                attachment: Some(attachment),
+                status,
+                ..
+            } => {
+                self.download_event(*job, *attachment, status);
             }
             _ => {}
         }
         self.view_event(&event);
-        let chats_came = matches!(event, Event::Chats { .. });
-        if chats_came || !self.held.is_empty() {
-            self.release(chats_came);
+        self.stage_wake(&event);
+        if matches!(event, Event::Chats { .. } | Event::ChatPreviews { .. }) {
+            self.listing = false;
         }
-        self.incoming(&event);
+        if matches!(
+            event,
+            Event::Chats { .. }
+                | Event::ChatPreviews { .. }
+                | Event::Account { .. }
+                | Event::ChatProfile { .. }
+        ) {
+            self.shared.wake.notify_one();
+        }
         if self.shared.plain {
             self.index_event(&event);
         }
@@ -1397,184 +1630,140 @@ impl Driver {
         message: Option<String>,
         seconds: Option<u64>,
     ) {
-        if self.sync_tag == Some(tag) {
-            self.sync_tag = None;
-            self.synced = true;
-            self.match_sent();
-        }
         let Some(waiter) = self.waiters.remove(&tag) else {
             return;
         };
-        let local = waiter.event_list.iter().find_map(|event| match event {
-            Event::Pending { local, .. } => Some(*local),
-            _ => None,
-        });
-        if let Some(outgoing) = waiter.outgoing {
-            let stamp = now();
-            let store = lock(&self.shared.store);
-            let result = match (&code, seq) {
-                (Some(code), _) if code == "offline" && local.is_none() => {
-                    store.set_outgoing(outgoing, OutgoingState::Queued, None, None, stamp)
-                }
-                (Some(code), _) => {
-                    store.set_outgoing(outgoing, OutgoingState::Refused, None, Some(code), stamp)
-                }
-                (None, seq) => store.set_outgoing(outgoing, OutgoingState::Done, seq, None, stamp),
-            };
-            if let Err(error) = result {
-                tracing::error!(error = %error, "could not update the outgoing queue");
-            }
-            if let Some(local) = local {
-                self.locals.remove(&local);
-            }
-        }
-        let answer = Answer {
-            seq,
-            code: code.clone(),
-            message,
-            seconds,
-            event_list: waiter.event_list,
-        };
-        let told = match waiter.reply {
-            Some(reply) => reply.send(answer).is_ok(),
-            None => false,
-        };
-        // Nobody waited any more, as a write past its timeout returned queued: its result reaches
-        // the loop as a `sent` event.
-        if !told && let Some(outgoing) = waiter.outgoing {
-            let scope = {
-                let store = lock(&self.shared.store);
-                match store.outgoing_run(outgoing) {
-                    Ok(Some(run)) => store.run(run).ok().flatten().and_then(|run| run.scope),
-                    _ => None,
-                }
-            };
-            let body = json!({
-                "outgoing": outgoing.to_string(),
-                "seq": seq,
-                "code": code,
-                "seconds": seconds,
-            });
-            self.keep(NewEvent {
-                kind: EventKind::Sent,
-                chat: scope.map(|scope| scope.chat),
-                topic: scope.and_then(|scope| scope.topic),
-                thread_seq: scope.and_then(|scope| scope.thread),
-                seq: None,
-                body,
-                until: None,
+        if let Some(reply) = waiter.reply {
+            let _ = reply.send(Answer {
+                seq,
+                code,
+                message,
+                seconds,
+                event_list: waiter.event_list,
+                ..Answer::default()
             });
         }
     }
 
-    /// Sends again what waited in the outgoing queue for a connection, once the first sync is
-    /// through for what may already be stored.
-    fn later_requeue(&mut self) {
-        if !self.synced && self.sync_tag.is_none() {
-            self.next_tag += 1;
-            let tag = self.next_tag;
-            self.sync_tag = Some(tag);
-            self.later.push_back(Input::Tagged {
-                tag,
-                command: Command::ChatList,
-            });
+    /// Re-submit only local intents. The stable ID finds the core job or its completion receipt.
+    fn recover_outgoing(&mut self) {
+        if self.submitted {
             return;
         }
-        if self.synced {
-            self.resend(OutgoingState::Queued);
-        }
-    }
-
-    /// Feeds again each outgoing row in `state`, tagged with no one waiting.
-    fn resend(&mut self, state: OutgoingState) {
         let rows = match lock(&self.shared.store).open_outgoing() {
             Ok(rows) => rows,
             Err(error) => {
-                tracing::error!(error = %error, "could not read the outgoing queue");
+                tracing::error!(
+                    code = error.storage().code(),
+                    "could not read script actions"
+                );
                 return;
             }
         };
+        self.submitted = true;
         for row in rows {
-            if row.state != state {
+            if self.outbox_waiters.contains_key(&row.id) {
                 continue;
             }
-            let Ok(command) = serde_json::from_value::<Command>(row.command.clone()) else {
-                continue;
-            };
-            if let Err(error) = lock(&self.shared.store).set_outgoing(
-                row.id,
-                OutgoingState::Sent,
-                None,
-                None,
-                now(),
-            ) {
-                tracing::error!(error = %error, "could not update the outgoing queue");
+            match serde_json::from_value::<Command>(row.command) {
+                Ok(command) => self.later.push_back(Input::Submit {
+                    id: row.id,
+                    command: Box::new(command),
+                    depends_on: Vec::new(),
+                    new_ids: row.new_ids,
+                }),
+                Err(_) => tracing::warn!(action = %row.id, "could not read a script action"),
             }
-            self.next_tag += 1;
-            let tag = self.next_tag;
-            self.waiters.insert(
-                tag,
-                Waiter {
-                    reply: None,
-                    outgoing: Some(row.id),
-                    event_list: Vec::new(),
-                },
-            );
-            self.later.push_back(Input::Tagged { tag, command });
         }
     }
 
-    /// After the first sync since starting: a send handed to core before a restart and never
-    /// answered is looked for among this device's own messages the sync showed, by its chat,
-    /// text, graph data and send time. Found, it takes that seq. Otherwise it goes again with what
-    /// waited for a connection.
-    fn match_sent(&mut self) {
-        let rows = match lock(&self.shared.store).open_outgoing() {
-            Ok(rows) => rows,
-            Err(_) => return,
+    fn outbox_event(&mut self, id: Ulid, status: &OutboxStatus, allocated: &BTreeMap<Ulid, Ulid>) {
+        let (state, seq, code) = match status {
+            OutboxStatus::Queued => (OutgoingState::Queued, None, None),
+            OutboxStatus::Attempting | OutboxStatus::Retrying { .. } => {
+                (OutgoingState::Sent, None, None)
+            }
+            OutboxStatus::Succeeded { seq } => (OutgoingState::Done, *seq, None),
+            OutboxStatus::Failed { code } | OutboxStatus::AttachmentPaused { code } => {
+                (OutgoingState::Refused, None, Some(code.as_str()))
+            }
+            OutboxStatus::Unsaved { error } => (OutgoingState::Refused, None, Some(error.code())),
+            OutboxStatus::OutcomeUnknown => {
+                (OutgoingState::Uncertain, None, Some("outcome_unknown"))
+            }
+            OutboxStatus::Discarded => (OutgoingState::Refused, None, Some("discarded")),
+            OutboxStatus::NeedsPassword => {
+                (OutgoingState::Refused, None, Some("password_required"))
+            }
         };
-        let own_seen = std::mem::take(&mut self.own_seen);
-        let mut used = HashSet::new();
-        for row in rows {
-            if row.state != OutgoingState::Sent {
-                continue;
-            }
-            let wanted = command_text(&row.command);
-            let graph = row.command["SendGraph"]
-                .get("graph")
-                .and_then(|value| Graph::deserialize(value).ok());
-            let mut found = None;
-            for seen in &own_seen {
-                if seen.chat == row.chat
-                    && seen.sent_at + 1_000 >= row.client_at
-                    && seen.text == wanted
-                    && seen.graph.as_deref() == graph.as_ref()
-                    && !used.contains(&(seen.chat, seen.seq))
+        let finished = matches!(
+            state,
+            OutgoingState::Done | OutgoingState::Refused | OutgoingState::Uncertain
+        );
+        let waiter = if finished {
+            self.outbox_waiters.remove(&id)
+        } else {
+            None
+        };
+        let waiting = waiter
+            .as_ref()
+            .and_then(|waiter| waiter.reply.as_ref())
+            .is_some_and(|reply| !reply.is_closed());
+        let result = lock(&self.shared.store).update_script_action(
+            id,
+            state,
+            seq,
+            code,
+            finished && !waiting,
+            now(),
+        );
+        match result {
+            Ok(true) => self.shared.wake.notify_one(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(
+                    code = error.storage().code(),
+                    "could not keep the action result"
+                );
+                if let Some(waiter) = waiter
+                    && let Some(reply) = waiter.reply
                 {
-                    found = Some(seen.seq);
-                    used.insert((seen.chat, seen.seq));
-                    break;
+                    let _ = reply.send(Answer {
+                        code: Some(error.storage().code().to_string()),
+                        ..Answer::default()
+                    });
                 }
-            }
-            let store = lock(&self.shared.store);
-            let result = match found {
-                Some(seq) => {
-                    store.set_outgoing(row.id, OutgoingState::Done, Some(seq), None, now())
-                }
-                None => store.set_outgoing(row.id, OutgoingState::Queued, None, None, now()),
-            };
-            if let Err(error) = result {
-                tracing::error!(error = %error, "could not update the outgoing queue");
+                return;
             }
         }
-        self.resend(OutgoingState::Queued);
+        if let Some(waiter) = waiter
+            && let Some(reply) = waiter.reply
+        {
+            let _ = reply.send(Answer {
+                seq,
+                code: code.map(str::to_string),
+                event_list: waiter.event_list,
+                allocated: allocated.clone(),
+                ..Answer::default()
+            });
+        }
+        if matches!(status, OutboxStatus::Queued)
+            && !lock(&self.shared.view).connected
+            && let Some(waiter) = self.outbox_waiters.get_mut(&id)
+            && let Some(reply) = waiter.reply.take()
+        {
+            let _ = reply.send(Answer {
+                code: Some("offline".to_string()),
+                ..Answer::default()
+            });
+        }
     }
 
     /// Keeps what core showed of chats, people and the rest in the view scripts read.
     fn view_event(&mut self, event: &Event) {
         let mut view = lock(&self.shared.view);
         match event {
-            Event::Chats { chat_list } => {
+            Event::Chats { chat_list } | Event::ChatPreviews { chat_list, .. } => {
                 let mut present = HashSet::new();
                 for item in chat_list {
                     present.insert(item.chat);
@@ -1749,16 +1938,48 @@ impl Driver {
         }
     }
 
-    /// Keeps what may wake the loop: what others sent and did, saved after the watermark.
-    fn incoming(&mut self, event: &Event) {
-        let new = match event {
-            Event::Message { message } => self.message_event(message),
+    /// An event is eligible to wake scripts once its associated storage transaction commits.
+    fn stage_wake(&mut self, event: &Event) {
+        let key = match event {
+            Event::Message { message } | Event::Edited { message, .. } => {
+                if self.opening.is_some() || message.saved_at <= self.watermark || message.mine {
+                    return;
+                }
+                (message.chat, message.seq)
+            }
+            Event::Deleted { chat, seq, .. } | Event::Line { chat, seq, .. } => {
+                if self.opening.is_some() {
+                    return;
+                }
+                (*chat, *seq)
+            }
+            Event::Invitation {
+                invitation: Some(_),
+                ..
+            }
+            | Event::JoinRequest { .. } => {
+                self.wake_updates.push(event.clone());
+                return;
+            }
+            _ => return,
+        };
+        self.wake_rows.insert(key, event.clone());
+    }
+
+    fn wake_event(
+        &self,
+        event: &Event,
+        row: Option<&MessageFrame>,
+        batch: &[MessageFrame],
+    ) -> Option<NewEvent> {
+        match event {
+            Event::Message { message } => self.message_event(message, batch),
             Event::Edited {
                 message,
                 target_seq,
             } => {
                 if message.mine || message.saved_at <= self.watermark {
-                    return;
+                    return None;
                 }
                 let view = lock(&self.shared.view);
                 let mut body = self.chat_fields(&view, message.chat);
@@ -1780,21 +2001,12 @@ impl Driver {
                 seq,
                 target_seq,
             } => {
-                let row = lock(&self.shared.store).message_row(*chat, *seq);
-                let (device, saved_at) = match row {
-                    Ok(Some(row)) => row,
-                    Ok(None) => {
-                        self.pending_deletes.insert((*chat, *seq), *target_seq);
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::error!(error = %error, "could not read a delete from the archive");
-                        return;
-                    }
-                };
+                let row = row?;
+                let device = row.device;
+                let saved_at = row.server_saved_at.unwrap_or(0);
                 let view = lock(&self.shared.view);
                 if view.own_device(device) || saved_at <= self.watermark {
-                    return;
+                    return None;
                 }
                 let mut body = self.chat_fields(&view, *chat);
                 body["event"] = json!("delete");
@@ -1826,10 +2038,10 @@ impl Driver {
                 let kind = match action {
                     LineAction::Added | LineAction::LetIn if named => EventKind::Added,
                     LineAction::Removed if named => EventKind::Removed,
-                    _ => return,
+                    _ => return None,
                 };
                 if *mine || *saved_at <= self.watermark {
-                    return;
+                    return None;
                 }
                 let mut body = self.chat_fields(&view, *chat);
                 body["event"] = json!(kind.name());
@@ -1887,15 +2099,12 @@ impl Driver {
                 })
             }
             _ => None,
-        };
-        if let Some(new) = new {
-            self.keep(new);
         }
     }
 
     /// A message from someone else, as the event it is: a reaction on this agent's message, an
     /// answer to its question, an ack of its suggestion, or any other content.
-    fn message_event(&self, message: &Shown) -> Option<NewEvent> {
+    fn message_event(&self, message: &Shown, batch: &[MessageFrame]) -> Option<NewEvent> {
         if message.mine || message.saved_at <= self.watermark || message.content_kind.is_none() {
             return None;
         }
@@ -1914,7 +2123,7 @@ impl Driver {
         let view = lock(&self.shared.view);
         if kind != EventKind::Message {
             let target = pointed?;
-            let row = lock(&self.shared.store).message_row(message.chat, target);
+            let row = self.wake_target(batch, message.chat, target);
             let Ok(Some((device, _))) = row else {
                 return None;
             };
@@ -1923,7 +2132,7 @@ impl Driver {
             }
         }
         let replies_to_me = match message.reply {
-            Some(reply) => match lock(&self.shared.store).message_row(message.chat, reply) {
+            Some(reply) => match self.wake_target(batch, message.chat, reply) {
                 Ok(Some((device, _))) => view.own_device(device),
                 _ => false,
             },
@@ -1961,80 +2170,16 @@ impl Driver {
         })
     }
 
-    /// Keeps an event and wakes the loop, or holds it while its chat or sender is not known yet,
-    /// asking core for the chat list when its chat is missing.
-    fn keep(&mut self, event: NewEvent) {
-        let (listed, named) = {
-            let view = lock(&self.shared.view);
-            (listed_in(&view, &event), named_in(&view, &event))
-        };
-        if listed && named {
-            self.store_event(event);
-            return;
+    fn wake_target(
+        &self,
+        batch: &[MessageFrame],
+        chat: Ulid,
+        seq: u64,
+    ) -> Result<Option<(Option<Ulid>, i64)>, crate::store::Error> {
+        if let Some(row) = batch.iter().find(|row| row.chat == chat && row.seq == seq) {
+            return Ok(Some((row.device, row.server_saved_at.unwrap_or(0))));
         }
-        if !listed && !self.listing {
-            self.listing = true;
-            self.later.push_back(Input::Command {
-                command: Command::ChatList,
-            });
-        }
-        self.held.push((event, std::time::Instant::now()));
-    }
-
-    /// Keeps each held event that is now known, or waited [`HOLD_FOR`], or whose chat a chat list
-    /// just left out, as the chat may be gone. Additions wait for the name up to the hold.
-    fn release(&mut self, chats_came: bool) {
-        if chats_came {
-            self.listing = false;
-        }
-        let held = std::mem::take(&mut self.held);
-        for (mut event, since) in held {
-            let ready = {
-                let view = lock(&self.shared.view);
-                let listed = listed_in(&view, &event);
-                let due = since.elapsed() >= HOLD_FOR
-                    || (event.kind != EventKind::Added && chats_came && !listed);
-                if (listed && named_in(&view, &event)) || due {
-                    if let Some(chat) = event.chat
-                        && let Value::Object(fields) = self.chat_fields(&view, chat)
-                    {
-                        for (key, value) in fields {
-                            event.body[key] = value;
-                        }
-                    }
-                    for key in PEOPLE {
-                        let id = person_id(&event.body, key);
-                        if let Some(id) = id {
-                            let person = view.person(id);
-                            match key {
-                                "message" => event.body["message"]["sender"] = person,
-                                _ => event.body[key] = person,
-                            }
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-            if ready {
-                self.store_event(event);
-            } else {
-                self.held.push((event, since));
-            }
-        }
-    }
-
-    fn store_event(&self, event: NewEvent) {
-        let kept = lock(&self.shared.store).add_event(&event, now());
-        match kept {
-            Ok(Some(id)) => {
-                tracing::debug!(event = %id, kind = event.kind.name(), "event kept");
-                self.shared.wake.notify_one();
-            }
-            Ok(None) => {}
-            Err(error) => tracing::error!(error = %error, "could not keep an event"),
-        }
+        lock(&self.shared.store).message_row(chat, seq)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -2187,51 +2332,156 @@ impl Driver {
     }
 }
 
-/// One of this device's own messages a sync showed.
-struct OwnSeen {
-    chat: Ulid,
-    seq: u64,
-    sent_at: i64,
-    text: Option<String>,
-    graph: Option<Box<Graph>>,
+fn stored_file(directory: &Path, job: Ulid, suffix: &str) -> PathBuf {
+    directory
+        .join("chats")
+        .join(".transfers")
+        .join(format!("{job}.{suffix}"))
 }
 
-/// The text a queued command sends, from its JSON: `{"SendText": {"text": ...}}` and the like.
-fn command_text(command: &Value) -> Option<String> {
-    let inner = command.as_object()?.values().next()?;
-    for key in ["text", "caption"] {
-        if let Some(text) = inner.get(key).and_then(Value::as_str) {
-            return Some(text.to_string());
+fn file_error(error: io::Error) -> StorageError {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => StorageError::Full,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            StorageError::PermissionDenied
         }
+        io::ErrorKind::ResourceBusy | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
+            StorageError::Busy
+        }
+        io::ErrorKind::NotFound => StorageError::SourceMissing,
+        io::ErrorKind::UnexpectedEof => StorageError::SourceChanged,
+        _ => StorageError::Io,
     }
-    None
+}
+
+fn transfer_directory(directory: &Path) -> PathBuf {
+    directory.join("chats").join(".transfers")
+}
+
+fn source_file(directory: &Path, source: &str) -> Result<File, StorageError> {
+    let root = directory.canonicalize().map_err(file_error)?;
+    let path = directory.join(source).canonicalize().map_err(file_error)?;
+    if !path.starts_with(root.join("tmp")) && !path.starts_with(root.join("chats")) {
+        return Err(StorageError::PermissionDenied);
+    }
+    if path.starts_with(transfer_directory(&root)) {
+        return Err(StorageError::PermissionDenied);
+    }
+    File::open(path).map_err(file_error)
+}
+
+fn sync_directory(path: &Path) -> Result<(), StorageError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(file_error)
+}
+
+fn remove_file(path: &Path) -> Result<(), StorageError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(file_error(error)),
+    }
+}
+
+fn store_file(
+    directory: &Path,
+    request: FileStoreRequest,
+) -> Result<FileStoreResult, StorageError> {
+    let folder = transfer_directory(directory);
+    match request {
+        FileStoreRequest::Clear => {
+            if folder.exists() {
+                fs::remove_dir_all(&folder).map_err(file_error)?;
+                sync_directory(&directory.join("chats"))?;
+            }
+            return Ok(FileStoreResult::Done);
+        }
+        FileStoreRequest::Remove { job } => {
+            for suffix in ["partial", "ready", "stage", "next"] {
+                remove_file(&stored_file(directory, job, suffix))?;
+            }
+            if folder.is_dir() {
+                sync_directory(&folder)?;
+            }
+            return Ok(FileStoreResult::Done);
+        }
+        _ => {}
+    }
+    if !folder.is_dir() {
+        fs::create_dir_all(&folder).map_err(file_error)?;
+        sync_directory(&directory.join("chats"))?;
+        sync_directory(directory)?;
+    }
+    match request {
+        FileStoreRequest::Stage { job, source, size } => {
+            let staged = stored_file(directory, job, "stage");
+            if staged.metadata().is_ok_and(|file| file.len() == size) {
+                sync_directory(&folder)?;
+                return Ok(FileStoreResult::Done);
+            }
+            let input = source_file(directory, &source.0)?;
+            let next = stored_file(directory, job, "next");
+            let mut output = File::create(&next).map_err(file_error)?;
+            let copied = io::copy(&mut input.take(size.saturating_add(1)), &mut output)
+                .map_err(file_error)?;
+            if copied != size {
+                return Err(StorageError::SourceChanged);
+            }
+            output.sync_all().map_err(file_error)?;
+            fs::rename(next, staged).map_err(file_error)?;
+        }
+        FileStoreRequest::Read {
+            job,
+            source,
+            offset,
+            length,
+            size,
+        } => {
+            if offset > size || length > size - offset {
+                return Err(StorageError::SourceChanged);
+            }
+            let mut input = match source {
+                Some(source) => source_file(directory, &source.0)?,
+                None => File::open(stored_file(directory, job, "stage")).map_err(file_error)?,
+            };
+            if input.metadata().map_err(file_error)?.len() != size {
+                return Err(StorageError::SourceChanged);
+            }
+            let mut bytes =
+                vec![0; usize::try_from(length).map_err(|_| StorageError::SourceChanged)?];
+            input.seek(SeekFrom::Start(offset)).map_err(file_error)?;
+            input.read_exact(&mut bytes).map_err(file_error)?;
+            return Ok(FileStoreResult::Read {
+                bytes: Bytes(bytes),
+            });
+        }
+        FileStoreRequest::Write { job, offset, bytes } => {
+            let mut output = OpenOptions::new()
+                .write(true)
+                .truncate(false)
+                .create(true)
+                .open(stored_file(directory, job, "partial"))
+                .map_err(file_error)?;
+            output.seek(SeekFrom::Start(offset)).map_err(file_error)?;
+            output.write_all(&bytes.0).map_err(file_error)?;
+            output.sync_all().map_err(file_error)?;
+        }
+        FileStoreRequest::Finalize { job, size } => {
+            let ready = stored_file(directory, job, "ready");
+            if !ready.metadata().is_ok_and(|file| file.len() == size) {
+                let partial = stored_file(directory, job, "partial");
+                if !partial.metadata().is_ok_and(|file| file.len() == size) {
+                    return Err(StorageError::Corrupt);
+                }
+                fs::rename(partial, ready).map_err(file_error)?;
+            }
+        }
+        FileStoreRequest::Clear | FileStoreRequest::Remove { .. } => unreachable!(),
+    }
+    sync_directory(&folder)?;
+    Ok(FileStoreResult::Done)
 }
 
 /// The socket, REST and timer tasks' channel into the driver.
 pub struct Inbox(mpsc::UnboundedReceiver<Inner>);
-
-/// Reads `length` bytes at `offset` of a file, or what there is.
-fn read_at(path: &std::path::Path, offset: u64, length: u64) -> Vec<u8> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return Vec::new();
-    }
-    let mut bytes = Vec::new();
-    let _ = file.take(length).read_to_end(&mut bytes);
-    bytes
-}
-
-/// Writes bytes at `offset` of a file, making it when missing.
-fn write_at(path: &std::path::Path, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)
-}

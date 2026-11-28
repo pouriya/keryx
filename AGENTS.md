@@ -55,8 +55,7 @@ error paths, are still to do:** see [core/tests/AGENTS.md](core/tests/AGENTS.md)
   tests driving core. **Android's dots, Active and Connected lines, `lang` and `theme` and the stickers'
   Recent row passed the author's phone test**, with `server/examples/drive.rs` as the other person and as a
   second device of the phone's own account: away, online and offline, `theme` and `lang` from another device
-  live and after the app was stopped, and Recent kept across a restart. The red dot of a call is not tested
-  yet, as `drive.rs` cannot join a call.
+  live and after the app was stopped, and Recent kept across a restart. The phone test did not cover Busy during a call because `drive.rs` cannot join one.
 - **Reactions are done in core, the server and Android, and passed the author's phone test**, with
   `drive.rs` as the other person: the row under a message's options with Recent first, chips added up from
   the archive, tapping a chip to add or remove, twenty different emoji on one message wrapping in its bubble,
@@ -71,6 +70,78 @@ error paths, are still to do:** see [core/tests/AGENTS.md](core/tests/AGENTS.md)
   phone.
 
 Delete this section when it stops being true.
+
+## In progress
+
+- **Durable message and attachment queues.** The design is recorded under
+  [Durable queue redesign](#durable-queue-redesign), with Android's decisions in
+  [android/AGENTS.md](android/AGENTS.md#durable-queue-redesign). The server is first, starting with
+  hidden sequence placeholders and WebSocket `message_range`, followed by shared core and Android.
+  Each part has a compaction checkpoint after its build and another after its tests, chosen by the
+  author. The server and core sequence work passed both `make all` gates, including 150 server and
+  170 core integration tests. Core's tests cover reconnect gaps older than the timestamp overlap,
+  hidden placeholders, and storage-gated repair pages and receive marks. The shared core event
+  store and durable inbound archive-row path passed their build and test checkpoints with 175
+  core tests and 150 server tests. Five new tests cover restart recovery, mixed sync batches,
+  write retries, duplicates and corrupt storage.
+  The durable inbox and permanent unreadable results passed both `make all` gates with 183
+  core tests and 150 server tests. Eight new core tests cover restart recovery, live updates
+  and replies, and durable unreadable results and key recovery. The shared core outbox passed
+  its build and test checkpoints for signed messages, MLS, account and chat-management writes.
+  Both `make all` gates passed with 195 core and 151 server integration tests. New tests cover
+  storage barriers, restart recovery, dependent writes, conflicts and stale agent token targets.
+  Core compiled for WASM and the agent passed lint. The shared file queues passed both
+  `make all` gates with 205 core and 151 server integration tests. The new tests cover staging
+  before dependencies, upload recovery from server progress and signed history, restart after
+  out-of-order downloads, transfer limits, full storage, and private cache cleanup. Android's
+  build checkpoint passed `make all` with both native ABIs, Rust and Kotlin lint, Android lint
+  and the debug APK. Galaxy A54 testing after the approved Keryx-only reset covered fresh setup,
+  independent accounts, offline sends and management writes, session expiry and device cleanup,
+  attachment restart and export, and hidden-topic archive and cache replacement. The phone
+  verified the corrections for SQLite initialization, corruption and permission handling, early
+  large-source verification, topic creation preserving concurrent changes, and account switching.
+  A final core regression covers an older row whose live-added topic becomes hidden while the
+  device is disconnected. Core's full gate passed with 208 integration tests and WASM compilation.
+  The server's full gate passed with 151 tests, and agent lint passed. Android's final full gate
+  passed for both ABIs. The signed APK installed on the Galaxy A54 and sent a message through the
+  durable queue that appeared in its SQLite archive. The
+  [implementation notes](tmp/notes/message-queue-redesign.md) track the build and tests.
+  The Android follow-up is implemented. The offline list waits for a batched archive
+  lookup, then uses the saved preview and unpinned ordering. The outbox saves the rules
+  read marker with completion when this device's exact rules write is confirmed.
+  Core's full gate passed with 212 integration tests and WASM compilation. All 151 server
+  tests, agent lint and Android's full gate passed. The Galaxy A54 restored an edited
+  preview offline and reopened a topic directly after its queued rules save completed.
+  See the [Android decisions](android/AGENTS.md#offline-previews-and-rules-after-restart).
+- **Agent adoption of the durable queues.** The agent uses the shared inbox, outbox and file queues
+  on a fresh agent database. Its script-run records provide the stable action IDs for core's
+  network retries and recovery. Agent topic creation allocates its server ID when ready.
+  The agent announces Online while idle and uses the same red Busy presence as calls during
+  observation. The agent gate passed all 84 integration tests, including restart recovery of
+  a script send and a topic creation, atomic archive and wake saves, and a file round trip.
+  Core's 212 tests and WASM build, the server's 151 tests, and the Android gate passed with the
+  shared Busy state. The signed APK contains both native ABIs.
+  See [agent/AGENTS.md](agent/AGENTS.md#shared-durable-queues).
+- **Agent creation before first connection.** The author's test found that creating an account
+  without provisioning its MLS device leaves direct chats and group adds without a key package.
+  Shared core owns creation for all clients. It generates the account and device IDs, seals an
+  initial device snapshot with a key derived from the agent's words, and sends the public keys and
+  packages to be saved in one server transaction. The server validates IDs and rejects collisions.
+  Each agent starts with the existing 84-day MLS package lifetime and a last-resort package for
+  when its one-use packages run out. First startup saves the imported device before retiring its
+  bootstrap. Core acknowledges each Welcome by ID through `welcome_received` after saving the
+  resulting MLS state, for every client. Token renewal keeps its existing device-end flow.
+  Opening an existing direct chat with no MLS group lets core initialize it once both members can
+  supply key packages.
+  Creation uses a single request. First startup saves the imported snapshot in the agent's
+  SQLite database. A successful login proving that device retires the encrypted bootstrap and
+  fallback package. First-start backlog goes through the configured wake rules.
+  Core, server, agent and Android passed their full gates with 212, 152 and 85 integration tests
+  for the three Rust suites. On a clean Galaxy A54 install, the author’s test flow created the
+  agent and sent direct and group messages before it connected. The same device activated,
+  saved both chats and its snapshot in SQLite, and reused them after a restart. The server
+  retired its bootstrap and Welcomes. The final signed APK with both native ABIs was installed
+  over that test account.
 
 ## Layout
 
@@ -243,8 +314,9 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   `n`, with `more` and the last row's position, and the next request continues exactly after it with
   no step back, so a burst in one millisecond never loops. **The client saves each page, and only once
   the save is confirmed asks for the next**, and only then does its `since` move. **`history` and the
-  call replay route are gone, chosen by the author:** `sync` is the one read path, scrolling reads the
-  client's own archive, and core's commit catch-up uses `sync`. The unread count is the content
+  call replay route are gone, chosen by the author:** scrolling reads the client's own archive, and
+  reconnect sync and commit catch-up use `sync`. The durable queue redesign adds `message_range`
+  for gaps in a chat's message sequence. The unread count is the content
   messages after this member's seen position in the archive. A reaction does not count, a call does not
   count, and neither does one of this account's own messages, which core marks `mine`. See [core/AGENTS.md](core/AGENTS.md).
 - **Pinned chats, chosen by the author, are kept per folder, below**, which replaced the first build's
@@ -1910,12 +1982,12 @@ about groups and channels stands; this section adds what the author decides as t
     `presence` frame per person sharing a chat, chosen by the author**, and tells those people's announced
     devices about this one. Later frames, on every app open and close, are pushed to them the same way. **When a direct chat is made, each of its two people is sent the other's `presence` the same way, chosen by
     the author**, since they share a chat from then on and neither may change for hours. **A connection that drops while the app is open sets last in the app to when the
-    server noticed, chosen by the author.** Red comes from the call socket the server already admits.
+    server noticed, chosen by the author.** The call socket the server already admits makes the account Busy.
   - **`PUT /api/v1/devices/{id}/presence {in_app}` does the same over REST and answers with the list,
     chosen by the author:** `presence_list`, everyone sharing a chat.
   - **One answer per account, chosen by the author:** `presence {account, state, in_app_at?, connected_at?}`,
-    `state` `online`, `call`, `away` or `offline`, the server merging the devices (in a call over online over
-    away, the newest times), and leaving out what the viewer's permissions hide. It never shows how many
+    `state` `online`, `busy`, `trouble`, `away` or `offline`. The server merges the devices, uses the newest
+    times and leaves out what the viewer's permissions hide. It never shows how many
     devices someone has.
   - **Someone sharing no chat is asked about once, chosen by the author:** a `presence_of {ref, account}`
     frame answered with `presence_of {ref, presence}`, and `GET /api/v1/accounts/{id}/presence`. It is not
@@ -1923,7 +1995,7 @@ about groups and channels stands; this section adds what the author decides as t
   - **Core sends the first `presence` on every connect, chosen by the author**, with the in-app state the
     platform last gave it, and hands others' back as `Event::Presence`.
   - **A dot on the person's photo shows their state, in the chat list and a direct chat's header, chosen by
-    the author:** green while online, red while in a call, orange while away
+    the author:** green while online, red while busy, orange while away
     (connected with the app in the background, or stepped away), and no dot while offline, when the time
     they were last here or connected shows instead. **It is 10 dp on the list's 54 dp photo, 9 dp on the
     header's 44 dp, with a thin ring of the background's colour, chosen by
@@ -1932,16 +2004,14 @@ about groups and channels stands; this section adds what the author decides as t
     since its big photo, chosen by the author with that design:** the state's word sits under the name, over
     the photo.
   - **A direct chat's header shows only last in the app; the profile page shows both, chosen by the
-    author.** Drawn in `tmp/design/presence.html`. **The words are short, chosen by the author:** online, in
-    a call, away, and offline "active 4m ago", "active 09:12", "active yesterday 21:40", "active 3 Nov
+    author.** Drawn in `tmp/design/presence.html`. **The words are short, chosen by the author:** online, busy, away, and offline "active 4m ago", "active 09:12", "active yesterday 21:40", "active 3 Nov
     18:05", **the time always shown, in the header too, chosen by the author**, with the profile's line
     called Active, chosen by the author over "seen". **Last connected is not shown when last in the app is
     shown and is the same or later, chosen by the author**, since it then says nothing more.
   - **A fifth state, yellow "having trouble", chosen by the author in the agent Q/A of 2026-11-16:** wire
     state `trouble`, which any device may send, and the `presence` frame gains `trouble` and `text`. **Phones
-    do not send it for now**; agents send it on their own, as agent/AGENTS.md says. **It ranks in a call,
-    having trouble, online, away, offline, chosen by the author**, so a problem shows over a healthy
-    device but never hides a call. **Its dot is yellow with a small dark !, chosen by the author**, so it
+    do not send it for now**; agents send it on their own, as agent/AGENTS.md says. **An active call makes the account Busy. Otherwise, the server ranks
+    Trouble, Busy, Online, Away and Offline in that order, chosen by the author.** **Its dot is yellow with a small dark !, chosen by the author**, so it
     differs from orange by shape and not by colour alone.
   - **Presence may carry a text, as XMPP's status does, chosen by the author:** at most 140 characters,
     sealed under the account's profile key, so only people sharing a chat with the account read it and
@@ -1954,7 +2024,10 @@ about groups and channels stands; this section adds what the author decides as t
   - **The text is AES-GCM under the profile key with the label `keryx v1 presence text` and the account
     id as associated data, chosen by the author**, as `kv` values are, so it cannot pass for any other
     sealed thing or account. Frames carry it as base64 bytes.
-  - **Trouble and text live in the server's memory beside the connection, chosen by the author:** never
+  - **An agent announces Busy immediately before its observation loop, chosen by the author.**
+    Its presence carries `busy` until the loop finishes. It then shows Online or Trouble according to the
+    loop result. The author chose the same red Busy state and label for calls and agent observation.
+  - **Busy, trouble and text live in the server's memory beside the connection, chosen by the author:** never
     written to disk, they are sent in every presence answer, to devices that connect later too, and go
     when the connection ends. A server restart drops them, and the device sends them again on
     reconnecting, as the first `presence` frame always does.
@@ -2030,6 +2103,160 @@ stay on the platform side and call into it.
 - **A file's message joins the queue only once its bytes are all up, chosen by the author.** Text
   sent while a large file uploads goes at once, and the file's message lands after it, at its own
   sequence id. One big upload never blocks a chat.
+
+#### Durable queue redesign
+
+The author chose to build the shared core and Android implementation first, covering chat messages,
+edits, deletes, reactions, attachment transfers, and durable account and chat-management actions.
+The author then chose the agent for the next integration. The browser and the test driver keep
+their current paths for now. Android adds `EventStore.kt` and `FileStore.kt` for its two platform
+storage adapters.
+
+- Core runs the incoming and outgoing priority queues and the file transfer queues. The platform
+  supplies an event store and a file store. Core uses asynchronous storage requests with request ids
+  and typed results, extending the existing `Input` and `Output` model so the same contract can cross
+  JNI and WASM. Storage failures must distinguish cases such as full storage, permission denied and
+  duplicate entries. Event storage keeps queue records, the archive and file job progress, keys and
+  checkpoints. File storage manages source references, staged bytes, partial downloads and finished
+  files. Core seals sensitive queued payloads and transfer keys before storage. The event store can
+  read the ids, queue state and scheduling metadata it needs.
+- The author chose account-bound, opt-in workers at creation so the old callbacks remain available
+  to existing clients. An opted-in worker loads its queue and snapshots before it handles durable
+  work. An event-store transaction can commit queue changes, archive effects and a platform-encrypted
+  snapshot together. The result carries the request id so core knows when those effects are durable.
+- Keep natural archive keys and use local ULIDs for inbox batches, outgoing actions and file jobs.
+  A caller can reuse an outgoing ULID after losing the local save reply. The store returns the
+  existing sealed record on a duplicate, and core opens and compares the intent because a fresh
+  encryption nonce changes its ciphertext. Core persists a strictly increasing submission order
+  because ULIDs created in one millisecond do not sort in submission order.
+- The author chose opaque file source references and core-generated job ids. The platform manages
+  permissions and bytes for the reference while core decides when to stage, verify, resume, finalize
+  and remove files, and supplies chunk offsets.
+- Scope storage by server hostname and account id. Several signed-in accounts can share a hostname.
+  The port belongs to the connection address. Chat-scoped entries carry their chat id within that
+  scope. The platform holds exclusive ownership for one core worker per account for its lifetime.
+- The incoming side classifies server frames first. Presence and typing go straight through. Raw
+  durable rows are written before core applies MLS changes, verifies or opens messages, or emits
+  events to the platform. Welcome, revocation, durable chat and account state changes, operation
+  results and archived call rows are durable too. Heartbeats and live call signaling go straight
+  through. This lets core resume processing after a restart.
+- Ready incoming revocations and key changes go first, then operation results, then ordinary durable
+  updates. A message waits for its key and safety checks, and timeline changes follow sequence order
+  within a chat.
+- **Inbox replay, chosen by the author.** Persist the whole sync page before applying the chat list
+  or archive rows. After restart, finish its rows and refresh the list and account state through
+  current sync. Apply a stored WebSocket result to its live request. Restart correlation and REST
+  write results are part of the outbox checkpoint. Keep a signed revocation pending until the
+  ended device is removed from the affected MLS groups. Apply live chat updates to existing saved
+  chat-list entries for offline reopening.
+- The consumer completes a durable item once its archive changes and any required file transfer
+  intent are durable. The server's `received` position advances only across contiguous durable
+  processing in that chat. File bytes finish independently, so a failed download does not hold back
+  receipt of its message. Reconnect sync keeps its timestamp bookmark and one-second overlap.
+  A message with a recoverable key or verification dependency waits. If recovery is exhausted,
+  keeping its raw row and permanent unreadable result completes it for `received`. The reason is
+  kept by chat and sequence. A hidden or deleted row clears it, and a later authorized sync can
+  clear a missing-key reason when the row opens.
+- The server keeps every message sequence id in a conversation and delivers a row for each one.
+  Content removal leaves its sequence id in place. Hidden messages reach unauthorized chat members
+  as placeholders containing only the chat id, sequence id, paging timestamp and a hidden flag. A
+  later authorized read can replace a hidden placeholder. Losing access replaces previously archived
+  rows with placeholders and cancels affected pending downloads. The placeholder carries
+  `hidden: true`. The `message_range` WebSocket request `{ref, chat, first_seq, last_seq}` repairs a
+  missing range in one chat. Both bounds are inclusive. The `message_range` reply
+  `{ref, chat, message_list, more}` uses the existing history page size and the same membership and
+  visibility rules as sync. It returns existing rows in sequence order, and the client continues
+  from the last row stored. The author chose `bad_body` when `first_seq` is zero or `last_seq` is
+  below `first_seq`, since a valid request starts at a real sequence position. SQLite keeps a
+  private visibility topic ID for signed delete rows, chosen by the author so sync and repair can
+  apply topic permissions after the target's metadata is wiped. The private field stays out of the
+  signed header and the wire. Both changes are part of the first release.
+- Outgoing actions are queued durably. MLS changes take priority and ready work goes in submission
+  order within a chat. A blocked action can be passed by unrelated work. Replies, edits and deletes
+  wait for their own target. The client owns the work of syncing and confirming uncertain writes.
+  It saves the exact signed attempts for sends, edits, deletes and MLS commits before sending, and
+  finds their own signatures in sync. The pending MLS snapshot is saved with the commit attempt.
+  A missing result stays unresolved until the client can establish a safe retry. The author chose
+  client recovery using signed rows and current server state. Outcomes those cannot prove stay
+  unknown. This release uses those rules without a server replay ledger.
+- **Outbox submission and results, chosen by the author.** The platform submits a local ULID and
+  explicit dependency ids. Android uses the ULID for outbox status. Resolve dependent jobs in
+  the same transaction as the successful parent. Keep unresolved jobs in the visible list.
+  Successful jobs leave a sealed local receipt with the original intent and result for duplicate
+  checks. A missing MLS result holds key-dependent work in that chat while other chats continue.
+  A different verified commit for the same next epoch proves the earlier attempt lost.
+- Temporary failures keep their jobs queued and use the existing backoff or the server's retry
+  time, including slow mode. Permission refusals, removed targets and changed sources get specific
+  failures. Full storage pauses affected work until it can be retried.
+- **Durable account actions:** names, profile fields and photo, account settings, folders and pins,
+  drafts and read positions. Repeated unsent drafts and read positions can collapse. Ending another
+  device keeps only a signed statement for that exact device. Signup, login, setup, setting or
+  restoring the recovery words, logout and ending the current device stay interactive.
+- **Durable chat management:** start direct chats, set chat profiles,
+  photos, options and discoverability, create or change topics and moderators, add or remove members,
+  change roles, send or answer invitations, request or moderate joins, leave and delete chats.
+  Short-lived ids are requested when the queued work is ready.
+- Group and channel creation stays interactive in this release. In a later release, make it atomic
+  through changes to the creation process with the existing creation protocol.
+- **Durable agent management:** edit an agent's name, permissions, profile or photo, revoke its
+  token and disable the agent. Agent creation and token renewal stay interactive because they
+  return recovery words or credentials.
+- **Secrets and new ids, chosen by the author.** Queue a username change and request the current
+  password when that write is ready or needs another attempt. Keep the password in memory.
+  Allocate server folder and topic ids when a job reaches the consumer, using the editor's local
+  ids until then. Prepare a queued agent revoke or disable against a known agent device and token
+  state. Keep the signed statement and its target in storage. The author chose to have the
+  server compare the expected issue time and live device in the token write transaction, so a
+  queued request cannot affect a replacement. A stale target returns `agent_target_changed`.
+  Issue times increase for each agent and the server keeps the last time after revocation.
+- **Outgoing call actions stay interactive:** start, join, decline, leave and live call text apply
+  to the call underway. The durable incoming queue still handles archived call rows.
+- File uploads run one at a time in their own queue, check server state before resuming, and make the
+  message eligible after its files are uploaded. A ready text can go out while a file is uploading.
+  An upload failure pauses its batch for Retry or Skip and lets unrelated uploads keep going. A
+  failed album stays unsent until retried or discarded because the album is one message.
+  Copy an upload under 50 MiB for replay. Keep the original platform reference at 50 MiB and above,
+  record a digest per chunk during preparation, and verify it before sealing each upload chunk so
+  retries use the same bytes. The initial attempt can use a readable source with a temporary grant.
+  A changed source or a reference that cannot be reopened produces a specific Not sent error.
+- The author chose to save upload jobs in their owning outbox action so upload readiness and
+  signed message recovery share a transaction. Stage small files before waiting for a message
+  dependency, then upload once it clears. A skipped send or discarded album leaves a sealed
+  receipt to make retrying its local id safe. Profile photos keep their dedicated durable path.
+- The initial download configuration allows three active files and six chunk requests in flight in
+  total. A file over 10 MiB can have three of its existing 1 MiB chunks in flight. A file of 10 MiB or
+  less has one. The limits bound network and memory use while letting large files fetch in parallel.
+  Upload and download limits apply separately to each signed-in account. Core remembers every chunk
+  the file store has durably written and resumes by requesting the missing chunks. The result becomes
+  available after every chunk is verified and the file store confirms finalization.
+- The author chose separate durable download records and archive-based authorization for taps
+  and exports. A request names chat, original message sequence and file id. Core reads the
+  current archive row and edits so cache lookup and cancellation use the same attachment identity.
+
+**Recovering individual writes after an uncertain result:**
+
+- Resend read positions safely because they only move forward. Compare the exact sealed draft and
+  folder arrangement after sync. Keep the latest local draft queued only if the server's draft did
+  not change during the attempt. Folders keep their offline arrangement policy, and account settings
+  keep their stale-version policy.
+- For account, chat, topic and agent profiles, complete the action when the names, fields and photo
+  id match the queued change. Reapply the queued profile fields if the server has different values.
+- For chat and topic options, discoverability, topic ordering and topic moderator settings, compare
+  the fields the user changed. Complete when they match, and report a conflict if the server changed
+  one to a different value. An acknowledgment for an accepted folder suggestion waits for its folder
+  change to be confirmed.
+- Find an existing direct chat by its other account. For a topic, save its issued id and check the
+  synced topic list. If the topic already exists, continue its remaining profile step.
+- For membership, roles, join requests and invitations, use the exact target's current state and
+  available history. MLS changes also use the signed commit row. If a decline, invite or delete
+  cannot be proved from the result, show Outcome unknown and keep it for review.
+- Check a device's termination time and an agent's token issue time, disabled status and current
+  device. Keep signed statements bound to the original device. A replacement device or token
+  conflicts with an uncertain revocation.
+- Before attempting an attachment message, reconcile the server's upload chunk count. If the upload
+  expired and its source still verifies, start a fresh upload with a new key. After the message has
+  been attempted, reconcile the signed message and its file ids before reopening the source or
+  creating another upload.
 
 ### Unencrypted messages
 
@@ -2704,8 +2931,10 @@ store their words. How `keryx-agent` itself works is in [agent/AGENTS.md](agent/
   account   + owner_id (NULL for people), disabled_at
   agent_token      (account_id PK, jti BLOB(16), created_at)  one per agent
   agent_permission (account_id, permission)  the ticks
+  agent_bootstrap  (device_id PK, sealed, last_resort)  until the agent proves the device
 
-  POST /api/v1/agents  agent.create: username, display_name, permission_list (each one the owner holds)
+  POST /api/v1/agents  agent.create: account, username, display_name, permission_list, admin?,
+         keys, bootstrap{device, public_key, stamp, sealed, key_package_list, last_resort}
          -> account, token        at most [limits] agents
   GET  /api/v1/agents  the owner's -> agent_list{id, username, display_name, disabled, admin,
          permission_list, token_at, last_connected_at, device?}, capabilities{enabled, can_create,
@@ -2715,11 +2944,10 @@ store their words. How `keryx-agent` itself works is in [agent/AGENTS.md](agent/
   DEL  /api/v1/agents/{id}/token    owner: revoke, statement?
   POST /api/v1/agents/{id}/disable  owner: statement?
          statement {device, signature}: the agent's device's termination, signed with its words
-  POST /api/v1/login/agent  token, device?{id, challenge, signature} -> account, device?, token (a
-         session, as /login/token gives, so there is one way in)
+  POST /api/v1/login/agent  token, device?{id, challenge, signature}
+         -> account, device?, token, bootstrap?{device, sealed}
   POST /api/v1/challenge  + account, in place of username
   GET  /api/v1/accounts/{id}  + agent, owner?
-  PUT  /api/v1/accounts/{id}/keys  the owner, once, for its agent: what PUT /account/keys takes
   refusals: not_owner, too_many_agents, not_held (ticking what the owner lacks), agent_disabled,
          agents_off
   ```
@@ -2858,8 +3086,8 @@ first, as everywhere.
 **Accounts**
 
 - Carry the owner's capabilities in a JWT in a future auth change, chosen by the author.
-- Disabling an agent that never enrolled a device leaves its group and channel memberships in
-  place. The account is disabled and cannot connect. The author deferred this to a later pass.
+- Disabling an agent whose device has been ended and whose replacement has yet to enroll can
+  leave its group and channel memberships in place. The author deferred this to a later pass.
 - Rate limits. None in the first build: operators who expose a server turn on `[captcha]`, which
   runs before Argon2, and a server without one can be guessed against at Argon2's speed
 - RBAC: the management UI, and what stops a non-admin who may manage roles from granting themselves
@@ -2869,15 +3097,11 @@ first, as everywhere.
 
 **Chat**
 
-- A direct chat opened before an agent first enrolls a device can be created without an MLS
-  group because the agent has no key package. On the Galaxy A54, opening the existing chat
-  after enrollment still left it unable to send. A second `StartChat` for the same pair
-  initialized the existing chat. The author deferred the fix to a later pass.
 - What the REST fallback looks like: how a client receives without a socket
 - Files: quotas, by the author's choice none for now
 - Mute
-- The client queue on disk, so unsent messages and unfinished uploads survive a restart: where it is
-  kept on each platform and how it is locked
+- Durable queue recovery and locking for the agent, and the later WASM storage adapters. See
+  [Durable queue redesign](#durable-queue-redesign).
 
 **Calls**
 

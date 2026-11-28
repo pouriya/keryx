@@ -10,8 +10,40 @@ use common::{
     Agent, Drive, FakeLlm, OWNER_WORDS, SARA_WORDS, Server, World, chat_of, configuration,
     events_of, scripted, step_of, system_of, text, tool_call, tool_output, wake_on,
 };
+use keryx_agent::store::{OutgoingRow, OutgoingState, Store};
+use keryx_core::client::{Command, Secret};
+use keryx_core::mls::Device;
+use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+#[test]
+fn a_message_sent_before_first_start_wakes_the_agent_after_activation() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start();
+    let mut owner = Drive::sign_up(&server, "owner", OWNER_WORDS);
+    owner.send("agent add helper_agent");
+    let account = Ulid::parse(&owner.expect("agent ")[6..]).unwrap();
+    let token = owner.expect("token ")[6..].to_string();
+    let words = owner.expect("words ")[6..].to_string();
+    owner.send("find helper_agent");
+    let chat = owner.expect("chat ")[5..].to_string();
+    owner.send("say remembered before first startup");
+    owner.expect("sent");
+
+    let llm = FakeLlm::start(|_, _| text("done"));
+    let toml = configuration(&server, &llm, home.path(), &token, &words, "", "");
+    let agent = Agent::start(home.path(), &toml);
+    agent.wait_ready();
+    let [first, second] = Store::open(&agent.directory).unwrap().slots().unwrap();
+    let saved = Device::import(first.as_deref(), second.as_deref()).unwrap();
+    assert_eq!(saved.device.record().account, account);
+    let requests = llm.wait_for(1);
+    let events = events_of(&requests[0]).unwrap();
+    assert_eq!(events["group_list"][0]["chat"], chat);
+    assert_eq!(event_texts(&events), ["remembered before first startup"]);
+    agent.wait_log("\"message\":\"a wake ended\"", 1);
+}
 
 #[test]
 fn a_message_wakes_the_agent_which_answers_through_a_script() {
@@ -947,7 +979,14 @@ fn the_tool_call_limit_ends_the_wake_through_the_limit_prompt() {
     world.llm.wait_for(count + 1);
     loop {
         let line = world.owner.pump_until(&format!("presence {agent} "));
-        if line.contains("Some(Online)") {
+        if line.contains("Some(Busy)") {
+            break;
+        }
+    }
+    loop {
+        let line = world.owner.pump_until(&format!("presence {agent} "));
+        if line.contains("Some(Trouble)") {
+            assert!(line.ends_with("code=stuck"), "{line}");
             break;
         }
     }
@@ -993,6 +1032,44 @@ fn llm_failures_back_off_show_trouble_and_recover() {
     }
     world.agent.wait_log("\"message\":\"a wake ended\"", 1);
     assert!(world.agent.log().contains("\"state\":\"done\""));
+}
+
+#[test]
+fn an_idle_agent_is_online_and_announces_busy_before_the_llm_finishes() {
+    let finish = Arc::new(AtomicBool::new(false));
+    let release = finish.clone();
+    let mut world = World::start(
+        move |_, _| {
+            let started = std::time::Instant::now();
+            while !release.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            text("finished")
+        },
+        "",
+        "",
+    );
+    let prefix = format!("presence {} ", world.agent_id);
+    loop {
+        if world.owner.pump_until(&prefix).contains("Some(Online)") {
+            break;
+        }
+    }
+    world.owner.send("say observe");
+    world.owner.expect("sent");
+    loop {
+        if world.owner.pump_until(&prefix).contains("Some(Busy)") {
+            break;
+        }
+    }
+    world.llm.wait_for(1);
+    finish.store(true, Ordering::Release);
+    loop {
+        if world.owner.pump_until(&prefix).contains("Some(Online)") {
+            break;
+        }
+    }
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
 }
 
 /// Whether a request is a compaction call, by its prompt.
@@ -1175,6 +1252,77 @@ fn a_restart_after_a_wake_does_not_wake_again() {
     world.owner.expect("sent");
     let requests = world.llm.wait_for(2);
     assert_eq!(event_texts(&events_of(&requests[1]).unwrap()), ["twice"]);
+}
+
+#[test]
+fn a_saved_script_action_is_handed_to_core_after_restart_and_sent_once() {
+    let mut world = World::start(scripted(vec![]), "", "");
+    world.agent.kill();
+    let chat = Ulid::parse(&world.chat).unwrap();
+    let id = Ulid::new().unwrap();
+    let command = Command::SendText {
+        chat,
+        text: Secret("once through the core outbox".to_string()),
+        reply: None,
+        topic: None,
+        thread: None,
+        mentions: Vec::new(),
+    };
+    {
+        let store = Store::open(&world.agent.directory).unwrap();
+        store
+            .add_outgoing(
+                &OutgoingRow {
+                    id,
+                    run: None,
+                    step: None,
+                    n: Some(0),
+                    chat: Some(chat),
+                    command: serde_json::to_value(command).unwrap(),
+                    new_ids: Vec::new(),
+                    client_at: Ulid::now(),
+                    state: OutgoingState::Queued,
+                    seq: None,
+                    code: None,
+                },
+                Ulid::now(),
+            )
+            .unwrap();
+    }
+    world.agent.restart();
+    let prefix = format!("msg {chat} ");
+    let sent = world.owner.pump_until(&prefix);
+    assert!(sent.contains("kind=Some(Text)"), "{sent}");
+    let started = std::time::Instant::now();
+    loop {
+        let mut store = Store::open(&world.agent.directory).unwrap();
+        if let keryx_core::client::EventStoreResult::Outbox {
+            record: Some(receipt),
+        } = store
+            .core_request(
+                keryx_core::client::EventStoreRequest::ReadOutbox { id },
+                &[],
+                Ulid::now(),
+            )
+            .unwrap()
+            && receipt.completed
+            && store.open_outgoing().unwrap().is_empty()
+        {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    world.agent.kill();
+    world.agent.restart();
+    world.agent.wait_log("\"message\":\"connected\"", 3);
+    assert!(
+        world
+            .owner
+            .pump(2000, &prefix)
+            .iter()
+            .all(|line| !line.contains("kind=Some(Text)"))
+    );
 }
 
 #[test]

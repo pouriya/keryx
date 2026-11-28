@@ -67,6 +67,7 @@ data class CaptchaAnswer(
 data class Pointer(
     val seq: Long? = null,
     val local: Long? = null,
+    val queued: String? = null,
 )
 
 /** Core's pointer is a Rust enum, so its JSON holds exactly one of the two keys. */
@@ -75,6 +76,7 @@ object PointerShape : KSerializer<Pointer> {
         buildClassSerialDescriptor("Pointer") {
             element<Long?>("seq")
             element<Long?>("local")
+            element<String?>("queued")
         }
 
     override fun serialize(
@@ -84,12 +86,17 @@ object PointerShape : KSerializer<Pointer> {
         buildJsonObject {
             value.seq?.let { put("seq", it) }
             value.local?.let { put("local", it) }
+            value.queued?.let { put("queued", it) }
         },
     )
 
     override fun deserialize(decoder: Decoder): Pointer {
         val shape = (decoder as JsonDecoder).decodeJsonElement().jsonObject
-        return Pointer(shape["seq"]?.jsonPrimitive?.long, shape["local"]?.jsonPrimitive?.long)
+        return Pointer(
+            shape["seq"]?.jsonPrimitive?.long,
+            shape["local"]?.jsonPrimitive?.long,
+            shape["queued"]?.jsonPrimitive?.contentOrNull,
+        )
     }
 }
 
@@ -280,6 +287,18 @@ sealed interface Command {
         val topic: String? = null,
         val thread: Long? = null,
         val reply: Pointer? = null,
+    ) : Command
+
+    @Serializable
+    @SerialName("send_attachments")
+    data class SendAttachments(
+        val chat: String,
+        val files: List<UploadSource>,
+        val text: String?,
+        val topic: String?,
+        val thread: Long?,
+        val reply: Pointer?,
+        val batch: String?,
     ) : Command
 
     @Serializable
@@ -1125,7 +1144,7 @@ data class Setting(
 )
 
 /**
- * Where someone is: `online`, `call`, `away`, `trouble` or `offline`, with the times this account may see, in
+ * Where someone is: `online`, `busy`, `away`, `trouble` or `offline`, with the times this account may see, in
  * server milliseconds. What it may not see is missing.
  */
 @Serializable
@@ -1183,6 +1202,47 @@ data class FileInfo(
 
 @Serializable
 sealed interface Input {
+    @Serializable
+    @SerialName("start_storage")
+    data class StartStorage(val resume: Boolean, val token: String?) : Input
+
+    @Serializable
+    @SerialName("retry_storage")
+    data object RetryStorage : Input
+
+    @Serializable
+    @SerialName("event_store_result")
+    data class StoredEvent(val id: Long, val result: EventStoreResult) : Input
+
+    @Serializable
+    @SerialName("file_store_result")
+    data class StoredFile(val id: Long, val result: FileStoreResult) : Input
+
+    @Serializable
+    @SerialName("submit")
+    data class Submit(
+        val id: String,
+        val command: Command,
+        val depends_on: List<String> = emptyList(),
+        val new_ids: List<String> = emptyList(),
+    ) : Input
+
+    @Serializable
+    @SerialName("outbox_password")
+    data class OutboxPassword(val id: String, val password: String) : Input
+
+    @Serializable
+    @SerialName("download_attachment")
+    data class DownloadAttachment(val attachment: Attachment) : Input
+
+    @Serializable
+    @SerialName("retry_file")
+    data class RetryFile(val job: String) : Input
+
+    @Serializable
+    @SerialName("discard_upload")
+    data class DiscardUpload(val id: String) : Input
+
     @Serializable
     @SerialName("chunk_written")
     data class ChunkWritten(val handle: Long, val n: Long, val saved: Boolean) : Input
@@ -1301,6 +1361,14 @@ sealed interface Input {
 
 @Serializable
 sealed interface Output {
+    @Serializable
+    @SerialName("event_store")
+    data class StoreEvents(val id: Long, val request: EventStoreRequest) : Output
+
+    @Serializable
+    @SerialName("file_store")
+    data class StoreFiles(val id: Long, val request: FileStoreRequest) : Output
+
     @Serializable
     @SerialName("send")
     data class Send(
@@ -1490,6 +1558,7 @@ data class MessageFrame(
     val server_saved_at: Long? = null,
     val body: String? = null,
     val signature: String? = null,
+    val hidden: Boolean = false,
 )
 
 /** Where a search's scan of the archive has reached. */
@@ -1556,6 +1625,28 @@ data class ChatItem(
     /** How many join requests wait, set only for an account that may let people in. */
     val request_count: Long? = null,
 )
+
+@Serializable
+data class ChatPreview(val chat: String, val seq: Long, val content: PreviewContent)
+
+@Serializable
+sealed interface PreviewContent {
+    @Serializable
+    @SerialName("message")
+    data class Message(val message: Shown) : PreviewContent
+
+    @Serializable
+    @SerialName("line")
+    data class Line(val action: String, val account: String, val account_list: List<String>) : PreviewContent
+
+    @Serializable
+    @SerialName("notice")
+    data class Notice(val device: String) : PreviewContent
+
+    @Serializable
+    @SerialName("unreadable")
+    data object Unreadable : PreviewContent
+}
 
 /** One folder: `all` is the one with no name and no `chat_list`. Pins are first on top. */
 @Serializable
@@ -1674,7 +1765,63 @@ data class DevicesReply(
 )
 
 @Serializable
+data class OutboxStatus(
+    val state: String,
+    val seq: Long? = null,
+    val at: Long? = null,
+    val code: String? = null,
+    val error: StorageError? = null,
+)
+
+internal fun Event.Outbox.failureCode(): String? =
+    when (status.state) {
+        "failed", "attachment_paused" -> status.code
+        "unsaved" -> status.error?.code()
+        "outcome_unknown" -> "outcome_unknown"
+        "discarded" -> "discarded"
+        else -> null
+    }
+
+internal fun StorageError.code(): String =
+    when (this) {
+        StorageError.Full -> "storage_full"
+        StorageError.PermissionDenied -> "permission_denied"
+        StorageError.Busy -> "storage_busy"
+        StorageError.Corrupt -> "corrupt_storage"
+        StorageError.ConflictingId -> "conflicting_id"
+        StorageError.SourceMissing -> "source_missing"
+        StorageError.SourceChanged -> "source_changed"
+        StorageError.Io -> "storage_io"
+    }
+
+@Serializable
 sealed interface Event {
+    @Serializable
+    @SerialName("outbox")
+    data class Outbox(
+        val id: String,
+        val chat: String?,
+        val status: OutboxStatus,
+        val command: JsonObject?,
+        val allocated: Map<String, String> = emptyMap(),
+        @kotlinx.serialization.Transient val stored: MessageFrame? = null,
+    ) : Event
+
+    @Serializable
+    @SerialName("storage_failed")
+    data class StorageFailed(val error: StorageError) : Event
+
+    @Serializable
+    @SerialName("file_job")
+    data class FileJob(
+        val job: String,
+        val action: String?,
+        val attachment: Attachment?,
+        val done: Long,
+        val total: Long,
+        val status: TransferStatus,
+    ) : Event
+
     @Serializable
     @SerialName("words")
     data class Words(
@@ -1742,6 +1889,13 @@ sealed interface Event {
     @SerialName("chats")
     data class Chats(
         val chat_list: List<ChatItem>,
+    ) : Event
+
+    @Serializable
+    @SerialName("chat_previews")
+    data class ChatPreviews(
+        val chat_list: List<ChatItem>,
+        val preview_list: List<ChatPreview>,
     ) : Event
 
     /** This account's devices so far, so unread can leave out its own messages. */

@@ -17,26 +17,16 @@ data class CallArchiveStatus(
 )
 
 internal class Archive private constructor(
-    private val db: SQLiteDatabase,
+    internal val db: SQLiteDatabase,
 ) {
     fun close() = db.close()
 
-    fun latestSeq(chat: String): Long =
-        db.rawQuery("SELECT coalesce(max(seq), 0) FROM message WHERE chat = ?", arrayOf(chat)).use {
-            if (it.moveToFirst()) it.getLong(0) else 0
-        }
-
-    fun attachmentCandidates(
+    fun message(
         chat: String,
-        after: Long,
-        before: Long,
-    ): List<MessageFrame> =
-        db.rawQuery(
-            "SELECT frame FROM message WHERE chat = ? AND seq > ? AND seq < ? " +
-                "AND kind = $CONTENT AND content_kind IN (1,3,4,5,6,7,9) ORDER BY seq DESC LIMIT 64",
-            arrayOf(chat, after.toString(), before.toString()),
-        ).use { cursor ->
-            buildList { while (cursor.moveToNext()) add(wire.decodeFromString<MessageFrame>(cursor.getString(0))) }
+        seq: Long,
+    ): MessageFrame? =
+        db.rawQuery("SELECT frame FROM message WHERE chat = ? AND seq = ?", arrayOf(chat, seq.toString())).use {
+            if (it.moveToFirst()) wire.decodeFromString<MessageFrame>(it.getString(0)) else null
         }
 
     /** One transaction. A removed message replaces its row, wipes the edits pointing at it and drops that call's rows. */
@@ -50,30 +40,32 @@ internal class Archive private constructor(
             for (message in messages) {
                 val frame = wire.encodeToString(MessageFrame.serializer(), message)
                 if (message.kind == null) {
+                    val key = arrayOf(message.chat, message.seq.toString())
+                    db.delete("mention", "chat = ? AND seq = ?", key)
                     db.delete(
                         "call_row",
                         "chat = ? AND call_seq = ?",
-                        arrayOf(message.chat, message.seq.toString()),
+                        key,
                     )
-                    val edits = ArrayList<Long>()
+                    val edits = ArrayList<Pair<Long, Long>>()
                     db
                         .query(
                             "message",
-                            arrayOf("seq"),
+                            arrayOf("seq", "saved_at"),
                             "chat = ? AND kind = $EDIT AND pointer = ?",
                             arrayOf(message.chat, message.seq.toString()),
                             null,
                             null,
                             null,
                         ).use { cursor ->
-                            while (cursor.moveToNext()) edits.add(cursor.getLong(0))
+                            while (cursor.moveToNext()) edits.add(cursor.getLong(0) to cursor.getLong(1))
                         }
-                    for (seq in edits) {
-                        val wiped = MessageFrame(chat = message.chat, seq = seq, server_saved_at = message.server_saved_at)
-                        insert(REPLACE_MESSAGE, wiped, wire.encodeToString(MessageFrame.serializer(), wiped))
+                    for ((seq, at) in edits) {
+                        val wiped = MessageFrame(chat = message.chat, seq = seq, server_saved_at = at, hidden = message.hidden)
+                        insert(wiped, wire.encodeToString(MessageFrame.serializer(), wiped))
                     }
                 }
-                insert(if (message.kind == null) REPLACE_MESSAGE else KEEP_MESSAGE, message, frame)
+                insert(message, frame)
             }
             for (event in calls) {
                 insertCall(event, wire.encodeToString(CallRow.serializer(), event))
@@ -93,6 +85,66 @@ internal class Archive private constructor(
         } finally {
             db.endTransaction()
         }
+    }
+
+    fun attachmentRows(
+        chat: String,
+        seq: Long,
+    ): List<MessageFrame> =
+        db.rawQuery(
+            "SELECT frame FROM message WHERE chat = ? AND (seq = ? OR (kind = $EDIT AND pointer = ?)) ORDER BY seq",
+            arrayOf(chat, seq.toString(), seq.toString()),
+        ).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(wire.decodeFromString<MessageFrame>(cursor.getString(0))) }
+        }
+
+    /** A call can be the preview while an earlier message still supplies the chat's sort time. */
+    fun preview(scope: PreviewScope): Pair<List<MessageFrame>, CallRow?> {
+        val topics = scope.topic_list.toHashSet()
+        var newest: Long? = null
+        var order: Long? = null
+        var call = false
+        db.rawQuery(
+            "SELECT seq, content_kind, topic FROM message WHERE chat = ? AND seq <= ? AND hidden = 0 " +
+                "AND thread IS NULL AND (kind IN ($NOTICE, $LINE) OR (kind = $CONTENT AND content_kind IS NOT $ACK)) ORDER BY seq DESC",
+            arrayOf(scope.chat, scope.through_seq.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val topic = cursor.getString(2)
+                if (topic != null && topic !in topics) continue
+                val seq = cursor.getLong(0)
+                val isCall = !cursor.isNull(1) && cursor.getInt(1) == CALL
+                if (newest == null) {
+                    newest = seq
+                    call = isCall
+                }
+                if (!isCall) {
+                    order = seq
+                    break
+                }
+            }
+        }
+        val seq = newest ?: return emptyList<MessageFrame>() to null
+        val rows =
+            db.rawQuery(
+                "SELECT frame FROM message WHERE chat = ? AND seq <= ? " +
+                    "AND (seq IN (?, ?) OR (kind = $EDIT AND pointer = ?)) ORDER BY seq",
+                arrayOf(scope.chat, scope.through_seq.toString(), seq.toString(), (order ?: seq).toString(), seq.toString()),
+            ).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(wire.decodeFromString<MessageFrame>(cursor.getString(0)))
+                }
+            }
+        val end =
+            if (call) {
+                db.rawQuery(
+                    "SELECT frame FROM call_row WHERE chat = ? AND call_seq = ? AND kind = 4 ORDER BY n DESC LIMIT 1",
+                    arrayOf(scope.chat, seq.toString()),
+                ).use { cursor -> if (cursor.moveToFirst()) wire.decodeFromString<CallRow>(cursor.getString(0)) else null }
+            } else {
+                null
+            }
+        return rows to end
     }
 
     /**
@@ -386,11 +438,10 @@ internal class Archive private constructor(
     }
 
     private fun insert(
-        sql: String,
         message: MessageFrame,
         frame: String,
     ) {
-        db.compileStatement(sql).use { statement ->
+        db.compileStatement(SAVE_MESSAGE).use { statement ->
             statement.bindString(1, message.chat)
             statement.bindLong(2, message.seq)
             bind(statement, 3, message.kind)
@@ -401,6 +452,7 @@ internal class Archive private constructor(
             statement.bindString(8, frame)
             bind(statement, 9, message.topic)
             bind(statement, 10, message.thread_seq)
+            statement.bindLong(11, if (message.hidden) 1 else 0)
             statement.executeInsert()
         }
     }
@@ -423,17 +475,19 @@ internal class Archive private constructor(
     companion object {
         private const val CONTENT = 0
         private const val EDIT = 1
+        private const val NOTICE = 4
         private const val LINE = 5
         private const val REACTION = 2
         private const val CALL = 8
         private const val ACK = 14
 
-        private const val KEEP_MESSAGE =
-            "INSERT OR IGNORE INTO message (chat, seq, kind, content_kind, device, pointer, saved_at, frame, topic, thread) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        private const val REPLACE_MESSAGE =
-            "INSERT OR REPLACE INTO message (chat, seq, kind, content_kind, device, pointer, saved_at, frame, topic, thread) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        private const val SAVE_MESSAGE =
+            "INSERT INTO message (chat, seq, kind, content_kind, device, pointer, saved_at, frame, topic, thread, hidden) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chat, seq) DO UPDATE SET " +
+                "kind = excluded.kind, content_kind = excluded.content_kind, device = excluded.device, " +
+                "pointer = excluded.pointer, saved_at = excluded.saved_at, frame = excluded.frame, " +
+                "topic = excluded.topic, thread = excluded.thread, hidden = excluded.hidden " +
+                "WHERE message.hidden = 1 OR (message.kind IS NOT NULL AND excluded.kind IS NULL)"
         private const val KEEP_CALL =
             "INSERT OR IGNORE INTO call_row (chat, call_seq, n, kind, outcome, frame) VALUES (?, ?, ?, ?, ?, ?)"
         private const val KEEP_EVENT =
@@ -477,12 +531,14 @@ internal class Archive private constructor(
             """.trimIndent()
 
         fun open(file: File): Archive {
-            val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+            // The default Android corruption handler deletes the database. Core must receive the
+            // error while the unreadable queue and archive stay available for recovery.
+            val db = SQLiteDatabase.openOrCreateDatabase(file.path, null) { }
             db.execSQL(
                 "CREATE TABLE IF NOT EXISTS message (" +
                     "chat TEXT NOT NULL, seq INTEGER NOT NULL, kind INTEGER, content_kind INTEGER, " +
                     "device TEXT, pointer INTEGER, saved_at INTEGER NOT NULL, frame TEXT NOT NULL, topic TEXT, thread INTEGER, " +
-                    "PRIMARY KEY (chat, seq))",
+                    "hidden INTEGER NOT NULL, PRIMARY KEY (chat, seq))",
             )
             // A search reads every chat newest first by server time.
             db.execSQL("CREATE INDEX IF NOT EXISTS message_saved ON message (saved_at, chat, seq)")

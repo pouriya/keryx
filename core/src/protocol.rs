@@ -319,6 +319,9 @@ pub enum ChatRole {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     Send(Box<SendFrame>),
+    WelcomeReceived {
+        welcome: Ulid,
+    },
     Seen {
         #[serde(rename = "ref")]
         reference: Ulid,
@@ -401,6 +404,14 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat: Option<Ulid>,
     },
+    /// One chat's existing message rows between two inclusive sequence ids, in order.
+    MessageRange {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        first_seq: u64,
+        last_seq: u64,
+    },
     GroupInfo {
         #[serde(rename = "ref")]
         reference: Ulid,
@@ -458,6 +469,9 @@ pub enum ClientFrame {
     /// person sharing a chat.
     Presence {
         in_app: bool,
+        /// An agent is in its observation loop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        busy: bool,
         /// Having trouble: yellow, which agents send while something needs their owner.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         trouble: bool,
@@ -629,9 +643,8 @@ pub enum ClientFrame {
     },
 }
 
-/// Where someone is: on a call, having trouble, in the app, connected with the app in the
-/// background, or not there. Ordered by rank: a problem shows over a healthy device but never hides a
-/// call.
+/// Where someone is: having trouble, busy, in the app, connected with the app in the background,
+/// or not there. A call shows as busy. A problem takes precedence over an agent's observation loop.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -639,8 +652,8 @@ pub enum PresenceState {
     Offline,
     Away,
     Online,
+    Busy,
     Trouble,
-    Call,
 }
 
 /// One account's presence, its devices merged: the state from `presence.in_app`, and each time only
@@ -665,6 +678,8 @@ pub struct PresenceItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceBody {
     pub in_app: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trouble: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1441,12 +1456,15 @@ pub struct ProfilePhoto {
 
 /// A stored message. **A removed one has only `chat`, `seq` and `server_saved_at`**, the time it was
 /// removed, so `sync` hands it out and every device drops its copy, and a client knows something was
-/// there, not what. A call's message holds nothing about the call: that is in its `call` rows.
+/// there, not what. A hidden row has the same fields and `hidden: true`, and a later read with
+/// access can reveal it. A call's message holds nothing about the call: that is in its `call` rows.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageFrame {
     pub chat: Ulid,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Ulid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1474,6 +1492,27 @@ pub struct MessageFrame {
 }
 
 impl MessageFrame {
+    /// Keeps a hidden message's position without revealing its topic, sender or contents.
+    pub fn hidden(chat: Ulid, seq: u64, server_saved_at: Option<i64>) -> Self {
+        Self {
+            chat,
+            seq,
+            hidden: true,
+            device: None,
+            kind: None,
+            content_kind: None,
+            encrypted: None,
+            epoch: None,
+            pointer_seq: None,
+            topic: None,
+            thread_seq: None,
+            client_sent_at: None,
+            server_saved_at,
+            body: None,
+            signature: None,
+        }
+    }
+
     /// The signed header, to check this message against. `None` for a removed message, or one
     /// missing a field a stored message always has.
     pub fn header(&self) -> Option<Header> {
@@ -2115,7 +2154,16 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         invitation_list: Vec<InvitationItem>,
     },
+    /// A page of `message_range`. Continue from the sequence after the last row saved.
+    MessageRange {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        message_list: Vec<MessageFrame>,
+        more: bool,
+    },
     Welcome {
+        id: Ulid,
         chat: Ulid,
         body: Bytes,
     },
@@ -2262,6 +2310,7 @@ impl ServerFrame {
             | Self::Refused { reference, .. }
             | Self::Times { reference, .. }
             | Self::Chats { reference, .. }
+            | Self::MessageRange { reference, .. }
             | Self::FolderId { reference, .. }
             | Self::TopicId { reference, .. }
             | Self::Members { reference, .. }
@@ -2373,6 +2422,8 @@ pub struct LoginReply {
     pub device: Option<Ulid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<AgentBootstrap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2460,12 +2511,33 @@ pub struct AccountInfo {
 /// one the owner holds, and `admin` needs an admin owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAgentBody {
+    pub account: Ulid,
     pub username: String,
     pub display_name: String,
     #[serde(default)]
     pub permission_list: Vec<String>,
     #[serde(default)]
     pub admin: bool,
+    pub keys: AccountKeysBody,
+    pub bootstrap: AgentProvision,
+}
+
+/// Only the agent receives its encrypted initial device state at login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBootstrap {
+    pub device: Ulid,
+    pub sealed: Bytes,
+}
+
+/// The owner's core provides the agent device's public material and encrypted snapshot together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProvision {
+    #[serde(flatten)]
+    pub snapshot: AgentBootstrap,
+    pub public_key: Bytes,
+    pub stamp: Bytes,
+    pub key_package_list: Vec<Bytes>,
+    pub last_resort: Bytes,
 }
 
 /// The new agent and its token, a JWT, shown once.
@@ -2537,6 +2609,15 @@ pub struct AgentStatement {
 pub struct AgentEndBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<AgentStatement>,
+    /// A queued security write can only affect the token and device it was prepared for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<AgentEndTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEndTarget {
+    pub token_at: Option<i64>,
+    pub device: Option<Ulid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

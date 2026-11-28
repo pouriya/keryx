@@ -1,6 +1,12 @@
 use std::fs;
 use std::process::{Command, Output};
 
+use keryx_agent::store::{EventKind, NewEvent, Store};
+use keryx_core::client::{
+    ArchiveRows, EventStoreRequest, EventStoreResult, EventTransaction, SnapshotWrite,
+};
+use keryx_core::protocol::{Bytes, MessageFrame};
+use keryx_core::ulid::Ulid;
 use tempfile::TempDir;
 
 const TEMPLATE: &str = include_str!("../src/agent.toml");
@@ -48,6 +54,70 @@ fn the_template_is_fine() {
         "agent.toml is fine: 1 wake rule, 0 skills\n"
     );
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_failed_core_commit_keeps_neither_the_archive_row_nor_the_wake() {
+    let directory = TempDir::new().unwrap();
+    let mut store = Store::open(directory.path()).unwrap();
+    let chat = Ulid::new().unwrap();
+    let message = MessageFrame::hidden(chat, 1, Some(1));
+    let wake = NewEvent {
+        kind: EventKind::Message,
+        chat: Some(chat),
+        topic: None,
+        thread_seq: None,
+        seq: Some(1),
+        body: serde_json::json!({"event": "message"}),
+        until: None,
+    };
+    let request = |slot| EventStoreRequest::Commit {
+        transaction: Box::new(EventTransaction {
+            archive: Some(ArchiveRows {
+                message_list: vec![message.clone()],
+                ..ArchiveRows::default()
+            }),
+            snapshot: Some(SnapshotWrite {
+                slot,
+                bytes: Bytes(vec![5]),
+            }),
+            ..EventTransaction::default()
+        }),
+    };
+    assert!(
+        store
+            .core_request(request(2), std::slice::from_ref(&wake), 1)
+            .is_err()
+    );
+    assert!(store.message_row(chat, 1).unwrap().is_none());
+    assert!(store.waiting_events(1).unwrap().is_empty());
+    for _ in 0..2 {
+        assert!(matches!(
+            store
+                .core_request(request(1), std::slice::from_ref(&wake), 1)
+                .unwrap(),
+            EventStoreResult::Committed
+        ));
+    }
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    assert!(store.message_row(chat, 1).unwrap().is_some());
+    assert_eq!(store.slots().unwrap()[1], Some(vec![5]));
+    assert_eq!(store.waiting_events(1).unwrap().len(), 1);
+}
+
+#[test]
+fn a_second_runtime_cannot_open_the_same_agent_directory() {
+    let directory = TempDir::new().unwrap();
+    let lock = fs::File::create(directory.path().join("agent.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let path = directory.path().join("agent.toml");
+    let body = TEMPLATE.replace("/var/lib/keryx-agent", directory.path().to_str().unwrap());
+    fs::write(&path, body).unwrap();
+    let output = agent(&["--config", path.to_str().unwrap(), "run"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("already running in this directory"));
+    assert!(!directory.path().join("agent.db").exists());
 }
 
 #[cfg(unix)]

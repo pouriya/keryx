@@ -289,8 +289,8 @@ internal fun ChatScreen(
     marks: List<MarkItem>,
     times: TimesAnswer?,
     onBack: () -> Unit,
-    onSend: (text: String, reply: Bubble?) -> Unit,
-    onEdit: (Bubble, String) -> Unit,
+    onSend: (text: String, reply: Bubble?, saved: (Boolean) -> Unit) -> Unit,
+    onEdit: (Bubble, String, (Boolean) -> Unit) -> Unit,
     onDelete: (List<Bubble>) -> Unit,
     onTimes: (Long) -> Unit,
     onMoreTimes: () -> Unit,
@@ -366,14 +366,16 @@ internal fun ChatScreen(
             it.place.chat == attachmentPlace.chat && it.place.topic == attachmentPlace.topic &&
                 it.place.thread == attachmentPlace.thread
         }
-    val waitingToSend = oneAtATime && transfers.uploads.any { it.place.chat == attachmentPlace.chat && it.failure == null }
-    val sendBlocked = slowLeft > 0 || waitingToSend
+    val sendBlocked = slowLeft > 0
     var attach by remember(attachmentPlace) { mutableStateOf(false) }
     var source by remember(attachmentPlace) { mutableStateOf<AttachmentSource?>(null) }
     val review = remember(attachmentPlace) { mutableStateOf<List<StagedAttachment>?>(null) }
     var reviewed by review
     var selectionJob by remember(attachmentPlace) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var caption by remember(attachmentPlace) { mutableStateOf("") }
+    var savingReview by remember(attachmentPlace) { mutableStateOf(false) }
+    var uploadBatch by remember(attachmentPlace) { mutableStateOf<String?>(null) }
+    var savingDraft by remember(attachmentPlace) { mutableStateOf(false) }
     var media by remember(attachmentPlace) { mutableStateOf<Pair<AttachmentMedia, Int>?>(null) }
     var readingCaption by remember(attachmentPlace) { mutableStateOf<List<CaptionPart>?>(null) }
     val chatCovered =
@@ -400,7 +402,6 @@ internal fun ChatScreen(
             voice.discard()
             player.close()
             selectionJob?.cancel()
-            review.value?.forEach { it.path?.delete() }
         }
     }
     LaunchedEffect(foreground, voice) {
@@ -445,7 +446,7 @@ internal fun ChatScreen(
     fun clearReview() {
         selectionJob?.cancel()
         selectionJob = null
-        reviewed?.forEach { it.path?.delete() }
+        uploadBatch = null
         reviewed = null
         source = null
     }
@@ -980,7 +981,6 @@ internal fun ChatScreen(
                         hint =
                             when {
                                 slowLeft > 0 -> stringResource(R.string.group_slow_wait, slowClock(slowLeft))
-                                waitingToSend -> stringResource(R.string.attachment_pending)
                                 channel && main -> stringResource(R.string.group_post_hint)
                                 !main && channel -> stringResource(R.string.channel_comment_hint)
                                 !main -> stringResource(R.string.group_reply_hint)
@@ -1022,17 +1022,24 @@ internal fun ChatScreen(
                         onVoice = ::sendVoice,
                         onSend = {
                             val text = draft.trim()
-                            if (text.isNotEmpty() && !sendBlocked) {
+                            if (text.isNotEmpty() && !sendBlocked && !savingDraft) {
                                 val target = editing
-                                if (target != null) onEdit(target, text) else onSend(text, replying)
-                                // Slow mode counts from this send in the main list or a topic, never in a thread.
-                                val slow = setting?.slow_mode ?: info?.options?.slow_mode
-                                if (target == null && group != null && main && !moderating && slow != null) {
-                                    groups?.slowUntil?.set(group.chat, System.currentTimeMillis() + slow * 1000)
+                                savingDraft = true
+                                val done: (Boolean) -> Unit = { saved ->
+                                    savingDraft = false
+                                    if (saved) {
+                                        val slow = setting?.slow_mode ?: info?.options?.slow_mode
+                                        if (target == null && group != null && main && !moderating && slow != null) {
+                                            groups?.slowUntil?.set(group.chat, System.currentTimeMillis() + slow * 1000)
+                                        }
+                                        if (draft.trim() == text) {
+                                            draft = ""
+                                            replying = null
+                                            editing = null
+                                        }
+                                    }
                                 }
-                                draft = ""
-                                replying = null
-                                editing = null
+                                if (target != null) onEdit(target, text, done) else onSend(text, replying, done)
                             }
                         },
                         onRemove = { modal = Modal.Confirm(picked) },
@@ -1242,12 +1249,12 @@ internal fun ChatScreen(
             caption = draft
             selectionJob =
                 scope.launch {
-                    reviewed = attachments.stageAttachments(uris)
+                    reviewed = attachments.inspectAttachments(uris)
                 }
         }
         source?.let { picked ->
             AttachmentReview(
-                picked, reviewed, caption, { caption = it }, oneAtATime, !mayWrite || sendBlocked, ::mayAttach,
+                picked, reviewed, caption, { caption = it }, oneAtATime, !mayWrite || sendBlocked || savingReview, ::mayAttach,
                 reply =
                     replying?.let { note ->
                         {
@@ -1260,7 +1267,7 @@ internal fun ChatScreen(
                     },
                 onMove = { from, to -> reviewed = reviewed?.toMutableList()?.apply { add(to, removeAt(from)) } },
                 onRemove = { index ->
-                    reviewed = reviewed?.toMutableList()?.apply { removeAt(index).path?.delete() }
+                    reviewed = reviewed?.toMutableList()?.apply { removeAt(index) }
                     if (reviewed?.isEmpty() == true) clearReview()
                 },
                 onDescribe = { index, description ->
@@ -1279,11 +1286,21 @@ internal fun ChatScreen(
                     val items = reviewed.orEmpty()
                     val place = attachmentPlace.copy(reply = replying?.let(talk::replyPointer))
                     val album = picked == AttachmentSource.Media && items.size > 1
-                    reviewed = null
-                    source = null
-                    attachments.sendAttachments(place, items, album, caption.trim().ifBlank { null })
-                    draft = ""
-                    replying = null
+                    if (items.isNotEmpty() && !savingReview) {
+                        savingReview = true
+                        val batch = if (album) null else uploadBatch ?: Core.ulid().also { uploadBatch = it }
+                        attachments.sendAttachments(place, items, album, caption.trim().ifBlank { null }, batch) { unsaved ->
+                            savingReview = false
+                            if (unsaved.isEmpty()) {
+                                clearReview()
+                                draft = ""
+                                replying = null
+                            } else {
+                                if (items.first() !in unsaved) caption = ""
+                                reviewed = unsaved
+                            }
+                        }
+                    }
                 },
             )
         }
@@ -1781,7 +1798,7 @@ private fun MessageRow(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (bubble.reply != null || bubble.replyLocal != null) {
+                    if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
                         Box(
                             Modifier.padding(
                                 start = if (hasFiles) 8.dp else 0.dp,
@@ -2065,7 +2082,7 @@ private fun Quote(
     val original = seq?.let { talk.bySeq(it) }
     val removed = seq != null && talk.gone[seq] == true
     val waiting = bubble.replyLocal?.let { local -> talk.bubbles.firstOrNull { it.local == local } }
-    val target = original ?: waiting
+    val target = original ?: waiting ?: bubble.replyQueued?.let { queued -> talk.bubbles.firstOrNull { it.queued == queued } }
     val darkSent = mine && isDark()
     val fill = if (darkSent) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.08f)
     val onFill = if (darkSent) Color.White else ink.text
@@ -3361,7 +3378,7 @@ private fun SuggestionBubble(
             )
             if (own) Ticks(bubble, type, me, marks, quiet, seen = if (dark) SEEN else lightMessageAccent)
         }
-        if (bubble.reply != null || bubble.replyLocal != null) {
+        if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
             Box(Modifier.padding(top = 8.dp)) { Quote(bubble, talk, me, people, own, ink, onJump) }
         }
         val text = bubble.text
@@ -3587,7 +3604,7 @@ private fun StickerBubble(
                 )
             },
     ) {
-        if (bubble.reply != null || bubble.replyLocal != null) {
+        if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
             Quote(bubble, talk, me, people, false, ink, onJump)
         }
         Box(Modifier.size(STICKER_SIDE.dp)) {

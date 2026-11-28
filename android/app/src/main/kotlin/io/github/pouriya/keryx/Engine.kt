@@ -11,10 +11,8 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.widget.Toast
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,7 +21,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
@@ -38,10 +38,8 @@ import okhttp3.WebSocketListener
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -59,29 +57,6 @@ private const val ATTACHMENT_CHUNK = 1024L * 1024
 private val MP3_TYPES = setOf("audio/mpeg", "audio/mp3", "audio/mpeg3")
 
 @Serializable
-private data class AttachmentBatch(
-    val place: AttachmentPlace,
-    val messages: List<List<FileSpec>>,
-    val caption: String?,
-    val after: Long,
-    val checkpoint: String? = null,
-    val files: List<String> = emptyList(),
-    val failed: String? = null,
-) {
-    val current get() = messages.first()
-    val handle get() = current.first().handle
-}
-
-@Serializable
-private data class AttachmentDownload(
-    val handle: Long,
-    val file: FileInfo,
-    val done: Long = 0,
-    val checkpoint: String? = null,
-    val failed: Boolean = false,
-)
-
-@Serializable
 private data class AttachmentExport(
     val id: Long,
     val gallery: Boolean,
@@ -89,14 +64,15 @@ private data class AttachmentExport(
     val done: Int = 0,
     val uri: String? = null,
     val failed: Boolean = false,
+    val attachments: List<Attachment> = emptyList(),
 )
 
 @Serializable
 private data class KeptAttachments(
-    val batches: List<AttachmentBatch> = emptyList(),
-    val downloads: List<AttachmentDownload> = emptyList(),
     val exports: List<AttachmentExport> = emptyList(),
 )
+
+private data class SubmissionKey(val command: Command, val dependencies: List<String>)
 
 /** The JNI glue in android/ffi. */
 object Core {
@@ -104,7 +80,12 @@ object Core {
         System.loadLibrary("keryx_ffi")
     }
 
-    @JvmStatic external fun create(platform: String): Long
+    @JvmStatic external fun create(
+        platform: String,
+        scope: String,
+    ): Long
+
+    @JvmStatic external fun ulid(): String
 
     @JvmStatic external fun step(
         handle: Long,
@@ -210,7 +191,7 @@ enum class Reach {
     NotKeryx,
 }
 
-class Engine(
+class Engine internal constructor(
     private val context: Context,
     private val vault: Vault,
     private val platform: Platform,
@@ -219,6 +200,9 @@ class Engine(
     private val unread: (Unread) -> Unit,
     private val callEnded: (String, Long, CallArchiveStatus) -> Unit,
     private val trying: () -> Unit,
+    private val boundAccount: (SavedAccount) -> Unit,
+    private val delegateLogin: (String, String, Command.LogIn) -> Boolean,
+    private val clearedAccount: (SavedAccount) -> Unit,
 ) {
     private val thread = Executors.newSingleThreadScheduledExecutor()
     private val http = OkHttpClient()
@@ -247,201 +231,281 @@ class Engine(
 
     /** Files are read and their thumbnails made here, off the engine's thread. */
     private val preparing = Executors.newSingleThreadExecutor()
+    private val files = Executors.newSingleThreadExecutor()
     private val handles = AtomicLong(1)
 
-    /** Files going up, by handle: picked, then opened at their first chunk. */
-    private val picked = HashMap<Long, Uri>()
-    private val reading = HashMap<Long, Pair<ParcelFileDescriptor, FileChannel>>()
-
-    /** Files coming down, by handle, into the app's cache. */
-    private val downloads = ConcurrentHashMap<Long, File>()
-
-    private val staged = HashMap<Long, File>()
     private var keptAttachments = KeptAttachments()
     private var attachmentVault: Pair<String, String>? = null
-    private var attachmentSynced = false
-    private var activeBatch: Long? = null
-    private var activeLocal: Long? = null
-    private var beforeMatch: Long? = null
-    private val sendingProgress = HashMap<Long, Pair<Long, Long>>()
-    private val activeDownloads = HashSet<Long>()
+    private val attachmentLocations = ConcurrentHashMap<String, Attachment>()
+    private val downloadedJobs = ConcurrentHashMap<String, Event.FileJob>()
+    private val uploadProgress = HashMap<String, Event.FileJob>()
+    private val requestedDownloads = HashSet<String>()
+    private val stickersAsked = HashMap<String, Long>()
     private var writingExport: Long? = null
     private val attachmentState = MutableStateFlow(AttachmentTransfers())
     internal val attachmentTransfers = attachmentState.asStateFlow()
 
-    /** Where a download is written, once asked for. */
-    fun downloadedFile(handle: Long): File? = downloads[handle]
+    @Volatile private var storedAccount: SavedAccount? = null
+    internal val savedAccount get() = storedAccount
+    private var eventStore: EventStore? = null
 
-    internal fun readyAttachment(file: FileInfo): File? {
-        val base = server ?: return null
-        val owner = bound ?: return null
-        return attachmentTarget(base, owner, file).takeIf { it.isFile && it.length() == file.size }
-    }
+    @Volatile private var fileStore: FileStore? = null
+    private var login: Command.LogIn? = null
+    private var waitingForStore: Command.LogIn? = null
+    private var storageLoaded = false
+    private var cleanupRunning = false
+    private var finishingSignIn: Event.SignedIn? = null
+    private var storageFault: StorageError? = null
+    private var bootstrapToken: String? = null
+    private val draftIds = HashSet<String>()
+    private val tags = HashMap<String, Long>()
+    private val unsaved = HashMap<String, Input.Submit>()
+    private val failedSubmissions = ConcurrentHashMap<SubmissionKey, String>()
+    private val unsavedPhotos = HashMap<String, Pair<JsonObject, ByteArray>>()
+    private val savedCallbacks = HashMap<String, (Boolean) -> Unit>()
+    private val completionCallbacks = HashMap<String, (Event.Outbox) -> Unit>()
+    private val pendingUpdates = MutableStateFlow<Map<String, Event.Outbox>>(emptyMap())
+    internal val pendingActions = pendingUpdates.asStateFlow()
+    private val savedRules = MutableStateFlow<Set<RulesSeen>>(emptySet())
+    internal val rulesSeen = savedRules.asStateFlow()
+    private val accountError = MutableStateFlow<StorageError?>(null)
+    internal val storageError = accountError.asStateFlow()
 
-    private fun attachmentTarget(
-        base: String,
-        owner: String,
-        file: FileInfo,
-    ): File = attachmentTarget(base, owner, file.id, file.name)
+    internal fun refreshUnread() = thread.execute { reportUnread() }
 
-    private fun attachmentTarget(
-        base: String,
-        owner: String,
-        id: String,
-        filename: String,
-    ): File {
-        val name = filename.replace('/', '_').replace('\\', '_').replace('\u0000', '_').trimStart('.').ifBlank { "file" }
-        val parent = File(context.cacheDir, "files/${URLEncoder.encode(base, "UTF-8")}/$owner/$id")
-        return File(File(parent, "ready"), name)
-    }
+    internal fun hasPendingWork(): Boolean =
+        pendingUpdates.value.isNotEmpty() || attachmentState.value.downloads.values.any { it.done < it.total } ||
+            attachmentState.value.exports.isNotEmpty()
 
-    private fun makeAttachmentReady(
-        source: File,
-        target: File,
-        size: Long,
-    ): Boolean {
-        if (target.isFile && target.length() == size) return true
-        if (!source.isFile || source.length() != size) return false
-        val folder = target.parentFile ?: return false
-        return (folder.isDirectory || folder.mkdirs()) && source.renameTo(target)
-    }
+    internal fun localId(): String = Core.ulid().also { id -> thread.execute { draftIds.add(id) } }
 
-    private fun attachmentPart(job: AttachmentDownload): File {
-        val (base, owner) = checkNotNull(attachmentVault)
-        return File(attachmentTarget(base, owner, job.file).parentFile?.parentFile, "part")
-    }
-
-    private fun stageFile(
-        base: String,
-        owner: String,
-        handle: Long,
-    ): File = File(File(vault.accountDir(base, owner), "attachments"), handle.toString())
-
-    internal suspend fun stageAttachments(uris: List<Uri>): List<StagedAttachment> {
-        val base = server ?: return emptyList()
-        val owner = bound ?: return emptyList()
-        val picked = mutableListOf<StagedAttachment>()
-        try {
-            return withContext(Dispatchers.IO) {
-                for (uri in uris) {
-                    ensureActive()
-                    val handle = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE)
-                    val path = stageFile(base, owner, handle)
-                    var name = uri.lastPathSegment.orEmpty().substringAfterLast('/').ifBlank { "file" }
-                    val item =
-                        runCatching {
-                            val resolver = context.contentResolver
-                            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                                if (it.moveToFirst()) name = it.getString(0) ?: name
-                            }
-                            path.parentFile?.mkdirs()
-                            resolver.openInputStream(uri)?.use { input ->
-                                path.outputStream().use { output ->
-                                    input.copyTo(output)
-                                    output.fd.sync()
-                                }
-                            } ?: throw IOException("no source")
-                            val spec = spec(uri, path, name)?.copy(handle = handle) ?: throw IOException("no spec")
-                            StagedAttachment(name, spec, path)
-                        }.getOrElse {
-                            path.delete()
-                            StagedAttachment(name, null, null)
-                        }
-                    picked.add(item)
-                }
-                picked
+    internal fun retryStorage() =
+        thread.execute {
+            val account = storedAccount
+            if (account?.cleanup == true && !storageLoaded) {
+                finishInterruptedCleanup(account)
+                return@execute
             }
-        } catch (error: CancellationException) {
-            picked.forEach { it.path?.delete() }
-            throw error
+            feed(Input.RetryStorage)
+            if (account != null && !account.cleanup) {
+                try {
+                    val token = vault.get(account.address, account.account, "token")?.toString(Charsets.UTF_8)
+                    feed(Input.StartStorage(true, token))
+                } catch (failure: Exception) {
+                    storageFailed(failure.storageError())
+                }
+            }
+        }
+
+    internal fun retryUnsaved(id: String) =
+        thread.execute {
+            feed(Input.RetryStorage)
+            val photo = unsavedPhotos[id]
+            if (photo != null) feedBytes(photo.first, photo.second) else unsaved[id]?.let { feed(it) }
+        }
+
+    internal fun sendPassword(
+        id: String,
+        password: String,
+    ) = thread.execute { feed(Input.OutboxPassword(id, password)) }
+
+    internal fun retryFile(id: String) = thread.execute { feed(Input.RetryFile(id)) }
+
+    internal fun discardUpload(id: String) = thread.execute { feed(Input.DiscardUpload(id)) }
+
+    internal fun submit(
+        command: Command,
+        id: String? = null,
+        dependsOn: List<String> = emptyList(),
+        finished: ((Event.Outbox) -> Unit)? = null,
+        saved: ((Boolean) -> Unit)? = null,
+    ): String {
+        val action = id ?: submissionId(command, dependsOn)
+        thread.execute {
+            if (saved != null) savedCallbacks[action] = saved
+            if (finished != null) completionCallbacks[action] = finished
+            enqueue(action, command, dependsOn)
+        }
+        return action
+    }
+
+    private fun submissionId(
+        command: Command,
+        dependsOn: List<String> = emptyList(),
+    ): String = failedSubmissions[SubmissionKey(command, dependsOn)] ?: Core.ulid()
+
+    private fun enqueue(
+        id: String,
+        command: Command,
+        dependsOn: List<String> = emptyList(),
+    ) {
+        val newIds =
+            when (command) {
+                is Command.Folders -> command.folder_list.map { it.id }
+                is Command.Topics -> command.topic_list.map { it.id }
+                else -> emptyList()
+            }.filter { it in draftIds }
+        val safe = if (command is Command.SetNames) command.copy(password = null) else command
+        val input = Input.Submit(id, safe, depends_on = dependsOn, new_ids = newIds)
+        if (failedSubmissions[SubmissionKey(safe, dependsOn)] == id) feed(Input.RetryStorage)
+        unsaved[id] = input
+        feed(input)
+    }
+
+    private fun publish(event: Event.Outbox) {
+        val intent = unsaved[event.id]
+        val previous = pendingUpdates.value[event.id]
+        val provided = intent?.command
+        val visibleIntent =
+            when (provided) {
+                null, is Command.Terminate, is Command.RevokeAgentToken, is Command.DisableAgent,
+                is Command.AgentPhoto, is Command.ChatPhoto, is Command.TopicPhoto,
+                -> null
+                else ->
+                    if (event.command == null && previous == null) {
+                        wire.encodeToJsonElement(
+                            Command.serializer(),
+                            provided,
+                        ).jsonObject
+                    } else {
+                        null
+                    }
+            }
+        val shown = event.copy(command = event.command ?: previous?.command ?: visibleIntent)
+        val status = event.status.state
+        val unsavedFailure = status == "unsaved" || (status == "failed" && event.command == null && intent != null)
+        if (intent != null) {
+            val key = SubmissionKey(intent.command, intent.depends_on)
+            if (unsavedFailure) failedSubmissions[key] = event.id else failedSubmissions.remove(key, event.id)
+        }
+        if (!unsavedFailure) {
+            unsaved.remove(event.id)
+            unsavedPhotos.remove(event.id)
+        }
+        if (status == "queued" && intent?.command is Command.Seen) {
+            val seen = intent.command
+            try {
+                archive?.seenUpTo(seen.chat, seen.up_to_seq, seen.topic, seen.thread)
+                reportUnread()
+            } catch (failure: android.database.SQLException) {
+                storageFailed(failure.storageError())
+            }
+        }
+        savedCallbacks.remove(event.id)?.let { callback ->
+            context.mainExecutor.execute { callback(!unsavedFailure) }
+        }
+        pendingUpdates.value =
+            if (status == "succeeded" || status == "discarded") {
+                pendingUpdates.value - event.id
+            } else {
+                pendingUpdates.value + (event.id to shown)
+            }
+        val code = event.failureCode()
+        if (status == "succeeded" || status == "discarded" || code != null) {
+            tags.remove(event.id)?.let { show(Event.Answered(it, code = code)) }
+            completionCallbacks.remove(event.id)?.let { callback ->
+                context.mainExecutor.execute { callback(event) }
+            }
         }
     }
+
+    internal fun readyAttachment(file: FileInfo): File? {
+        val job = downloadedJobs[file.id] ?: return null
+        if (job.status.state != "available") return null
+        return fileStore?.available(job.job)?.takeIf { it.isFile && it.length() == file.size }
+    }
+
+    internal suspend fun inspectAttachments(uris: List<Uri>): List<StagedAttachment> =
+        withContext(Dispatchers.IO) {
+            uris.map { uri ->
+                ensureActive()
+                FileStore.keepAccess(context, uri)
+                val spec = runCatching { spec(uri) }.getOrNull()
+                val name = spec?.name ?: uri.lastPathSegment.orEmpty().substringAfterLast('/').ifBlank { "file" }
+                StagedAttachment(name, spec, uri, Core.ulid())
+            }
+        }
 
     internal fun sendAttachments(
         place: AttachmentPlace,
         items: List<StagedAttachment>,
         album: Boolean,
         caption: String?,
-    ) = thread.execute {
-        val specs = items.mapNotNull { it.spec }
-        val scope = attachmentVault
-        if (scope == null || specs.isEmpty() || specs.size != items.size ||
-            items.any {
-                it.path != stageFile(scope.first, scope.second, checkNotNull(it.spec).handle)
-            }
-        ) {
-            items.forEach { it.path?.delete() }
-            show(Event.Error("save_failed", "Could not keep the attachments"))
-            return@execute
+        batch: String?,
+        saved: (List<StagedAttachment>) -> Unit,
+    ) {
+        if (items.isEmpty() || items.any { it.spec == null }) {
+            saved(items)
+            return
         }
-        val messages = if (album) listOf(specs) else specs.map(::listOf)
-        val after = archive?.latestSeq(place.chat) ?: 0
-        val batch = AttachmentBatch(place, messages, caption, after)
-        if (keepAttachments(keptAttachments.copy(batches = keptAttachments.batches + batch))) {
-            continueAttachments()
-        } else {
-            items.forEach { it.path?.delete() }
-            show(Event.Error("save_failed", "Could not keep the attachments"))
+        val messages = if (album) listOf(items) else items.map(::listOf)
+        val unsaved = ArrayList<StagedAttachment>()
+        var remaining = messages.size
+        for ((index, group) in messages.withIndex()) {
+            submit(
+                Command.SendAttachments(
+                    place.chat,
+                    group.map { UploadSource(it.source.toString(), requireNotNull(it.spec)) },
+                    caption.takeIf { index == 0 },
+                    place.topic,
+                    place.thread,
+                    place.reply,
+                    batch,
+                ),
+                id = group.first().action,
+            ) { kept ->
+                if (!kept) unsaved.addAll(group)
+                remaining -= 1
+                if (remaining == 0) saved(items.filter { it in unsaved })
+            }
         }
     }
 
     internal fun sendVoiceAttachment(
         place: AttachmentPlace,
         note: VoiceNote,
-    ) = thread.execute {
-        val scope = attachmentVault
-        if (scope == null) {
-            note.path.delete()
-            return@execute
-        }
-        val handle = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE)
-        val path = stageFile(scope.first, scope.second, handle)
-        val saved =
-            runCatching {
-                path.parentFile?.mkdirs()
-                RandomAccessFile(note.path, "rw").use { it.fd.sync() }
-                note.path.renameTo(path)
-            }.getOrDefault(false)
-        if (saved) {
-            val spec = FileSpec(handle, 1, "voice.ogg", "audio/ogg", path.length(), duration = note.duration, waveform = note.waveform)
-            sendAttachments(place, listOf(StagedAttachment(spec.name, spec, path)), false, null)
-        } else {
-            note.path.delete()
-            show(Event.Error("save_failed", "Could not keep the voice note"))
-        }
+    ) {
+        val spec =
+            FileSpec(
+                handles.getAndIncrement(),
+                1,
+                "voice.ogg",
+                "audio/ogg",
+                note.path.length(),
+                duration = note.duration,
+                waveform = note.waveform,
+            )
+        sendAttachments(place, listOf(StagedAttachment(spec.name, spec, Uri.fromFile(note.path), Core.ulid())), false, null, null) {}
     }
 
     internal fun resolveAttachment(
-        handle: Long,
+        id: String,
         retry: Boolean,
-    ) = thread.execute {
-        val batch = keptAttachments.batches.firstOrNull() ?: return@execute
-        if (batch.handle != handle || batch.failed == null) return@execute
+    ) {
         if (retry) {
-            if (batch.place.reply?.local != null) return@execute
-            if (keepAttachments(keptAttachments.copy(batches = listOf(batch.copy(failed = null)) + keptAttachments.batches.drop(1)))) {
-                continueAttachments()
-            }
+            if (pendingUpdates.value[id]?.status?.state == "unsaved") retryUnsaved(id) else retryFile(id)
         } else {
-            finishAttachment(batch, sent = false)
+            discardUpload(id)
         }
     }
 
-    internal fun fetchAttachment(file: FileInfo) = thread.execute { requestAttachment(file) }
+    internal fun fetchAttachment(file: FileInfo) = thread.execute { requestAttachment(file, retry = true) }
 
-    private fun requestAttachment(file: FileInfo) {
-        if (readyAttachment(file) != null || attachmentVault == null) return
-        val previous = keptAttachments.downloads.firstOrNull { it.file.id == file.id }
-        if (previous?.handle in activeDownloads) return
-        val job = previous?.copy(failed = false) ?: AttachmentDownload(ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE), file)
-        if (keepAttachments(keptAttachments.copy(downloads = keptAttachments.downloads.filterNot { it.file.id == file.id } + job))) {
-            if (job.checkpoint == null) {
-                activeDownloads.add(job.handle)
-                handle(Command.DownloadRetained(file, job.handle))
-            } else if (attachmentSynced) {
-                resumeDownload(job)
+    private fun requestAttachment(
+        file: FileInfo,
+        retry: Boolean = false,
+    ) {
+        if (readyAttachment(file) != null || file.id in requestedDownloads) return
+        val location = attachmentLocations[file.id] ?: return
+        val active = downloadedJobs[file.id]?.takeUnless { it.job == "00000000000000000000000000" }
+        if (active != null) {
+            if (retry && (active.status.state == "failed" || active.status.state == "paused")) {
+                feed(Input.RetryFile(active.job))
             }
+            return
         }
+        requestedDownloads.add(file.id)
+        feed(Input.DownloadAttachment(location))
     }
 
     internal fun saveAttachments(
@@ -454,14 +518,15 @@ class Engine(
         if (previous != null && previous.id == writingExport) return@execute
         val job =
             previous?.copy(failed = false)
-                ?: AttachmentExport(ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE), gallery, files)
+                ?: AttachmentExport(
+                    ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE), gallery, files,
+                    attachments = files.mapNotNull { attachmentLocations[it.id] },
+                )
         if (!saveExport(job)) {
             exportToast(R.string.attachment_export_failed)
             return@execute
         }
-        files.drop(job.done).filter { file ->
-            keptAttachments.downloads.any { it.file.id == file.id && it.failed }
-        }.forEach(::requestAttachment)
+        files.drop(job.done).forEach { requestAttachment(it, retry = true) }
         continueExports()
     }
 
@@ -506,8 +571,7 @@ class Engine(
             }
             val path = readyAttachment(file)
             if (path == null) {
-                val download = keptAttachments.downloads.firstOrNull { it.file.id == file.id }
-                if (download == null && attachmentSynced) requestAttachment(file)
+                requestAttachment(file)
                 continue
             }
             val destination = if (job.gallery) AttachmentDestination.Gallery else AttachmentDestination.Downloads
@@ -543,7 +607,7 @@ class Engine(
                 thread.execute complete@{
                     if (expected != generation) return@complete
                     writingExport = null
-                    if (written && runCatching { finishAttachmentExport(context, uri) }.isSuccess) {
+                    if (written && readyAttachment(file) != null && runCatching { finishAttachmentExport(context, uri) }.isSuccess) {
                         finishExport(ready)
                     } else {
                         saveExport(ready.copy(failed = true))
@@ -585,51 +649,60 @@ class Engine(
     }
 
     private fun showAttachments() {
-        attachmentState.value =
-            AttachmentTransfers(
-                uploads =
-                    keptAttachments.batches.flatMap { batch ->
-                        batch.messages.mapIndexed { index, files ->
-                            val progress =
-                                files.map { spec ->
-                                    sendingProgress[spec.handle] ?: (0L to ((spec.size - 1).coerceAtLeast(0) / ATTACHMENT_CHUNK + 1))
-                                }
-                            UploadAttachment(
-                                batch.place,
-                                files.first().handle,
-                                files.joinToString { it.name },
-                                files.first().kind,
-                                progress.sumOf { it.first },
-                                progress.sumOf { it.second },
-                                activeBatch == batch.handle && index == 0,
-                                batch.failed.takeIf { index == 0 },
-                                files.first().duration,
-                                files.first().waveform,
-                            )
+        val uploads =
+            pendingUpdates.value.values.mapNotNull { action ->
+                val payload = action.command ?: return@mapNotNull null
+                if ((payload["type"] as? JsonPrimitive)?.contentOrNull != "send_attachments") return@mapNotNull null
+                val command = wire.decodeFromJsonElement(Command.serializer(), payload) as Command.SendAttachments
+                val first = command.files.firstOrNull()?.spec ?: return@mapNotNull null
+                val jobs = uploadProgress.values.filter { it.action == action.id }
+                UploadAttachment(
+                    AttachmentPlace(command.chat, command.topic, command.thread, command.reply),
+                    action.id,
+                    command.files.joinToString { it.spec.name },
+                    first.kind,
+                    jobs.sumOf { it.done },
+                    jobs.sumOf { it.total }.takeIf { it > 0 } ?: command.files.sumOf {
+                        ((it.spec.size - 1).coerceAtLeast(0) / ATTACHMENT_CHUNK + 1)
+                    },
+                    jobs.any { it.status.state == "active" } || action.status.state == "attempting",
+                    action.failureCode(),
+                    first.duration,
+                    first.waveform,
+                    canRetry = action.status.state == "attachment_paused" || action.status.state == "unsaved",
+                    canSkip = action.status.state == "attachment_paused",
+                )
+            }
+        val downloads =
+            downloadedJobs.mapValues { (_, job) ->
+                DownloadAttachment(
+                    job.done,
+                    job.total,
+                    job.status.state in setOf("failed", "paused"),
+                    job.status.code ?: job.status.error?.code(),
+                    available = job.status.state == "available",
+                )
+            }
+        val exports =
+            keptAttachments.exports.map { export ->
+                val remaining = export.files.drop(export.done)
+                val progress =
+                    remaining.sumOf { file ->
+                        val download = downloads[file.id]
+                        when {
+                            readyAttachment(file) != null -> 100
+                            download != null -> (download.done * 100 / download.total.coerceAtLeast(1)).coerceIn(0, 100).toInt()
+                            else -> 0
                         }
-                    },
-                downloads = keptAttachments.downloads.associate { it.file.id to DownloadAttachment(it.done, it.file.chunks, it.failed) },
-                exports =
-                    keptAttachments.exports.map { export ->
-                        val remaining = export.files.drop(export.done)
-                        val progress =
-                            remaining.sumOf { file ->
-                                val download = keptAttachments.downloads.firstOrNull { it.file.id == file.id }
-                                when {
-                                    readyAttachment(file) != null -> 100
-                                    download != null -> (download.done * 100 / file.chunks.coerceAtLeast(1)).coerceIn(0, 100).toInt()
-                                    else -> 0
-                                }
-                            }
-                        val failed =
-                            export.failed ||
-                                remaining.any { file ->
-                                    keptAttachments.downloads.any { it.file.id == file.id && it.failed }
-                                }
-                        val percent = (export.done * 100 + progress) / export.files.size
-                        AttachmentExportProgress(export.gallery, export.files.map(FileInfo::id), percent, failed)
-                    },
-            )
+                    }
+                AttachmentExportProgress(
+                    export.gallery,
+                    export.files.map(FileInfo::id),
+                    (export.done * 100 + progress) / export.files.size,
+                    export.failed || remaining.any { downloads[it.id]?.failed == true },
+                )
+            }
+        attachmentState.value = AttachmentTransfers(uploads, downloads, exports)
     }
 
     private fun loadAttachments(
@@ -638,239 +711,70 @@ class Engine(
     ) {
         if (attachmentVault == (base to owner)) return
         attachmentVault = base to owner
-        keptAttachments = runCatching {
-            vault.get(base, owner, "attachment-state")?.let { wire.decodeFromString<KeptAttachments>(it.toString(Charsets.UTF_8)) }
-        }.getOrNull() ?: KeptAttachments()
-        // A local message ID belongs only to the previous engine's in-memory queue.
-        keptAttachments =
-            keptAttachments.copy(
-                batches =
-                    keptAttachments.batches.map { batch ->
-                        if (batch.place.reply?.local != null) batch.copy(failed = "missing_target") else batch
-                    },
-            )
-        showAttachments()
-        continueExports()
-    }
-
-    private fun continueAttachments() {
-        if (!attachmentSynced || activeBatch != null) return
-        val batch = keptAttachments.batches.firstOrNull() ?: return
-        if (batch.failed != null || batch.place.reply?.local != null) return
-        activeBatch = batch.handle
-        beforeMatch = Long.MAX_VALUE
-        if (batch.checkpoint != null && batch.files.size == batch.current.size) {
-            matchAttachment(batch)
-        } else {
-            runAttachment(batch)
-        }
-    }
-
-    private fun matchAttachment(batch: AttachmentBatch) {
-        val before = beforeMatch ?: return
-        val rows = runCatching { archive?.attachmentCandidates(batch.place.chat, batch.after, before) }.getOrNull()
-        if (rows == null) {
-            failAttachment(batch, "archive_failed")
-        } else if (rows.isEmpty()) {
-            beforeMatch = null
-            runAttachment(batch)
-        } else {
-            beforeMatch = rows.last().seq
-            handle(Command.MatchFiles(batch.handle, batch.place.chat, batch.files, rows))
-        }
-    }
-
-    private fun runAttachment(batch: AttachmentBatch) {
-        val (base, owner) = attachmentVault ?: return
-        for (spec in batch.current) {
-            val path = stageFile(base, owner, spec.handle)
-            if (!path.isFile || path.length() != spec.size) {
-                failAttachment(batch, "read_failed")
-                return
+        try {
+            keptAttachments = vault.get(base, owner, "attachment-state")?.let {
+                wire.decodeFromString<KeptAttachments>(it.toString(Charsets.UTF_8))
+            } ?: KeptAttachments()
+            for (export in keptAttachments.exports) for (attachment in export.attachments) {
+                attachmentLocations[attachment.file] = attachment
             }
-            staged[spec.handle] = path
+        } catch (failure: Exception) {
+            storageFailed(failure.storageError())
         }
         showAttachments()
-        val place = batch.place
-        val checkpoint = batch.checkpoint
-        if (checkpoint == null) {
-            handle(Command.SendFilesRetained(place.chat, batch.current, batch.caption, place.topic, place.thread, place.reply))
-        } else {
-            handle(Command.ResumeUpload(batch.handle, checkpoint))
-        }
-    }
-
-    private fun finishAttachment(
-        batch: AttachmentBatch,
-        sent: Boolean,
-    ) {
-        val scope = attachmentVault
-        if (sent && scope != null && batch.files.size == batch.current.size) {
-            // The picker or recorder already gave us the original bytes. Publish them in the
-            // same cache used by received files, now that their server IDs are confirmed.
-            for ((spec, id) in batch.current.zip(batch.files)) {
-                val staged = stageFile(scope.first, scope.second, spec.handle)
-                val target = attachmentTarget(scope.first, scope.second, id, spec.name)
-                makeAttachmentReady(staged, target, spec.size)
-            }
-        }
-        val rest = batch.messages.drop(1)
-        val next =
-            if (rest.isEmpty()) {
-                emptyList()
-            } else {
-                listOf(
-                    batch.copy(messages = rest, caption = null, checkpoint = null, files = emptyList(), failed = null),
-                )
-            }
-        if (!keepAttachments(keptAttachments.copy(batches = next + keptAttachments.batches.drop(1)))) {
-            failAttachment(batch, "save_failed")
-            return
-        }
-        for (spec in batch.current) {
-            if (scope != null) stageFile(scope.first, scope.second, spec.handle).delete()
-            staged.remove(spec.handle)
-            sendingProgress.remove(spec.handle)
-        }
-        activeBatch = null
-        activeLocal = null
-        beforeMatch = null
-        continueAttachments()
-    }
-
-    private fun failAttachment(
-        batch: AttachmentBatch,
-        code: String,
-    ) {
-        activeBatch = null
-        activeLocal = null
-        beforeMatch = null
-        val failed = batch.copy(failed = code)
-        val next = keptAttachments.copy(batches = listOf(failed) + keptAttachments.batches.drop(1))
-        if (!keepAttachments(next)) {
-            keptAttachments = next
-            showAttachments()
-        }
-    }
-
-    private fun resumeDownload(job: AttachmentDownload) {
-        val checkpoint = job.checkpoint ?: return
-        if (readyAttachment(job.file) != null || job.done == job.file.chunks && attachmentPart(job).length() == job.file.size) {
-            finishDownload(job)
-            return
-        }
-        val size = minOf(job.file.size, job.done * ATTACHMENT_CHUNK)
-        val kept = job.takeIf { size == 0L || attachmentPart(it).length() >= size } ?: job.copy(done = 0)
-        if (kept != job &&
-            !keepAttachments(
-                keptAttachments.copy(
-                    downloads =
-                        keptAttachments.downloads.map {
-                            if (it.handle == job.handle) kept else it
-                        },
-                ),
-            )
-        ) {
-            return
-        }
-        if (activeDownloads.add(job.handle)) handle(Command.ResumeDownload(job.handle, checkpoint, kept.done))
-    }
-
-    private fun finishDownload(job: AttachmentDownload) {
-        activeDownloads.remove(job.handle)
-        val (base, owner) = attachmentVault ?: return
-        val target = attachmentTarget(base, owner, job.file)
-        val part = attachmentPart(job)
-        val ready = makeAttachmentReady(part, target, job.file.size)
-        val next =
-            if (ready) {
-                keptAttachments.downloads.filterNot { it.handle == job.handle }
-            } else {
-                keptAttachments.downloads.map {
-                    if (it.handle == job.handle) it.copy(failed = true) else it
-                }
-            }
-        keepAttachments(keptAttachments.copy(downloads = next))
         continueExports()
     }
 
     private fun attachmentEvent(event: Event) {
-        val batch = keptAttachments.batches.firstOrNull()
         when (event) {
-            Event.Offline -> attachmentSynced = false
-            Event.ArchiveSynced -> {
-                attachmentSynced = true
-                for (job in keptAttachments.downloads) if (!job.failed && job.handle !in activeDownloads) resumeDownload(job)
-                continueAttachments()
-                continueExports()
-            }
-            is Event.FilesMatched -> {
-                if (batch != null && activeBatch == event.handle) {
-                    if (event.seq != null) finishAttachment(batch, sent = true) else matchAttachment(batch)
+            Event.ArchiveSynced -> continueExports()
+            is Event.Outbox -> {
+                if (event.status.state == "succeeded" || event.status.state == "discarded") {
+                    uploadProgress.entries.removeAll { it.value.action == event.id }
                 }
+                showAttachments()
             }
-            is Event.Pending -> if (batch != null && activeBatch == batch.handle && batch.handle in event.handles) activeLocal = event.local
-            is Event.Sent -> {
-                if (batch != null && activeLocal == event.local) finishAttachment(batch, sent = true)
-                resolveAttachmentReply(event.chat, event.local, event.seq)
-            }
-            is Event.Failed -> {
-                if (batch != null && activeLocal == event.local) failAttachment(batch, event.code)
-                resolveAttachmentReply(event.chat, event.local, null)
-            }
-            is Event.Progress ->
-                if (batch != null && batch.current.any { it.handle == event.handle }) {
-                    sendingProgress[event.handle] = event.done to event.total
+            is Event.FileJob -> {
+                val attachment = event.attachment
+                if (attachment != null) {
+                    requestedDownloads.remove(attachment.file)
+                    if (event.status.state == "removed") {
+                        downloadedJobs.remove(attachment.file)
+                        attachmentLocations.remove(attachment.file)
+                    } else {
+                        downloadedJobs[attachment.file] = event
+                    }
+                    showAttachments()
+                    if (event.status.state == "available") continueExports()
+                } else if (event.action != null) {
+                    uploadProgress[event.job] = event
                     showAttachments()
                 }
-            is Event.TransferFailed -> {
-                if (batch != null && activeBatch == batch.handle && batch.current.any { it.handle == event.handle }) {
-                    failAttachment(
-                        batch,
-                        event.code,
-                    )
-                }
-                if (activeDownloads.remove(event.handle)) {
-                    keepAttachments(
-                        keptAttachments.copy(
-                            downloads =
-                                keptAttachments.downloads.map {
-                                    if (it.handle == event.handle) it.copy(failed = true) else it
-                                },
-                        ),
-                    )
-                }
             }
-            is Event.Downloaded -> keptAttachments.downloads.firstOrNull { it.handle == event.handle }?.let(::finishDownload)
+            is Event.Message -> for (file in event.message.files.orEmpty()) {
+                attachmentLocations[file.id] = Attachment(event.message.chat, event.message.seq, file.id)
+            }
+            is Event.Edited -> for (file in event.message.files.orEmpty()) {
+                attachmentLocations[file.id] = Attachment(event.message.chat, event.target_seq, file.id)
+            }
+            is Event.Removed, is Event.Deleted -> {
+                val (chat, seq) =
+                    when (event) {
+                        is Event.Removed -> event.chat to event.seq
+                        is Event.Deleted -> event.chat to event.seq
+                        else -> return
+                    }
+                val blocked = attachmentLocations.values.filter { it.chat == chat && it.seq == seq }.map(Attachment::file)
+                for (id in blocked) {
+                    attachmentLocations.remove(id)
+                    downloadedJobs.remove(id)
+                }
+                if (blocked.isNotEmpty()) showAttachments()
+            }
             else -> Unit
         }
     }
 
-    private fun resolveAttachmentReply(
-        chat: String,
-        local: Long,
-        seq: Long?,
-    ) {
-        val batches =
-            keptAttachments.batches.map { batch ->
-                if (batch.place.chat != chat || batch.place.reply?.local != local || batch.failed != null) {
-                    batch
-                } else if (seq == null) {
-                    batch.copy(failed = "missing_target")
-                } else {
-                    batch.copy(place = batch.place.copy(reply = Pointer(seq = seq)))
-                }
-            }
-        if (batches != keptAttachments.batches && keepAttachments(keptAttachments.copy(batches = batches))) continueAttachments()
-    }
-
-    /** Stickers asked for and not yet answered, by id, with when: on the engine's thread. */
-    private val stickersAsked = HashMap<String, Long>()
-
-    /**
-     * Where a sticker's WebP is kept once fetched, in the cache folder. A sticker's bytes never change,
-     * as an id is never reused, so it is fetched again only if Android cleared the cache.
-     */
     fun stickerFile(id: String) = File(File(context.cacheDir, "stickers"), "$id.webp")
 
     /** Fetches a sticker unless it is kept, or was asked for in the last 30 seconds. */
@@ -1136,17 +1040,22 @@ class Engine(
     fun setPhoto(
         jpeg: ByteArray,
         thumbnail: Thumbnail,
-    ) = thread.execute {
-        uploadFrom = ownPhoto
-        uploading = jpeg
-        savedPhoto = null
-        feedBytes(
-            buildJsonObject {
-                put("type", "set_photo")
-                put("thumbnail", wire.encodeToJsonElement(Thumbnail.serializer(), thumbnail))
-            },
-            jpeg,
-        )
+    ): String {
+        val id = Core.ulid()
+        thread.execute {
+            uploadFrom = ownPhoto
+            uploading = jpeg
+            savedPhoto = null
+            val input =
+                buildJsonObject {
+                    put("type", "set_photo")
+                    put("id", id)
+                    put("thumbnail", wire.encodeToJsonElement(Thumbnail.serializer(), thumbnail))
+                }
+            unsavedPhotos[id] = input to jpeg
+            feedBytes(input, jpeg)
+        }
+        return id
     }
 
     /** Follows this account's own photo, and keeps an upload once its save named it. */
@@ -1176,61 +1085,55 @@ class Engine(
         }
     }
 
-    /**
-     * Sends the picked files as one message, with the caption unless it is blank. One file's kind
-     * comes from its MIME type, and several go as a bundle, which core takes only as images and
-     * videos, as android/AGENTS.md chose.
-     */
     fun sendFiles(
         chat: String,
         uris: List<Uri>,
         caption: String,
     ) = preparing.execute {
-        val specs = uris.mapNotNull { uri -> spec(uri)?.let { uri to it } }
-        if (specs.isEmpty()) {
-            return@execute
-        }
-        thread.execute {
-            for ((uri, spec) in specs) {
-                picked[spec.handle] = uri
+        val items =
+            uris.map { uri ->
+                FileStore.keepAccess(context, uri)
+                val spec = runCatching { spec(uri) }.getOrNull()
+                StagedAttachment(spec?.name.orEmpty(), spec, uri, Core.ulid())
             }
-            handle(Command.SendFiles(chat, specs.map { it.second }, caption.ifBlank { null }))
+        val album = items.size > 1 && items.all { it.spec?.kind in listOf(3, 5) }
+        context.mainExecutor.execute {
+            sendAttachments(
+                AttachmentPlace(chat, null, null, null),
+                items,
+                album,
+                caption.ifBlank { null },
+                Core.ulid().takeUnless { album },
+            ) {}
         }
     }
 
-    /** Fetches a shown file into the app's cache, and returns the handle its progress names. */
-    fun download(file: FileInfo): Long {
-        val handle = handles.getAndIncrement()
-        val folder = File(File(context.cacheDir, "files"), file.id)
-        val target = File(folder, file.name.replace('/', '_').trimStart('.').ifBlank { "file" })
-        downloads[handle] = target
-        thread.execute {
-            folder.mkdirs()
-            target.delete()
-            handle(Command.Download(file, handle))
-        }
-        return handle
-    }
-
-    private fun spec(
-        uri: Uri,
-        stagedFile: File? = null,
-        stagedName: String? = null,
-    ): FileSpec? {
+    private fun spec(uri: Uri): FileSpec? {
         val resolver = context.contentResolver
-        var name = stagedName ?: "file"
-        var size = stagedFile?.length() ?: -1L
+        var name = "file"
+        var size = -1L
         try {
-            if (stagedFile == null) {
-                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
-                    if (it.moveToFirst()) {
-                        name = it.getString(0) ?: name
-                        if (!it.isNull(1)) size = it.getLong(1)
-                    }
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
+                if (it.moveToFirst()) {
+                    name = it.getString(0) ?: name
+                    if (!it.isNull(1)) size = it.getLong(1)
                 }
             }
             if (size < 0) {
                 size = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1
+            }
+            if (size < 0) {
+                size =
+                    resolver.openInputStream(uri)?.use { input ->
+                        val buffer = ByteArray(128 * 1024)
+                        var count = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            count = Math.addExact(count, read.toLong())
+                        }
+                        count
+                    } ?: -1
             }
         } catch (_: Exception) {
             return null
@@ -1242,11 +1145,10 @@ class Engine(
         // An MP3 is music whatever the picker called it, and always goes as audio/mpeg.
         val mp3 = picked in MP3_TYPES || name.lowercase(Locale.ROOT).endsWith(".mp3")
         val kind = if (mp3) 4 else kindOf(picked)
-        val media = stagedFile?.let(Uri::fromFile) ?: uri
         val tags =
             if (mp3) {
                 try {
-                    tags(media)
+                    tags(uri)
                 } catch (_: Exception) {
                     null
                 }
@@ -1256,9 +1158,9 @@ class Engine(
         val picture =
             try {
                 when (kind) {
-                    3 -> image(stagedFile?.let(ImageDecoder::createSource) ?: ImageDecoder.createSource(resolver, uri))
+                    3 -> image(ImageDecoder.createSource(resolver, uri))
                     4 -> tags?.cover
-                    5 -> video(media)
+                    5 -> video(uri)
                     else -> null
                 }
             } catch (_: Exception) {
@@ -1440,6 +1342,10 @@ class Engine(
     ) = thread.execute {
         if (client < 0) {
             show(Event.Answered(tag, code = "offline"))
+        } else if (storedAccount != null && durable(command)) {
+            val id = submissionId(command)
+            tags[id] = tag
+            enqueue(id, command)
         } else {
             feed(Input.Tagged(tag, command))
         }
@@ -1453,10 +1359,7 @@ class Engine(
             if (on) continueExports()
         }
 
-    /** Opens the last account kept for this server. The name check stays with the list. */
-    fun openLast(address: String) {
-        thread.execute { start(address.trim().trimEnd('/')) }
-    }
+    internal fun openSaved(account: SavedAccount) = thread.execute { startStored(account) }
 
     /**
      * Stops for good once its screen is gone: the socket closes and the client is dropped. The
@@ -1468,10 +1371,9 @@ class Engine(
             socket?.close(1000, null)
             socket = null
             timer?.cancel(false)
-            reading.values.forEach { it.first.close() }
-            reading.clear()
-            picked.clear()
             closeArchive()
+            files.shutdown()
+            preparing.shutdown()
             generation += 1
             if (client >= 0) {
                 Core.drop(client)
@@ -1492,34 +1394,32 @@ class Engine(
         }
 
     private fun start(base: String) {
-        vault.setNote("server", base)
+        if (storedAccount != null) return
         server = base
         release()
-        val last = vault.note("last")
-        if (last != null && last in vault.accounts(base)) {
-            bind(last, true)
-        } else {
-            feed(Input.Loaded(null, null, true, null))
-        }
+        feed(Input.Loaded(null, null, true, null))
     }
 
     /** Drops whatever device is in memory, with a new client in its place. What is kept stays. */
-    private fun release() {
+    private fun release(scope: SavedAccount? = null) {
         socket?.close(1000, null)
         socket = null
         timer?.cancel(false)
         bound = null
-        reading.values.forEach { it.first.close() }
-        reading.clear()
-        picked.clear()
-        staged.clear()
-        activeDownloads.clear()
+        storedAccount = scope
+        fileStore = null
+        login = null
+        waitingForStore = null
+        storageLoaded = false
+        storageFault = null
+        savedRules.value = emptySet()
+        bootstrapToken = null
+        accountError.value = null
+        attachmentLocations.clear()
+        downloadedJobs.clear()
+        uploadProgress.clear()
+        requestedDownloads.clear()
         writingExport = null
-        sendingProgress.clear()
-        attachmentSynced = false
-        activeBatch = null
-        activeLocal = null
-        beforeMatch = null
         attachmentVault = null
         keptAttachments = KeptAttachments()
         showAttachments()
@@ -1527,49 +1427,87 @@ class Engine(
         if (client >= 0) {
             Core.drop(client)
         }
-        client = Core.create(wire.encodeToString(Platform.serializer(), platform))
+        val identity =
+            scope?.let {
+                buildJsonObject {
+                    put("hostname", it.hostname)
+                    put("account", it.account)
+                }.toString()
+            }.orEmpty()
+        client = Core.create(wire.encodeToString(Platform.serializer(), platform), identity)
         generation += 1
         feed(Input.Run(Command.InApp(inApp)))
     }
 
-    /** Resumes the last account's own snapshot, kept by its id, at start. */
-    private fun bind(
-        account: String,
-        resume: Boolean,
-    ) {
-        val base = server ?: return
-        bound = account
-        vault.setNote("last", account)
-        openArchive(base, account)
-        val token = vault.get(base, account, "token")?.toString(Charsets.UTF_8)
-        feed(Input.Loaded(vault.get(base, account, "slot0"), vault.get(base, account, "slot1"), resume, token))
+    private fun startStored(account: SavedAccount) {
+        server = account.address
+        release(account)
+        bound = account.account
+        fileStore =
+            FileStore(
+                context,
+                File(context.filesDir, "attachments/${URLEncoder.encode(account.hostname, "UTF-8")}/${account.account}"),
+            )
+        boundAccount(account)
+        if (account.cleanup) {
+            finishInterruptedCleanup(account)
+            return
+        }
+        try {
+            val token = vault.get(account.address, account.account, "token")?.toString(Charsets.UTF_8)
+            feed(Input.StartStorage(true, token))
+        } catch (failure: Exception) {
+            storageFailed(failure.storageError())
+        }
     }
 
     /** A login found its account: hands core that account's snapshot, if this phone keeps one. */
     private fun open(account: String) {
         val base = server ?: return
+        val request = login
+        if (request != null && delegateLogin(base, account, request)) {
+            login = null
+            return
+        }
+        login = null
         bound = account
-        if (account in vault.accounts(base)) openArchive(base, account)
-        feed(Input.Opened(vault.get(base, account, "slot0"), vault.get(base, account, "slot1")))
+        feed(Input.Opened(null, null))
     }
 
     private fun handle(command: Command) {
+        if (storedAccount?.cleanup == true) return
         when (command) {
-            // Core asks the server which account this is, then says which folder to open.
-            is Command.LogIn, is Command.SignUp, is Command.Setup -> release()
+            is Command.LogIn ->
+                if (storedAccount == null) {
+                    release()
+                    login = command
+                } else if (!storageLoaded) {
+                    waitingForStore = command
+                    storageFault?.let { show(Event.StorageFailed(it)) }
+                    return
+                }
+            is Command.SignUp, is Command.Setup -> if (storedAccount == null) release()
             else -> Unit
         }
-        feed(Input.Run(command))
-        // The server sends no list back for this device's own seen, so the count drops here.
-        if (command is Command.Seen) {
-            try {
-                archive?.seenUpTo(command.chat, command.up_to_seq, command.topic, command.thread)
-            } catch (_: android.database.SQLException) {
-                return
-            }
-            reportUnread()
-        }
+        if (storedAccount != null && durable(command)) enqueue(submissionId(command), command) else feed(Input.Run(command))
     }
+
+    private fun durable(command: Command): Boolean =
+        when (command) {
+            is Command.SendText, is Command.SendAttachments, is Command.SendSticker,
+            is Command.SendReaction, is Command.Edit, is Command.EditAnswer, is Command.Delete, is Command.SendAnswer,
+            is Command.DeclineSuggestion, is Command.AcceptSuggestion, is Command.Seen, is Command.Draft,
+            is Command.ChatPhoto, is Command.AddMembers, is Command.RemoveMembers, is Command.LetIn, is Command.SetRole,
+            is Command.Leave, is Command.RemoveChat, is Command.AskToJoin, is Command.CancelAsk, is Command.DeclineAsk,
+            is Command.AnswerInvite, is Command.Topics, is Command.ChatProfile, is Command.TopicProfile,
+            is Command.TopicPhoto, is Command.TopicOptions, is Command.TopicRole, is Command.SetOptions,
+            is Command.Findable, is Command.StartChat, is Command.SaveProfile, is Command.RemovePhoto, is Command.SetNames,
+            is Command.Kv, is Command.Folders, is Command.UpdateAgent, is Command.AgentProfile, is Command.AgentPhoto,
+            is Command.RevokeAgentToken, is Command.DisableAgent,
+            -> true
+            is Command.Terminate -> command.device != storedAccount?.device
+            else -> false
+        }
 
     private fun feed(input: Input) {
         if (client < 0) {
@@ -1590,7 +1528,14 @@ class Engine(
     }
 
     private fun outputs(text: String) {
-        for (output in wire.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Output.serializer()), text)) {
+        val decoded =
+            try {
+                wire.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Output.serializer()), text)
+            } catch (_: IllegalArgumentException) {
+                storageFailed(StorageError.Corrupt)
+                return
+            }
+        for (output in decoded) {
             run(output)
         }
     }
@@ -1613,88 +1558,6 @@ class Engine(
     ) = thread.execute {
         if (meant == generation) {
             feedBytes(input, bytes)
-        }
-    }
-
-    /** Stops reading a file that went up, or will not. */
-    private fun doneReading(handle: Long) {
-        reading.remove(handle)?.first?.close()
-        picked.remove(handle)
-    }
-
-    private fun readChunk(asked: Output.ReadChunk) {
-        val bytes =
-            try {
-                val buffer = ByteBuffer.allocate(asked.length.toInt())
-                val path = staged[asked.handle]
-                if (path != null) {
-                    RandomAccessFile(path, "r").use {
-                        it.seek(asked.offset)
-                        it.readFully(buffer.array())
-                    }
-                    buffer.position(buffer.capacity())
-                } else {
-                    val (_, channel) =
-                        reading.getOrPut(asked.handle) {
-                            val uri = picked[asked.handle] ?: throw IOException("not picked")
-                            val opened = context.contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("not opened")
-                            opened to FileInputStream(opened.fileDescriptor).channel
-                        }
-                    channel.position(asked.offset)
-                    while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
-                        continue
-                    }
-                }
-                buffer.array().copyOf(buffer.position())
-            } catch (_: Exception) {
-                ByteArray(0)
-            }
-        feedBytes(
-            buildJsonObject {
-                put("type", "chunk_read")
-                put("handle", asked.handle)
-                put("n", asked.n)
-            },
-            bytes,
-        )
-    }
-
-    private fun writeChunk(asked: Output.WriteChunk) {
-        val bytes = Core.chunk(client, asked.chunk)
-        val job = keptAttachments.downloads.firstOrNull { it.handle == asked.handle }
-        if (job != null) {
-            val saved =
-                bytes != null &&
-                    runCatching {
-                        val part = attachmentPart(job)
-                        part.parentFile?.mkdirs()
-                        RandomAccessFile(part, "rw").use {
-                            if (asked.n == 0L) it.setLength(0)
-                            it.seek(asked.offset)
-                            it.write(bytes)
-                            it.fd.sync()
-                        }
-                        keepAttachments(
-                            keptAttachments.copy(
-                                downloads =
-                                    keptAttachments.downloads.map {
-                                        if (it.handle == job.handle) it.copy(done = asked.n + 1) else it
-                                    },
-                            ),
-                        )
-                    }.getOrDefault(false)
-            feed(Input.ChunkWritten(asked.handle, asked.n, saved))
-            return
-        }
-        if (bytes == null) return
-        val target = downloads[asked.handle] ?: return
-        try {
-            RandomAccessFile(target, "rw").use {
-                it.seek(asked.offset)
-                it.write(bytes)
-            }
-        } catch (_: IOException) {
-            // Core counts the chunk written either way, and opening the file shows what is missing.
         }
     }
 
@@ -1773,6 +1636,13 @@ class Engine(
     private fun run(output: Output) {
         val base = server ?: return
         when (output) {
+            is Output.StoreEvents -> {
+                val meant = generation
+                thread.execute {
+                    if (meant == generation) storeEvents(output)
+                }
+            }
+            is Output.StoreFiles -> storeFiles(output)
             is Output.Send -> socket?.send(output.text)
             is Output.Request -> request(base, output)
             is Output.Connect -> connect(base, output.bearer)
@@ -1787,16 +1657,25 @@ class Engine(
                     if (account == null) {
                         throw IOException("no account")
                     }
-                    vault.put(base, account, "slot${output.slot}", output.bytes)
+                    keptEvents(base, account).saveSnapshot(output.slot, output.bytes)
+                    val signed = finishingSignIn
+                    if (signed?.device != null && storedAccount == null) {
+                        val saved = SavedAccount(base, signed.account, signed.username, signed.device)
+                        bootstrapToken?.let { vault.put(base, account, "token", it.toByteArray()) }
+                        vault.remember(saved)
+                        val meant = generation
+                        thread.execute { if (meant == generation) startStored(saved) }
+                    }
                     feed(Input.Saved(output.id))
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
+                    storageFailed(failure.storageError())
                     feed(Input.SaveFailed(output.id))
                 }
             }
             is Output.Wipe -> {
                 bound?.let { account ->
-                    vault.remove(base, account, "slot0")
-                    vault.remove(base, account, "slot1")
+                    val result = keptEvents(base, account).run(EventStoreRequest.Clear)
+                    if (result is EventStoreResult.Failed) storageFailed(result.error)
                 }
             }
             is Output.Open -> open(output.account)
@@ -1811,46 +1690,53 @@ class Engine(
                     )
             }
             is Output.JoinCall, is Output.LeaveCall -> calls(output)
-            is Output.ReadChunk -> readChunk(output)
+            is Output.ReadChunk ->
+                feedBytes(
+                    buildJsonObject {
+                        put("type", "chunk_read")
+                        put("handle", output.handle)
+                        put("n", output.n)
+                    },
+                    ByteArray(0),
+                )
             is Output.PutChunk -> putChunk(base, output)
             is Output.GetChunk -> getChunk(base, output)
-            is Output.WriteChunk -> writeChunk(output)
-            is Output.SaveTransfer -> {
-                val saved =
-                    if (output.upload) {
-                        val batch = keptAttachments.batches.firstOrNull()?.takeIf { it.handle == output.handle }
-                        if (batch == null) {
-                            false
-                        } else {
-                            val updated = batch.copy(checkpoint = output.checkpoint, files = output.files)
-                            keepAttachments(keptAttachments.copy(batches = listOf(updated) + keptAttachments.batches.drop(1)))
-                        }
-                    } else {
-                        keepAttachments(
-                            keptAttachments.copy(
-                                downloads =
-                                    keptAttachments.downloads.map {
-                                        if (it.handle == output.handle) it.copy(checkpoint = output.checkpoint) else it
-                                    },
-                            ),
-                        )
-                    }
-                feed(Input.TransferSaved(output.id, output.upload, saved))
+            is Output.WriteChunk -> {
+                Core.chunk(client, output.chunk)
+                feed(Input.ChunkWritten(output.handle, output.n, false))
             }
+            is Output.SaveTransfer -> feed(Input.TransferSaved(output.id, output.upload, false))
             is Output.SaveRows -> saveRows(output)
             is Output.ReadRows -> readRows(output)
             is Output.ScanRows -> scanRows(output)
             is Output.Show -> {
-                val showing = rememberedCall(output.event)
+                val showing = publishedRow(rememberedCall(output.event))
                 ownProfile(showing)
                 when (val event = showing) {
                     is Event.SignedIn -> {
                         bound = event.account
-                        vault.setNote("last", event.account)
-                        if (archive == null) openArchive(base, event.account)
-                        loadAttachments(base, event.account)
+                        if (storedAccount == null && event.device != null) {
+                            finishingSignIn = event
+                            return
+                        }
+                        storedAccount?.let { saved ->
+                            if (saved.username != event.username) {
+                                val renamed = saved.copy(username = event.username)
+                                try {
+                                    vault.remember(renamed)
+                                    storedAccount = renamed
+                                    boundAccount(renamed)
+                                } catch (failure: Exception) {
+                                    storageFailed(failure.storageError())
+                                }
+                            }
+                        }
                     }
                     is Event.Chats -> {
+                        archive?.seen(event.chat_list)
+                        reportUnread()
+                    }
+                    is Event.ChatPreviews -> {
                         archive?.seen(event.chat_list)
                         reportUnread()
                     }
@@ -1899,12 +1785,32 @@ class Engine(
                     is Event.Token ->
                         bound?.let { account ->
                             val token = event.token
-                            if (token == null) {
-                                vault.remove(base, account, "token")
-                            } else {
-                                vault.put(base, account, "token", token.toByteArray())
+                            try {
+                                if (token == null) {
+                                    bootstrapToken = null
+                                } else if (storedAccount == null) {
+                                    bootstrapToken = token
+                                } else {
+                                    vault.put(base, account, "token", token.toByteArray())
+                                }
+                            } catch (failure: Exception) {
+                                storageFailed(failure.storageError())
                             }
                         }
+                    Event.NeedLogin ->
+                        if (storedAccount?.cleanup == false) {
+                            try {
+                                bound?.let { vault.remove(base, it, "token") }
+                            } catch (failure: Exception) {
+                                storageFailed(failure.storageError())
+                            }
+                        }
+                    Event.LoggedOut -> rememberDeviceEnd()
+                    is Event.Outbox -> publish(event)
+                    is Event.StorageFailed -> {
+                        storageFault = event.error
+                        accountError.value = event.error
+                    }
                     is Event.StickerImage -> if (!keepSticker(event)) return
                     is Event.Photo -> {
                         photosAsked.remove(event.photo)
@@ -1917,8 +1823,6 @@ class Engine(
                         if (!keep(photoFile(event.photo), opened)) return
                     }
                     is Event.StickerMissing -> stickersAsked.remove(event.sticker)
-                    is Event.Progress -> if (event.done >= event.total) doneReading(event.handle)
-                    is Event.TransferFailed -> doneReading(event.handle)
                     else -> Unit
                 }
                 attachmentEvent(showing)
@@ -1927,26 +1831,180 @@ class Engine(
         }
     }
 
-    private fun openArchive(
+    private fun storageFailed(error: StorageError) {
+        storageFault = error
+        accountError.value = error
+        show(Event.StorageFailed(error))
+    }
+
+    private fun publishedRow(event: Event): Event {
+        if (event !is Event.Outbox || event.chat == null || event.status.state != "succeeded") return event
+        val seq = event.status.seq ?: return event
+        return try {
+            event.copy(stored = archive?.message(event.chat, seq))
+        } catch (failure: Exception) {
+            storageFailed(failure.storageError())
+            event
+        }
+    }
+
+    private fun rememberDeviceEnd() {
+        val account = storedAccount?.copy(cleanup = true) ?: return
+        storedAccount = account
+        downloadedJobs.clear()
+        try {
+            vault.remember(account)
+            boundAccount(account)
+        } catch (failure: Exception) {
+            storageFailed(failure.storageError())
+        }
+    }
+
+    private fun finishInterruptedCleanup(account: SavedAccount) {
+        if (cleanupRunning) return
+        val store = fileStore ?: return
+        cleanupRunning = true
+        val meant = generation
+        files.execute {
+            val result = store.run(FileStoreRequest.Clear, null)
+            thread.execute finish@{
+                if (meant != generation) return@finish
+                cleanupRunning = false
+                if (result is FileStoreResult.Failed) {
+                    storageFailed(result.error)
+                    return@finish
+                }
+                try {
+                    closeArchive()
+                    for (name in listOf("archive.db-journal", "archive.db-wal", "archive.db-shm", "archive.db")) {
+                        vault.remove(account.address, account.account, name)
+                    }
+                    eraseAccountRecord(account)
+                    clearedAccount(account)
+                } catch (failure: Exception) {
+                    storageFailed(failure.storageError())
+                }
+            }
+        }
+    }
+
+    private fun eraseAccountRecord(account: SavedAccount) {
+        // The cleanup marker is in account, which stays until all the other data is gone.
+        for (name in listOf("token", "kv", "attachment-state", "account")) {
+            vault.remove(account.address, account.account, name)
+        }
+    }
+
+    private fun keptEvents(
         base: String,
         account: String,
-    ) {
-        archive?.close()
-        archive = null
+    ): EventStore {
+        eventStore?.let { return it }
         val dir = vault.accountDir(base, account)
-        dir.mkdirs()
-        archive =
+        ensureStoreDirectory(dir)
+        val database = File(dir, "archive.db")
+        val canOpen = !database.exists() || (database.canRead() && database.canWrite())
+        if (!dir.canRead() || !dir.canWrite() || !dir.canExecute() || !canOpen) {
+            throw StoreFailure(StorageError.PermissionDenied)
+        }
+        val opened = Archive.open(database)
+        val store =
             try {
-                Archive.open(File(dir, "archive.db"))
-            } catch (_: android.database.SQLException) {
-                null
+                EventStore(opened, vault)
+            } catch (failure: Exception) {
+                opened.close()
+                throw failure
             }
+        archive = opened
+        eventStore = store
+        return store
+    }
+
+    private fun storeEvents(output: Output.StoreEvents) {
+        val scope = storedAccount ?: return
+        val result =
+            try {
+                val stored = keptEvents(scope.address, scope.account).run(output.request)
+                if (stored is EventStoreResult.Cleared) eraseAccountRecord(scope)
+                stored
+            } catch (failure: Exception) {
+                EventStoreResult.Failed(failure.storageError())
+            }
+        if (result is EventStoreResult.Loaded || result is EventStoreResult.Committed || result is EventStoreResult.Cleared) {
+            storageFault = null
+            accountError.value = null
+        }
+        if (result is EventStoreResult.Committed && output.request is EventStoreRequest.Commit) {
+            output.request.transaction.archive?.let { archived(it.call_list) }
+            savedRules.value += output.request.transaction.rules_seen
+        }
+        if (result is EventStoreResult.Loaded) {
+            savedRules.value = result.rules_seen.toSet()
+        }
+        if (result is EventStoreResult.Cleared) {
+            savedRules.value = emptySet()
+            pendingUpdates.value = emptyMap()
+            unsaved.clear()
+            failedSubmissions.clear()
+            unsavedPhotos.clear()
+            keptAttachments = KeptAttachments()
+            attachmentVault = null
+            attachmentLocations.clear()
+            downloadedJobs.clear()
+            uploadProgress.clear()
+            requestedDownloads.clear()
+            showAttachments()
+        }
+        feed(Input.StoredEvent(output.id, result))
+        if (result is EventStoreResult.Loaded && storageFault == null) {
+            storageLoaded = true
+            loadAttachments(scope.address, scope.account)
+            feed(Input.Run(Command.InApp(inApp)))
+            waitingForStore?.let { command ->
+                waitingForStore = null
+                handle(command)
+            }
+            finishingSignIn?.let {
+                finishingSignIn = null
+                ownProfile(it)
+                show(it)
+            }
+        }
+        if (result is EventStoreResult.Cleared) clearedAccount(scope)
+    }
+
+    private fun storeFiles(output: Output.StoreFiles) {
+        val meant = generation
+        val store = fileStore ?: return
+        val request = output.request
+        val bytes = (request as? FileStoreRequest.Write)?.let { Core.chunk(client, it.chunk) }
+        files.execute {
+            if (request is FileStoreRequest.Read) {
+                try {
+                    val read = store.read(request)
+                    laterBytes(
+                        meant,
+                        buildJsonObject {
+                            put("type", "file_store_read")
+                            put("id", output.id)
+                        },
+                        read,
+                    )
+                } catch (failure: Exception) {
+                    later(meant) { Input.StoredFile(output.id, FileStoreResult.Failed(failure.storageError())) }
+                }
+            } else {
+                val result = store.run(request, bytes)
+                later(meant) { Input.StoredFile(output.id, result) }
+            }
+        }
     }
 
     private fun closeArchive() {
         openCallDetail = null
         archive?.close()
         archive = null
+        eventStore = null
         unread(Unread())
     }
 
@@ -1972,16 +2030,20 @@ class Engine(
             feed(Input.RowsSaveFailed(asked.id))
             return
         }
+        archived(asked.call_list)
+        feed(Input.RowsSaved(asked.id))
+    }
+
+    private fun archived(calls: List<CallRow>) {
         reportUnread()
-        for ((chat, seq) in asked.call_list.filter {
+        for ((chat, seq) in calls.filter {
             it.kind == 2 || it.kind == 4 || it.kind == 8 || it.kind == 10
         }.map { it.chat to it.call_seq }.distinct()) {
             val status = storedCall(chat, seq) ?: continue
             callEnded(chat, seq, status)
         }
-        feed(Input.RowsSaved(asked.id))
         openCallDetail?.let { (chat, seq) ->
-            if (asked.call_list.any { it.chat == chat && it.call_seq == seq }) openCallArchive(chat, seq)
+            if (calls.any { it.chat == chat && it.call_seq == seq }) openCallArchive(chat, seq)
         }
     }
 

@@ -4,11 +4,12 @@
 use std::future::Future;
 
 use keryx_core::protocol::{
-    AccountBrief, ActionKind, AgentItem, CallEvent, ChatDevice, ChatEvent, ChatFolders, ChatItem,
-    ChatOptions, ChatProfileItem, ChatRole, ChatType, ContentKind, DeviceItem, DraftItem,
-    FindableItem, FoundChat, InvitationItem, KeyPackageItem, Kind, KvChange, KvReply, MarkItem,
-    MessageFrame, ProfileKeyItem, ProfileReply, RequestItem, SessionItem, StickerItem, StickerPack,
-    SyncPosition, TimesItem, TopicItem, TopicWrite, WrapEntry,
+    AccountBrief, ActionKind, AgentBootstrap, AgentEndTarget, AgentItem, CallEvent, ChatDevice,
+    ChatEvent, ChatFolders, ChatItem, ChatOptions, ChatProfileItem, ChatRole, ChatType,
+    ContentKind, DeviceItem, DraftItem, FindableItem, FoundChat, InvitationItem, KeyPackageItem,
+    Kind, KvChange, KvReply, MarkItem, MessageFrame, ProfileKeyItem, ProfileReply, RequestItem,
+    SessionItem, StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicWrite,
+    WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 
@@ -123,6 +124,13 @@ pub struct NewAccount {
 pub struct NewAgent {
     pub id: Ulid,
     pub owner: Ulid,
+    pub keys: NewAccountKeys,
+    pub self_chat: Ulid,
+    pub bootstrap: AgentBootstrap,
+    pub device_public: Vec<u8>,
+    pub device_stamp: Vec<u8>,
+    pub package_list: Vec<(Ulid, Vec<u8>)>,
+    pub last_resort: Vec<u8>,
     pub username: String,
     pub display_name: String,
     pub admin: bool,
@@ -139,6 +147,7 @@ pub struct NewAgent {
 pub enum AgentCreated {
     Saved,
     UsernameTaken,
+    IdConflict,
     /// The owner already has `[limits] agents` running agents.
     TooMany,
 }
@@ -574,6 +583,8 @@ pub struct NewMessage {
     pub remove: Vec<Ulid>,
     /// A content message's topic, which must be live. `None` for General.
     pub topic: Option<Ulid>,
+    /// A signed delete's visibility topic. It is outside the signed header.
+    pub delete_topic: Option<Ulid>,
     /// A content message's thread.
     pub thread_seq: Option<u64>,
     /// Counted for slow mode: a content message in the main list or a topic.
@@ -650,8 +661,12 @@ pub trait Storage: Send + Sync + 'static {
         username: String,
     ) -> impl Future<Output = Result<Option<Account>>> + Send;
     fn account_by_id(&self, id: Ulid) -> impl Future<Output = Result<Option<Account>>> + Send;
-    /// The agent, its server role, its ticks, its token and its folder, in one step.
+    /// The agent, its token and permissions, and the device that receives before first login.
     fn create_agent(&self, agent: NewAgent) -> impl Future<Output = Result<AgentCreated>> + Send;
+    fn agent_bootstrap(
+        &self,
+        agent: Ulid,
+    ) -> impl Future<Output = Result<Option<AgentBootstrap>>> + Send;
     /// An owner's agents, disabled ones too.
     fn agents(&self, owner: Ulid) -> impl Future<Output = Result<Vec<AgentItem>>> + Send;
     fn change_agent(
@@ -662,14 +677,16 @@ pub trait Storage: Send + Sync + 'static {
     /// The id of an agent's live token, `None` once revoked.
     fn agent_jti(&self, agent: Ulid) -> impl Future<Output = Result<Option<[u8; 16]>>> + Send;
     /// Replaces an agent's token with `jti`, or removes it with `None`, and ends its sessions, in one
-    /// step. `disable` also marks it disabled. Answers the groups and channels it is in.
+    /// step. `disable` also marks it disabled. Answers the groups and channels it is in, or
+    /// None if the expected token or device changed.
     fn end_agent_token(
         &self,
         agent: Ulid,
         jti: Option<[u8; 16]>,
         disable: bool,
         now: i64,
-    ) -> impl Future<Output = Result<Vec<Ulid>>> + Send;
+        target: Option<AgentEndTarget>,
+    ) -> impl Future<Output = Result<Option<Vec<Ulid>>>> + Send;
     /// Partial usernames and display names. An empty term lists everyone.
     fn search_accounts(
         &self,
@@ -1094,6 +1111,21 @@ pub trait Storage: Send + Sync + 'static {
         from: SyncFrom,
         limit: u32,
     ) -> impl Future<Output = Result<SyncPage>> + Send;
+    /// A member's page of message rows in an inclusive sequence range within one chat.
+    fn message_range(
+        &self,
+        account: Ulid,
+        chat: Ulid,
+        first_seq: u64,
+        last_seq: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<(Vec<MessageFrame>, bool)>> + Send;
+    /// Live recipients for a topic, divided into accounts that see full rows and placeholders.
+    fn topic_message_recipients(
+        &self,
+        chat: Ulid,
+        topic: Ulid,
+    ) -> impl Future<Output = Result<(Vec<Ulid>, Vec<Ulid>)>> + Send;
     /// The server time for a message or call row: the clock, but never before the last one handed
     /// out, server-wide, so a clock that steps back cannot hide a row from a `sync`.
     fn saved_now(&self) -> i64;
@@ -1135,11 +1167,13 @@ pub trait Storage: Send + Sync + 'static {
         epoch: u64,
         key_list: Vec<(Ulid, Vec<u8>)>,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Deletes this device's waiting Welcomes and returns each with its chat.
-    fn take_welcomes(
+    /// This device's waiting Welcomes, each with its ID and chat.
+    fn welcomes(
         &self,
         device: Ulid,
-    ) -> impl Future<Output = Result<Vec<(Ulid, Vec<u8>)>>> + Send;
+    ) -> impl Future<Output = Result<Vec<(Ulid, Ulid, Vec<u8>)>>> + Send;
+    /// The authenticated device has saved its part of this Welcome.
+    fn receive_welcome(&self, device: Ulid, id: Ulid) -> impl Future<Output = Result<()>> + Send;
 
     /// Call rows, saved in one step.
     /// Whether a call still has an available recording and a retained archive message.

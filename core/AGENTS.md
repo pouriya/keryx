@@ -39,7 +39,7 @@ src/wrap.rs       Wrapping epoch keys to accounts and unwrapping them with the w
 src/file.rs       Files: sealing and opening chunks, a file's description in a message, BlurHash
 src/graph.rs      Graph message data, CSV validation and chart rendering
 src/call.rs       Calls, with no I/O: SFrame, the media frame layout, the state track, call events
-src/queue.rs      The client's outgoing priority queue, the same for every client
+src/queue.rs      Client queue records and priority ordering, the same for every client
 src/ulid.rs       Ulid, the primary key everywhere. The server uses this one too
 src/client.rs     A device's whole flow, the same for every client
 tests/            Integration tests. See tests/AGENTS.md
@@ -62,6 +62,14 @@ fonts/graph/      The graph renderer's two Noto families in regular and bold, an
   person and never derived from anything a person typed.**
 
 ## The client
+
+**Offline-ready agent creation, chosen by the author.** Every client calls core's `CreateAgent`
+command. Core makes the recovery words, account and device IDs, public account keys and device
+stamp, then generates the device's MLS packages with the existing 84-day lifetime. The bootstrap
+contains the exported device state encrypted under a separate key derived from the agent's words,
+bound to the account and device IDs. Its initial last-resort package covers an exhausted one-use
+pool until the agent enrolls. The server sees the ciphertext and public material. The platform
+still displays the token and words after success.
 
 **`src/client.rs` holds a device's whole flow, so web and Android share one implementation, chosen
 by the author.** That covers logging in with the device's signed challenge, starting a chat, joining
@@ -127,11 +135,10 @@ download, so every client can show it.
 Tagged file sends wait across chunk reads, checkpoints and retries. They report the message's
 sequence after the server accepts it, or report the transfer's failure.
 
-**The author chose encrypted, device-bound attachment checkpoints for Android.** Core seals transfer
-state with the account's profile key under the `keryx v1 attachment checkpoint` label, binding the
-account, device, transfer direction and platform handle. Android keeps the sealed checkpoint in its
-account vault. The platform acknowledges a checkpoint before core sends chunks or submits the
-message. For retained downloads it also acknowledges every committed local write before core advances.
+**The legacy retained-transfer commands use encrypted, device-bound checkpoints.** Core seals
+transfer state with the account's profile key under the `keryx v1 attachment checkpoint` label,
+binding the account, device, transfer direction and platform handle. Android now uses
+[the durable file queues](#durable-file-queues) for its attachment jobs.
 
 **Chunk bytes cross beside the JSON, chosen by the author.** On Android, `step` takes an optional
 `byte[]` for a chunk, and an output carrying one hands its bytes back the same way, so a 1 MiB chunk is
@@ -210,8 +217,9 @@ that row's edits with it. A device that is offline wipes it once the delete reac
 `Save`, so they reach JavaScript as a `Uint8Array` rather than an array of numbers. It was already in
 `Cargo.lock`, and JSON comes out the same.
 
-**History pages are gone, chosen by the author:** `sync` is the one read path, with pages of the
-server's `history_page` rows, and scrolling reads the platform's archive. See the root AGENTS.md.
+**History pages are gone, chosen by the author.** `sync` reads pages of the server's
+`history_page` rows, `message_range` repairs chat sequence gaps, and scrolling reads the
+platform's archive. See the root AGENTS.md.
 
 **The self chat is started like any other chat, chosen by the author:** the client claims its own
 account's key packages, which uses up one of this device's, and the next connect's top-up replaces
@@ -238,9 +246,142 @@ outlive the network's loss, as one through `adb reverse` does, and a platform th
 title on that loss would otherwise wait for a new connection that never comes. The `sync` brings the
 list that tells a platform the server answered, as after any connect, and anything the flap cost.
 
-**It sends `received` when the device holds the message, chosen by the author:** when a message frame
-arrives live, or a page holding it is fetched and opened. A higher last sequence id in the chat list
-does not count, so the second mark means the text really reached a device of that person.
+**It sends `received` after durable processing, chosen by the author.** The archive confirms that
+it saved the raw rows before core processes them. Core keeps the contiguous processed position in
+the existing snapshot shelf and sends it once the snapshot save succeeds. Rows waiting for their
+device or epoch key hold this position back. A chat list's latest sequence can signal a gap.
+
+### Durable event storage
+
+The author chose an opt-in `Client::with_storage` constructor bound to a hostname and account id.
+The platform owns one such worker at a time and sends `StartStorage` to open it. The legacy
+constructor serves platforms that still use the existing callbacks.
+
+- `Output::EventStore` carries a request id and a typed request for the worker's store. The platform
+  answers with `Input::EventStoreResult` for that id. A load brings both snapshot slots, the latest
+  submission order and the outstanding inbox. Reads and scans use the existing archive keys and
+  page order. An unreadable account pauses before connecting or draining its queue.
+- Transaction requests are serialized by core. A transaction can insert or advance inbox records,
+  apply archive effects and save a snapshot slot. The platform encrypts the slot and commits all
+  effects together. The platform returns a duplicate's existing sealed record without changing
+  other data. Core compares the opened data because separate encryptions have different nonces.
+  Temporary busy or I/O failures retry with backoff. Storage space and permission failures keep
+  the transaction paused for `RetryStorage`.
+- A raw message, sync or range page, archived call row or chat-history row is sealed by core under
+  the account's profile key, bound to its hostname, account, device and local ULID. The store
+  can index its chat, priority and submission order. Core resumes these records after a restart.
+  It applies ready key-change batches, exact local-send results and other updates in that order,
+  subject to the same-chat sequence checks and sync boundaries.
+- When rows are processed, their archive effects, the remaining inbox rows and the snapshot with the
+  contiguous receive position commit together. A partially processed batch retains only its remaining
+  rows in the inbox. Core waits for that transaction before reporting the receive position or
+  finishing archive sync. The restored chat list opens previews only through the durable receive
+  position, so a preview beyond a gap waits for repair after restart. Writes to the old archive
+  path still use `SaveRows` and `Saved`.
+
+- **Durable server frames, chosen by the author.** Store a whole WebSocket sync page before
+  applying its chat list, account updates or archive rows. After a restart or a socket change,
+  finish its archived rows and get current list and settings from a new sync. The old request
+  id cannot advance paging on the new socket. Welcome, profile keys, signed revocations and
+  live account and chat updates also go through the inbox. Presence, typing, ping replies and
+  interactive call replies retain their direct path.
+- **Write results, chosen by the author.** A WebSocket write result is durable before it is
+  applied to its live request. The outbox will add result correlation across process restarts
+  and handle REST write results when it stores the corresponding attempts.
+- **Revocations, chosen by the author.** The inbox keeps a verified statement until the ended
+  device is out of every affected local MLS group. Completion is saved with that state. An
+  invalid statement finishes after the account check with the signature error.
+- **Offline chat state, chosen by the author.** Live draft, profile, options, discoverability,
+  topic and mark updates also change an existing cached chat entry. It is shown after reopen.
+  A visibility change keeps a full scoped archive refresh pending until sync completes. The
+  refresh resumes after restart and the next sync refreshes chats without a saved entry.
+- **Permanent unreadable results, chosen by the author.** The transaction stores a typed
+  problem with the raw row at `(chat, seq)` and only then advances receipt across it. Missing
+  keys and device verification that can still be recovered hold receipt. Archive reads supply
+  the stored problem. Hidden and deleted replacements clear it. A later authorized sync that
+  opens a previously missing-key row also clears its problem. A delete produces a local
+  tombstone once core verifies it or matches its own exact attempt.
+
+### Durable outbox
+
+The author chose to build the signed, MLS, account and chat-management writes in one core
+checkpoint. A storage worker takes a submission with a caller-generated ULID and explicit
+dependencies and reports status using that id. Its transaction resolves waiting dependents when
+the parent succeeds, including the server sequence that a queued message points at. Successful
+actions leave a sealed local duplicate receipt. The account's outbox lists unresolved work.
+If an external action's first insert fails, core reports Unsaved and awaits an explicit retry
+with the same id, chosen by the author. Retrying storage resumes writes for existing jobs and
+core-generated MLS plans.
+
+Save the exact signed frame before sending. For a commit, save the pending MLS state in that
+transaction. An unknown MLS outcome holds key-dependent work only in its chat. Another verified
+commit for that next epoch proves it lost and lets core rebuild. A saved username intent asks for
+the current password at execution without persisting it. A new folder or topic starts with a
+local editor id. Ask for the server id when its job is ready and save the mapping. The creation
+action reports its allocated id on success and passes it to dependent writes for that chat,
+including those submitted after it completed. A new topic adds its allocated id to the current
+synced topic list. Cache the default settings for a topic added live so offline reopen keeps it
+visible. Prepare agent termination from the known device and token state and keep only the
+signed statement and target.
+For revoke or disable, the request carries the expected issue time and live device. The server
+checks both in its token write transaction.
+
+### Offline chat previews and confirmed rules saves
+
+The author chose a batched `read_previews` event-store request and a `previews` result.
+Read the archive for the saved chat list, verify and open the rows in core, and expose the
+result as `chat_previews` without replaying timeline events. Include saved edits and
+fall back after deletion or hiding. Follow existing preview eligibility and ordering rules
+for pins, calls, thread replies and acknowledgments. Return a stored permanent failure
+for the newest visible unreadable row at its original time.
+
+The rules step of a queued group or topic profile write can mark its place as read when
+the reply confirms this device's attempt or sync finds its saved signature. Matching rules
+text signed by another device can still resolve the profile write under the existing
+recovery rules. The read marker requires evidence of this device's attempt. Persist the
+marker in the same event-store transaction as outbox completion.
+
+### Durable file queues
+
+The author chose to keep each upload's stable file job id, key, digests and checkpoint in its
+sealed outbox action. Each download has its own sealed event-store record. Profile photos keep
+their dedicated durable management path.
+
+- Submit a chat attachment with `SendAttachments` through `Input::Submit`. Separate messages
+  from the same selection can share a batch id. Every member of an album shares one send action.
+  Start staging a small source once its intent is durable, even if the message depends on an
+  unresolved target. Wait for the dependency before uploading. `RetryFile` retries a paused file
+  job, and `DiscardUpload` drops a paused attachment send and fails dependent actions. Keep a
+  sealed discard receipt so resubmitting that action's id cannot send it later.
+- Record the original chunk digests of a retained large source during preparation, even when
+  offline or waiting on a dependency. Send a chunk only after its digest matches the bytes being
+  sealed. Query the server's count for existing uploads. Verify the source and use a fresh key
+  before recreating an expired upload. An unanswered signed send holds the exact attempt and all
+  file ids for sync recovery. A definitive refusal for missing or incomplete files lets core
+  check them again.
+- A tap or export names the original archive row and the server file id with `DownloadAttachment`.
+  Core asks the event store for that row and its edits, verifies and opens the current row, and
+  reuses an existing authorized job for that attachment. Repeated taps use its stable job id.
+  The platform writes authenticated bytes at the requested offset before acknowledging the
+  chunk. Core stores individual completed chunk numbers and publishes the cache file after
+  the platform confirms finalization.
+- `Output::FileStore` and `Input::FileStoreResult` correlate byte requests. Stage, write, finalize
+  and remove are idempotent. A read checks the expected source size and returns exact requested
+  bytes. The worker's per-account limits come from `with_storage_and_limits`; the existing
+  `with_storage` applies the agreed defaults. Platform input and output use job ids for file
+  progress, completion, retries and private cache lookups.
+- Persist access-loss cancellations with the affected archive and snapshot state. Clear pending
+  and completed private files on hidden placeholders, verified deletion, attachment removal,
+  or removal from the chat. File removal is retried from a durable cleanup list. End-of-device
+  clearing waits for byte operations to settle, clears private bytes and then clears the event
+  store.
+
+The file queue test checkpoint passed `make all`. Ten scripted integration tests cover staging
+before dependencies, a lost chunk and final send, expired upload rekeying, the 50 MiB cutoff and
+source verification, batch and album failures, the 10 MiB cutoff and download limits, restart with
+out-of-order chunks, full storage and repeated finalization, access loss and cache cleanup, signed
+edits and deletes, and device-end clearing. The tests use a scripted byte store. Android adapter
+and phone verification follow in their own checkpoints.
 
 ### Messaging flows and failures, chosen by the author
 
@@ -248,18 +389,21 @@ does not count, so the second mark means the text really reached a device of tha
 reconnect core sends one `sync` with `since`, the server time of the last row it saved, and the server
 answers from 1 second before it, in pages. **Core hands each page to the platform to save, and asks for
 the next only once the platform confirms**, and only then moves `since`, which lives in the snapshot.
-No `since` syncs everything from 0. Each chat still keeps the last sequence id it holds with nothing
-missing below it, and applies commits in order. A live frame that skips ahead starts a `sync` for that
-chat alone, and live frames arriving meanwhile are kept and handled after it, in order. The unread
-count is the content messages after this member's seen position in the archive.
+No `since` syncs everything from 0. Core holds saved messages above a gap until their predecessors
+are available. A live frame or the chat list can expose a gap. Core uses the chat's inclusive
+`message_range` request to fill it. The next range page waits for the previous page's archive save.
+Range pages leave the reconnect timestamp unchanged. The unread count is the content messages
+after this member's seen position in the archive.
 
 **Core and the archive talk through outputs, chosen by the author.** Core outputs `SaveRows {id,
 message_list, call_list}` for each sync page and each live row, and the platform writes them in one
-transaction, a removed row replacing its copy, then answers `RowsSaved {id}` or `RowsSaveFailed {id}`.
+transaction, then answers `RowsSaved {id}` or `RowsSaveFailed {id}`. The archive replaces rows with
+tombstones or hidden placeholders as appropriate. It can replace a hidden placeholder with an
+authorized row at the same sequence. A topic's access changing triggers a full sync of that chat.
 `OpenChat` and `LoadOlder` stay commands: core outputs `ReadRows {id, chat, before_seq, limit}`, the
 platform answers `RowsRead {id, message_list, call_list}`, and core opens them into the same `Message`
-and `PageLoaded` events, so screens do not change. **`since` moves with every row saved, sync pages
-and live rows alike, chosen by the author:** it is the last thing received. A live row from one chat
+and `PageLoaded` events, so screens do not change. **`since` moves with saved sync pages and live
+rows, chosen by the author.** A live row from one chat
 can arrive before an older one from another, and the 1 second step back covers that, unless the socket
 also drops in that gap. **The platform counts unread, by SQL, chosen by the author:** core hands it this
 account's device ids and each chat's seen position, and it counts content after that position, not

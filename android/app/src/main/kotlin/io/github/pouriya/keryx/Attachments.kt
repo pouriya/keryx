@@ -142,11 +142,11 @@ import java.util.zip.ZipOutputStream
 @Serializable
 internal data class AttachmentPlace(val chat: String, val topic: String?, val thread: Long?, val reply: Pointer?)
 
-internal data class StagedAttachment(val name: String, val spec: FileSpec?, val path: File?)
+internal data class StagedAttachment(val name: String, val spec: FileSpec?, val source: Uri, val action: String)
 
 internal data class UploadAttachment(
     val place: AttachmentPlace,
-    val handle: Long,
+    val handle: String,
     val name: String,
     val kind: Int,
     val done: Long,
@@ -155,9 +155,18 @@ internal data class UploadAttachment(
     val failure: String?,
     val duration: Long?,
     val waveform: List<Int>?,
+    val canRetry: Boolean,
+    val canSkip: Boolean,
 )
 
-internal data class DownloadAttachment(val done: Long, val total: Long, val failed: Boolean)
+internal data class DownloadAttachment(
+    val done: Long,
+    val total: Long,
+    val failed: Boolean,
+    val reason: String? = null,
+    // Counts match on the last chunk and after finalization. Publish availability to redraw the control.
+    val available: Boolean = false,
+)
 
 internal data class AttachmentTransfers(
     val uploads: List<UploadAttachment> = emptyList(),
@@ -417,7 +426,7 @@ internal fun AttachmentReview(
     var selected by remember { mutableStateOf<StagedAttachment?>(null) }
     var describing by remember { mutableStateOf(false) }
     val index =
-        items.indexOfFirst { picked -> selected?.path != null && picked.path == selected?.path }
+        items.indexOfFirst { picked -> picked.action == selected?.action }
             .takeIf { it >= 0 } ?: 0
     val active = items.getOrNull(index)
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -488,10 +497,10 @@ internal fun AttachmentReview(
                 contentAlignment = Alignment.Center,
             ) {
                 if (active != null) {
-                    MediaPicture(active.path, active.spec?.kind, null, active.name, Modifier.fillMaxSize(), ContentScale.Fit)
-                    if (active.path == null) Text(stringResource(R.string.attachment_unreadable), color = ink.text)
+                    MediaPicture(null, active.spec?.kind, null, active.name, Modifier.fillMaxSize(), ContentScale.Fit, uri = active.source)
+                    if (active.spec == null) Text(stringResource(R.string.attachment_unreadable), color = ink.text)
                     if (active.spec?.kind == 5) {
-                        videoDuration(active.path)?.let {
+                        videoDuration(active.source)?.let {
                             Text(
                                 attachmentClock(it),
                                 Modifier.align(Alignment.BottomStart).padding(12.dp)
@@ -527,8 +536,8 @@ internal fun AttachmentReview(
                         items.forEachIndexed { itemIndex, item ->
                             key(item.spec?.handle ?: -itemIndex.toLong() - 1) {
                                 val drag =
-                                    if (item.path != null && album && !describing) {
-                                        Modifier.pointerInput(item.path, rtl) {
+                                    if (item.spec != null && album && !describing) {
+                                        Modifier.pointerInput(item.action, rtl) {
                                             var distance = 0f
                                             val step = 67.dp.toPx()
                                             detectDragGesturesAfterLongPress(
@@ -541,7 +550,7 @@ internal fun AttachmentReview(
                                                 distance += if (rtl) -amount.x else amount.x
                                                 if (kotlin.math.abs(distance) >= step / 2f) {
                                                     val direction = if (distance > 0) 1 else -1
-                                                    val from = latestItems.indexOfFirst { it.path == item.path }
+                                                    val from = latestItems.indexOfFirst { it.action == item.action }
                                                     val to = from + direction
                                                     if (from >= 0 && to in latestItems.indices) move(from, to)
                                                     distance -= step * direction
@@ -552,7 +561,7 @@ internal fun AttachmentReview(
                                         Modifier
                                     }
                                 MediaThumb(
-                                    item.path,
+                                    null,
                                     item.spec?.kind,
                                     null,
                                     item.name,
@@ -560,6 +569,7 @@ internal fun AttachmentReview(
                                     attachmentNumber(itemIndex + 1),
                                     { if (!describing) selected = item },
                                     drag,
+                                    uri = item.source,
                                 )
                             }
                         }
@@ -749,6 +759,7 @@ private fun MediaThumb(
     badge: String?,
     tap: () -> Unit,
     modifier: Modifier = Modifier,
+    uri: Uri? = null,
 ) {
     val shape = RoundedCornerShape(10.dp)
     Box(
@@ -756,7 +767,7 @@ private fun MediaThumb(
             .border(2.dp, if (selected) attachmentBlue else Color.Transparent, shape)
             .then(modifier).semantics { this.selected = selected }.clickable(role = Role.Button, onClick = tap),
     ) {
-        MediaPicture(path, kind, blur, name, Modifier.matchParentSize(), ContentScale.Crop, target = 160)
+        MediaPicture(path, kind, blur, name, Modifier.matchParentSize(), ContentScale.Crop, target = 160, uri = uri)
         badge?.let {
             Text(
                 it,
@@ -797,7 +808,7 @@ private fun AttachmentField(
 internal fun AttachmentUploads(
     rows: List<UploadAttachment>,
     link: Link,
-    resolve: (Long, Boolean) -> Unit,
+    resolve: (String, Boolean) -> Unit,
 ) {
     if (rows.isEmpty()) return
     val dark = isDark()
@@ -819,7 +830,7 @@ internal fun AttachmentUploads(
                 ) {
                     val label =
                         when {
-                            row.failure != null -> stringResource(R.string.attachment_upload_failed)
+                            row.failure != null -> attachmentFailure(row.failure, R.string.attachment_upload_failed)
                             link != Link.Connected -> stringResource(R.string.attachment_waiting)
                             row.active -> stringResource(R.string.attachment_uploading)
                             else -> stringResource(R.string.attachment_pending)
@@ -860,13 +871,13 @@ internal fun AttachmentUploads(
                             )
                         }
                     }
-                    if (row.failure != null) {
+                    if (row.canRetry || row.canSkip) {
                         Row(
                             Modifier.align(Alignment.End).padding(end = 8.dp, bottom = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            UploadChoice(R.string.attachment_skip, false) { resolve(row.handle, false) }
-                            UploadChoice(R.string.attachment_retry, true) { resolve(row.handle, true) }
+                            if (row.canSkip) UploadChoice(R.string.attachment_skip, false) { resolve(row.handle, false) }
+                            if (row.canRetry) UploadChoice(R.string.attachment_retry, true) { resolve(row.handle, true) }
                         }
                     }
                 }
@@ -994,12 +1005,14 @@ internal data class AttachmentMedia(
 
 internal data class AttachmentAccess(
     val downloads: Map<String, DownloadAttachment>,
-    val ready: (FileInfo) -> File?,
+    private val readyFile: (FileInfo) -> File?,
     val fetch: (FileInfo) -> Unit,
     val open: (FileInfo) -> Unit,
     val view: (AttachmentMedia, Int) -> Unit,
     val player: AttachmentPlayer,
-)
+) {
+    fun ready(file: FileInfo): File? = if (downloads[file.id]?.available == true) readyFile(file) else null
+}
 
 @Composable
 internal fun AttachmentBubble(
@@ -1133,7 +1146,7 @@ internal fun AttachmentBubble(
     val detail =
         when {
             current && player.failed -> stringResource(R.string.attachment_play_failed)
-            ready == null && status?.failed == true -> stringResource(R.string.attachment_download_failed)
+            ready == null && status?.failed == true -> attachmentFailure(status.reason, R.string.attachment_download_failed)
             audio ->
                 listOfNotNull(
                     first.artist.takeUnless { current },
@@ -1336,23 +1349,25 @@ internal fun AttachmentProgress(
 }
 
 @Composable
-private fun videoDuration(path: File?): Long? {
-    var duration by remember(path) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(path) {
-        if (path != null) {
-            duration =
-                withContext(Dispatchers.IO) {
-                    val metadata = MediaMetadataRetriever()
-                    try {
-                        metadata.setDataSource(path.path)
-                        metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                    } catch (_: RuntimeException) {
-                        null
-                    } finally {
-                        metadata.release()
-                    }
+private fun videoDuration(path: File?): Long? = path?.let { videoDuration(Uri.fromFile(it)) }
+
+@Composable
+private fun videoDuration(uri: Uri): Long? {
+    val context = LocalContext.current
+    var duration by remember(uri) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(uri) {
+        duration =
+            withContext(Dispatchers.IO) {
+                val metadata = MediaMetadataRetriever()
+                try {
+                    if (uri.scheme == "file") metadata.setDataSource(uri.path) else metadata.setDataSource(context, uri)
+                    metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                } catch (_: RuntimeException) {
+                    null
+                } finally {
+                    metadata.release()
                 }
-        }
+            }
     }
     return duration
 }
@@ -1366,24 +1381,43 @@ private fun MediaPicture(
     modifier: Modifier,
     scale: ContentScale,
     target: Int = 2048,
+    uri: Uri? = null,
 ) {
-    var bitmap by remember(path, blur, kind, target) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(path, blur, kind, target) {
+    val context = LocalContext.current
+    var bitmap by remember(path, uri, blur, kind, target) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(path, uri, blur, kind, target) {
         bitmap =
             withContext(Dispatchers.IO) {
                 val picture =
-                    if (path == null) {
+                    if (path == null && uri == null) {
                         null
                     } else {
                         runCatching {
                             when (kind) {
                                 3 ->
-                                    ImageDecoder.decodeBitmap(ImageDecoder.createSource(path)) { decoder, info, _ ->
+                                    ImageDecoder.decodeBitmap(
+                                        if (path != null) {
+                                            ImageDecoder.createSource(path)
+                                        } else {
+                                            ImageDecoder.createSource(context.contentResolver, requireNotNull(uri))
+                                        },
+                                    ) { decoder, info, _ ->
                                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                                         val larger = maxOf(info.size.width, info.size.height)
                                         if (larger > target) decoder.setTargetSampleSize((larger + target - 1) / target)
                                     }
-                                5 -> android.media.ThumbnailUtils.createVideoThumbnail(path, android.util.Size(target, target), null)
+                                5 ->
+                                    if (path != null) {
+                                        android.media.ThumbnailUtils.createVideoThumbnail(path, android.util.Size(target, target), null)
+                                    } else {
+                                        val metadata = MediaMetadataRetriever()
+                                        try {
+                                            metadata.setDataSource(context, requireNotNull(uri))
+                                            metadata.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, target, target)
+                                        } finally {
+                                            metadata.release()
+                                        }
+                                    }
                                 else -> null
                             }
                         }.getOrNull()
@@ -2512,4 +2546,15 @@ private fun graphWorkbook(
         xml.endDocument()
         zip.closeEntry()
     }
+}
+
+@Composable
+private fun attachmentFailure(
+    code: String?,
+    fallback: Int,
+): String {
+    if (code == "outcome_unknown") return stringResource(R.string.queue_outcome_unknown)
+    val label = stringResource(fallback)
+    val error = StorageError.entries.firstOrNull { it.code() == code }
+    return if (error == null) label else "$label · ${stringResource(storageLabel(error))}"
 }

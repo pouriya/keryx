@@ -62,6 +62,8 @@ CREATE TABLE account (
     -- [Agents] when its owner disabled it. It stays for old signatures, and stops counting toward
     -- `[limits] agents`. NULL for people and running agents.
     disabled_at         INTEGER,
+    -- [Agents] Kept after revocation so replacing a token always changes its issue time.
+    token_last_at       INTEGER,
     -- [Admin] when the account was made.
     created_at          INTEGER NOT NULL
 ) WITHOUT ROWID, STRICT;
@@ -248,6 +250,17 @@ CREATE TABLE device (
 CREATE INDEX device_active ON device (account_id) WHERE terminated_at IS NULL;
 -- [Device list, Chat devices] an account's devices, ended ones too.
 CREATE INDEX device_account ON device (account_id);
+
+-- [Agent creation] Private device state sealed under the agent's words, with its public fallback.
+-- Both are retired when the agent has saved its initial state and proved this device.
+CREATE TABLE agent_bootstrap (
+    -- [Agent creation] the provisioned device that can receive before first startup.
+    device_id    BLOB PRIMARY KEY REFERENCES device (id),
+    -- [First startup] private device state the agent opens with its recovery words.
+    sealed       BLOB NOT NULL,
+    -- [First contact] the public package served when all one-use packages are gone.
+    last_resort  BLOB NOT NULL
+) WITHOUT ROWID, STRICT;
 
 -- [Device log] one row per session. A reconnect within the grace period extends a row.
 CREATE TABLE device_session (
@@ -669,6 +682,9 @@ CREATE TABLE message (
     epoch              INTEGER,
     -- [Topics] the topic a content message is in. NULL for General, and in every direct chat.
     topic_id           BLOB,
+    -- [Hidden topic sync, Sequence repair] the deleted target's topic, kept on the signed delete
+    -- after the target is wiped. Used only to decide who may see the delete row.
+    delete_topic_id    BLOB,
     -- [Threads] the seq of the main-list message whose thread this is in. Readable, so the server
     -- enforces a channel's rule, counts replies and syncs one thread.
     thread_seq         INTEGER,
@@ -705,6 +721,7 @@ CREATE TABLE message (
     CHECK ((kind IS NULL OR kind = 5) = (signature IS NULL)),
     CHECK ((kind IS NULL) = (body IS NULL)),
     CHECK (kind = 0 OR (topic_id IS NULL AND thread_seq IS NULL)),
+    CHECK (kind IS 2 OR delete_topic_id IS NULL),
     CHECK (kind IS NOT NULL OR (epoch IS NULL AND pointer_seq IS NULL AND expires_at IS NULL))
 ) STRICT;
 
@@ -1009,7 +1026,7 @@ CREATE TABLE mls_welcome (
     conversation_id  BLOB NOT NULL REFERENCES conversation (id) ON DELETE CASCADE,
     -- [First contact] the MLS Welcome.
     body             BLOB NOT NULL,
-    -- [First contact] clearing ones never picked up.
+    -- [First contact] when the Welcome was queued for the device.
     created_at       INTEGER NOT NULL
 ) STRICT;
 

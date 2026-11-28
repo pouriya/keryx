@@ -42,25 +42,32 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -76,6 +83,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : ComponentActivity() {
     private lateinit var vault: Vault
@@ -120,7 +128,7 @@ class MainActivity : ComponentActivity() {
     private var wordsBack: () -> Boolean = { false }
     private val chats = mutableStateListOf<ChatItem>()
     private val list = ChatRows()
-    private val folders = FolderState { engine.send(it) }
+    private val folders = FolderState({ engine.submit(it) }, { engine.localId() })
     private val people = mutableStateMapOf<String, AccountBrief>()
     private val me = mutableStateOf<String?>(null)
 
@@ -169,6 +177,21 @@ class MainActivity : ComponentActivity() {
     private val happened = mutableStateListOf<String>()
     private var lookingFor: String? = null
     private lateinit var engine: Engine
+    private lateinit var platform: Platform
+    private val workers = ConcurrentHashMap<Pair<String, String>, Engine>()
+    private val savedAccounts = mutableStateListOf<SavedAccount>()
+    private val cachedAccountEvents = HashMap<Engine, LinkedHashMap<String, Event>>()
+    private val pausedWorkers = HashSet<Engine>()
+    private val linkedWorkers = HashSet<Engine>()
+    private val accountScreen = mutableStateOf(0)
+    private val choosingAccount = mutableStateOf(false)
+    private val devicesOpen = mutableStateOf(false)
+    private val listedDevices = mutableStateOf<List<DeviceItem>?>(null)
+    private val endingDevice = mutableStateOf<DeviceItem?>(null)
+    private val queueOpen = mutableStateOf<Engine?>(null)
+    private val queuePassword = mutableStateOf<Pair<Engine, String>?>(null)
+    private val confirmLogout = mutableStateOf(false)
+    private val actionNotice = mutableStateOf<String?>(null)
     private lateinit var profiles: Profiles
     private lateinit var agentAccounts: AgentAccounts
 
@@ -209,9 +232,9 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     val back = !netUp
                     netUp = true
+                    if (back) activeWorkers().forEach { it.send(Command.NetworkBack) }
                     if (back && place.value == Place.Chats && linkState.value == Link.Waiting) {
                         linkState.value = Link.Connecting
-                        engine.send(Command.NetworkBack)
                         probe()
                     }
                 }
@@ -235,7 +258,6 @@ class MainActivity : ComponentActivity() {
     /** The chat a call was just started in, then its message's local id, until it has a seq. */
     private var starting: String? = null
     private var startingLocal: Long? = null
-    private val sendingAttachments = HashMap<Long, Event.Pending>()
     private val callPreview = mutableStateOf<CallPreview?>(null)
     private val callDetail = mutableStateOf<Pair<String, Long>?>(null)
     private val callArchive = mutableStateOf<List<ShownCallEvent>?>(null)
@@ -244,10 +266,7 @@ class MainActivity : ComponentActivity() {
     private var outgoingCall: String? = null
     private var granted: (() -> Unit)? = null
 
-    /** Each file asked for by its id, its download's handle, and each handle's progress as shown. */
-    private val fetching = mutableStateMapOf<String, Long>()
-    private val transfers = mutableStateMapOf<Long, String>()
-    private val opening = HashMap<Long, String>()
+    private val opening = HashMap<String, FileInfo>()
 
     /** The chat and caption the picker was opened for. */
     private var picking: Pair<String, String>? = null
@@ -313,33 +332,8 @@ class MainActivity : ComponentActivity() {
             server.value = it
             address.value = it
         }
-        val platform = Platform(platform = 1, os = "android", os_version = Build.VERSION.RELEASE)
-        engine =
-            Engine(
-                applicationContext,
-                vault,
-                platform,
-                { event -> runOnUiThread { apply(event) } },
-                { output -> runOnUiThread { call(output) } },
-                { counts ->
-                    runOnUiThread {
-                        groups.unread = counts
-                        unreadCounts.clear()
-                        for ((chat, count) in counts.chats) {
-                            if (count > 0) unreadCounts[chat] = count
-                        }
-                    }
-                },
-                { chat, seq, status ->
-                    runOnUiThread {
-                        updateCallOutcome(chat, seq, status.outcome, status)
-                    }
-                },
-                { runOnUiThread { blink() } },
-            )
-        profiles = Profiles(engine, people)
-        agentAccounts = AgentAccounts(engine)
-        groupHost = GroupHost(groups, engine) { me.value }
+        platform = Platform(platform = 1, os = "android", os_version = Build.VERSION.RELEASE)
+        selectEngine(newEngine())
         groupLabel = { chat -> groups.name(chat) }
         netUp = connectivity.activeNetwork != null
         runCatching {
@@ -378,44 +372,46 @@ class MainActivity : ComponentActivity() {
                 LocalTrying provides trying.value,
             ) {
                 MaterialTheme(colorScheme = if (isDark()) darkColorScheme() else lightColorScheme()) {
-                    CompositionLocalProvider(LocalProfiles provides profiles, LocalGroups provides groupHost) {
-                        Box(Modifier.fillMaxSize()) {
-                            val detail = callDetail.value?.takeIf { it.first == talk.chat }
-                            val bubble =
-                                detail?.let { talk.bySeq(it.second) }
-                                    ?.takeIf { joined == null && callPreview.value == null }
-                            Box(
-                                Modifier.fillMaxSize().then(
-                                    if (bubble == null) Modifier else Modifier.clearAndSetSemantics {},
-                                ),
-                            ) { Screen(joined) }
-                            if (joined == null && callPreview.value == null) {
-                                if (detail != null && bubble != null) {
-                                    val (chat, seq) = detail
-                                    val (peer, name) = callPeer(chat)
-                                    CallDetailScreen(
-                                        bubble = bubble,
-                                        peer = peer,
-                                        name = name,
-                                        events = callArchive.value,
-                                        autoPlay = playCallOnOpen,
-                                        loadRecording = { engine.replay(chat, seq) },
-                                        removeRecording = { engine.removeRecording(chat, seq) },
-                                        onBack = ::closeCallDetail,
-                                    )
-                                }
-                                ringing.value?.let { call ->
-                                    val (peer, name) = callPeer(call.chat, call.account)
-                                    IncomingCall(
-                                        peer = peer,
-                                        name = name,
-                                        recordingRequested = call.call?.record == true,
-                                        onAnswer = { answer(call) },
-                                        onDecline = {
-                                            ringing.value = null
-                                            engine.send(Command.DeclineCall(call.chat, call.seq))
-                                        },
-                                    )
+                    key(accountScreen.value) {
+                        CompositionLocalProvider(LocalProfiles provides profiles, LocalGroups provides groupHost) {
+                            Box(Modifier.fillMaxSize()) {
+                                val detail = callDetail.value?.takeIf { it.first == talk.chat }
+                                val bubble =
+                                    detail?.let { talk.bySeq(it.second) }
+                                        ?.takeIf { joined == null && callPreview.value == null }
+                                Box(
+                                    Modifier.fillMaxSize().then(
+                                        if (bubble == null) Modifier else Modifier.clearAndSetSemantics {},
+                                    ),
+                                ) { Screen(joined) }
+                                if (joined == null && callPreview.value == null) {
+                                    if (detail != null && bubble != null) {
+                                        val (chat, seq) = detail
+                                        val (peer, name) = callPeer(chat)
+                                        CallDetailScreen(
+                                            bubble = bubble,
+                                            peer = peer,
+                                            name = name,
+                                            events = callArchive.value,
+                                            autoPlay = playCallOnOpen,
+                                            loadRecording = { engine.replay(chat, seq) },
+                                            removeRecording = { engine.removeRecording(chat, seq) },
+                                            onBack = ::closeCallDetail,
+                                        )
+                                    }
+                                    ringing.value?.let { call ->
+                                        val (peer, name) = callPeer(call.chat, call.account)
+                                        IncomingCall(
+                                            peer = peer,
+                                            name = name,
+                                            recordingRequested = call.call?.record == true,
+                                            onAnswer = { answer(call) },
+                                            onDecline = {
+                                                ringing.value = null
+                                                engine.send(Command.DeclineCall(call.chat, call.seq))
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -473,36 +469,44 @@ class MainActivity : ComponentActivity() {
             when (place.value) {
                 Place.Welcome -> Welcome(language.value, ::chooseLanguage) { place.value = Place.Setup }
                 Place.Setup ->
-                    Setup(
-                        link = linkStage.value,
-                        signingUp = signingUp.value,
-                        address = address.value,
-                        onAddress = ::onAddress,
-                        onAddressBlur = { ensureServer(After.None) },
-                        username = username.value,
-                        onUsername = ::onUsername,
-                        password = password.value,
-                        onPassword = ::onPassword,
-                        setupLink = setupPaste.value,
-                        onSetupLink = ::onSetupPaste,
-                        onSetupLinkBlur = { prepareLink(false) },
-                        checking = checking.value,
-                        reached = reached.value,
-                        addressError = addressError.value?.let { getString(it) },
-                        linkError = linkError.value?.let { getString(it) },
-                        formError = formError.value,
-                        showCaptcha = captchaOn.value,
-                        captchaImage = captchaImage.value,
-                        captchaAnswer = captchaAnswer.value,
-                        onCaptcha = ::onCaptcha,
-                        onRefreshCaptcha = ::refreshCaptcha,
-                        gap = gapField.value,
-                        focusNonce = focusNonce.value,
-                        busy = busy.value,
-                        onPrimary = ::onPrimary,
-                        onQuiet = ::onQuiet,
-                        onLink = ::openLink,
-                    )
+                    Box(Modifier.fillMaxSize()) {
+                        Setup(
+                            link = linkStage.value,
+                            signingUp = signingUp.value,
+                            address = address.value,
+                            onAddress = ::onAddress,
+                            onAddressBlur = { ensureServer(After.None) },
+                            username = username.value,
+                            onUsername = ::onUsername,
+                            password = password.value,
+                            onPassword = ::onPassword,
+                            setupLink = setupPaste.value,
+                            onSetupLink = ::onSetupPaste,
+                            onSetupLinkBlur = { prepareLink(false) },
+                            checking = checking.value,
+                            reached = reached.value,
+                            addressError = addressError.value?.let { getString(it) },
+                            linkError = linkError.value?.let { getString(it) },
+                            formError = formError.value,
+                            showCaptcha = captchaOn.value,
+                            captchaImage = captchaImage.value,
+                            captchaAnswer = captchaAnswer.value,
+                            onCaptcha = ::onCaptcha,
+                            onRefreshCaptcha = ::refreshCaptcha,
+                            gap = gapField.value,
+                            focusNonce = focusNonce.value,
+                            busy = busy.value,
+                            onPrimary = ::onPrimary,
+                            onQuiet = ::onQuiet,
+                            onLink = ::openLink,
+                        )
+                        if (savedAccounts.isNotEmpty()) {
+                            TextButton(
+                                { choosingAccount.value = true },
+                                Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars),
+                            ) { Text(stringResource(R.string.queue_switch_account)) }
+                        }
+                    }
                 Place.Words ->
                     Words(
                         server = normalized(address.value),
@@ -584,7 +588,234 @@ class MainActivity : ComponentActivity() {
                 Place.Test -> Surface(Modifier.fillMaxSize()) { Bare() }
             }
         }
+        if (joined == null) QueueDialogs()
     }
+
+    @Composable
+    private fun QueueDialogs() {
+        DeviceDialogs()
+        if (choosingAccount.value) {
+            AlertDialog(
+                onDismissRequest = { choosingAccount.value = false },
+                title = { Text(stringResource(R.string.queue_accounts)) },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        for (account in savedAccounts) {
+                            val worker = workers[account.key] ?: continue
+                            val actions by worker.pendingActions.collectAsState()
+                            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                TextButton({
+                                    choosingAccount.value = false
+                                    openAccount(account)
+                                }) { Text("@${account.username} · ${account.address}") }
+                                TextButton({
+                                    choosingAccount.value = false
+                                    queueOpen.value = worker
+                                }) { Text(stringResource(R.string.queue_actions_count, actions.size)) }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton({
+                        choosingAccount.value = false
+                        addAccount()
+                    }) { Text(stringResource(R.string.queue_add_account)) }
+                },
+                dismissButton = {
+                    TextButton({ choosingAccount.value = false }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+        val queue = queueOpen.value
+        if (queue != null && queuePassword.value == null) {
+            val actions by queue.pendingActions.collectAsState()
+            val error by queue.storageError.collectAsState()
+            AlertDialog(
+                onDismissRequest = { queueOpen.value = null },
+                title = { Text(stringResource(R.string.queue_actions)) },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (error != null) {
+                            Text(stringResource(storageLabel(requireNotNull(error))))
+                            TextButton(queue::retryStorage) { Text(stringResource(R.string.queue_retry)) }
+                        }
+                        if (actions.isEmpty() && error == null) Text(stringResource(R.string.queue_empty))
+                        for (action in actions.values) {
+                            val command = (action.command?.get("type") as? JsonPrimitive)?.contentOrNull
+                            val chat = action.chat?.let { id -> list.rows.firstOrNull { it.id == id } }
+                            if (chat != null && queue === engine) Text(label(chat, people, getString(R.string.saved_messages)))
+                            val name = command?.replace('_', ' ')?.replaceFirstChar { it.titlecase(Locale.ROOT) }
+                            Text(listOfNotNull(name, statusLine(action)).joinToString(" · "))
+                            when (action.status.state) {
+                                "needs_password" ->
+                                    TextButton({ queuePassword.value = queue to action.id }) {
+                                        Text(stringResource(R.string.queue_enter_password))
+                                    }
+                                "unsaved" ->
+                                    TextButton({ queue.retryUnsaved(action.id) }) {
+                                        Text(stringResource(R.string.queue_retry))
+                                    }
+                                "attachment_paused" ->
+                                    Row {
+                                        TextButton({ queue.retryFile(action.id) }) { Text(stringResource(R.string.queue_retry)) }
+                                        TextButton({ queue.discardUpload(action.id) }) { Text(stringResource(R.string.queue_discard)) }
+                                    }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton({ queueOpen.value = null }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+        val requested = queuePassword.value
+        if (requested != null) {
+            var entered by remember(requested) { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { queuePassword.value = null },
+                title = { Text(stringResource(R.string.queue_username_password)) },
+                text = {
+                    OutlinedTextField(
+                        value = entered,
+                        onValueChange = { entered = it },
+                        label = { Text(stringResource(R.string.password)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        visualTransformation = PasswordVisualTransformation(),
+                    )
+                },
+                confirmButton = {
+                    TextButton({
+                        requested.first.sendPassword(requested.second, entered)
+                        entered = ""
+                        queuePassword.value = null
+                    }, enabled = entered.isNotEmpty()) { Text(stringResource(R.string.queue_continue)) }
+                },
+                dismissButton = {
+                    TextButton({ queuePassword.value = null }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+        if (confirmLogout.value) {
+            AlertDialog(
+                onDismissRequest = { confirmLogout.value = false },
+                title = { Text(stringResource(R.string.log_out)) },
+                text = { Text(stringResource(R.string.queue_logout_pending)) },
+                confirmButton = {
+                    TextButton(::finishLogout) { Text(stringResource(R.string.log_out)) }
+                },
+                dismissButton = {
+                    TextButton({ confirmLogout.value = false }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+        val notice = actionNotice.value
+        if (notice != null) {
+            AlertDialog(
+                onDismissRequest = { actionNotice.value = null },
+                text = { Text(notice) },
+                confirmButton = {
+                    TextButton({ actionNotice.value = null }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+    }
+
+    @Composable
+    private fun DeviceDialogs() {
+        val target = endingDevice.value
+        if (target != null) {
+            var recovery by remember(target.id) { mutableStateOf("") }
+            var ending by remember(target.id) { mutableStateOf(false) }
+            var refusal by remember(target.id) { mutableStateOf<String?>(null) }
+            val dismiss = { if (!ending) endingDevice.value = null }
+            AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text(stringResource(R.string.device_end)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(deviceName(target))
+                        OutlinedTextField(
+                            recovery,
+                            { recovery = it },
+                            label = { Text(stringResource(R.string.agent_words)) },
+                            enabled = !ending,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                        if (ending) Text(stringResource(R.string.queue_queued))
+                        refusal?.let { Text(it) }
+                    }
+                },
+                confirmButton = {
+                    TextButton({
+                        ending = true
+                        refusal = null
+                        engine.submit(Command.Terminate(target.id, recovery.trim()), finished = { result ->
+                            ending = false
+                            if (result.status.state == "succeeded") {
+                                recovery = ""
+                                endingDevice.value = null
+                                engine.send(Command.Devices)
+                            } else {
+                                refusal = statusLine(result)
+                            }
+                        })
+                    }, enabled = !ending && recovery.isNotBlank()) { Text(stringResource(R.string.device_end)) }
+                },
+                dismissButton = {
+                    TextButton(dismiss, enabled = !ending) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        } else if (devicesOpen.value) {
+            AlertDialog(
+                onDismissRequest = { devicesOpen.value = false },
+                title = { Text(stringResource(R.string.devices)) },
+                text = {
+                    val devices = listedDevices.value
+                    val self = engine.savedAccount?.device
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        if (devices == null) Text(stringResource(R.string.device_waiting))
+                        for (device in devices.orEmpty()) {
+                            val here = device.id == self
+                            val suffix =
+                                when {
+                                    here -> stringResource(R.string.device_here)
+                                    device.terminated_at != null -> stringResource(R.string.device_ended)
+                                    else -> null
+                                }
+                            Text(listOfNotNull(deviceName(device), suffix).joinToString(" · "), Modifier.padding(top = 8.dp))
+                            if (!here && device.terminated_at == null) {
+                                TextButton({ endingDevice.value = device }) { Text(stringResource(R.string.device_end)) }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton({ devicesOpen.value = false }) { Text(stringResource(R.string.queue_close)) }
+                },
+            )
+        }
+    }
+
+    private fun deviceName(device: DeviceItem): String =
+        listOfNotNull(device.os ?: device.web_platform, device.os_version ?: device.web_platform_version)
+            .joinToString(" ").ifBlank { device.id }
+
+    private fun statusLine(action: Event.Outbox): String =
+        when (action.status.state) {
+            "queued" -> getString(R.string.queue_queued)
+            "attempting" -> getString(R.string.queue_sending)
+            "retrying" -> getString(R.string.queue_retrying)
+            "needs_password" -> getString(R.string.queue_enter_password)
+            "outcome_unknown" -> getString(R.string.queue_outcome_unknown)
+            else ->
+                action.status.error?.let { getString(storageLabel(it)) }
+                    ?: action.failureCode()?.let { accountMessage(it, getString(R.string.queue_failed, it)) }
+                    ?: getString(R.string.queue_queued)
+        }
 
     @Composable
     private fun PersonProfile(
@@ -596,10 +827,15 @@ class MainActivity : ComponentActivity() {
             mine = account == me.value,
             brief = people[account],
             onBack = onBack,
-            onDevices = {},
+            onDevices = {
+                devicesOpen.value = true
+                engine.send(Command.Devices)
+            },
             onAgents = { agentsOpen.value = true },
             onOwner = { if (it != account) ownerProfileOf.value = it },
             onLogOut = ::logOut,
+            onAccounts = { choosingAccount.value = true },
+            onQueue = { queueOpen.value = engine },
             theme = (settings["theme"] as? JsonPrimitive)?.contentOrNull ?: "system",
             onTheme = { setSetting("theme", JsonPrimitive(it)) },
             language = language.value,
@@ -737,7 +973,7 @@ class MainActivity : ComponentActivity() {
         if (code == language.value) {
             return
         }
-        vault.setNote("lang", code)
+        saveScreenState { vault.setNote("lang", code) }
         localize(code)
     }
 
@@ -748,10 +984,14 @@ class MainActivity : ComponentActivity() {
         return if (host.isNullOrEmpty()) address else host
     }
 
-    /** A notice as the self chat's preview and as a line in it: "New device: Android 15", or bare until the name is known. */
+    private fun noticePreview(device: String): String {
+        val name = deviceNames[device] ?: return getString(R.string.notice_new_device_bare)
+        return getString(R.string.notice_new_device, name)
+    }
+
+    /** A notice as the self chat's preview and as a line in it. */
     private fun showNotice(event: Event.Notice) {
-        val name = deviceNames[event.device]
-        val text = if (name == null) getString(R.string.notice_new_device_bare) else getString(R.string.notice_new_device, name)
+        val text = noticePreview(event.device)
         list.notice(event, text)
         talk.notice(event, text)
     }
@@ -786,14 +1026,229 @@ class MainActivity : ComponentActivity() {
      * stays, and a rejected session still falls back to Log in.
      */
     private fun openSaved() {
-        val base = vault.note("server") ?: return
-        val last = vault.note("last") ?: return
-        if (last !in vault.accounts(base) || vault.get(base, last, "token") == null) return
-        loadSettings(base, last)
-        place.value = Place.Chats
-        linkState.value = if (netUp) Link.Connecting else Link.Waiting
-        engine.openLast(base)
-        if (linkState.value == Link.Connecting) probe()
+        val saved = vault.signedIn()
+        if (saved.isEmpty()) return
+        val host = vault.note("server")?.let { runCatching { serverHostname(it) }.getOrNull() }
+        val last = vault.note("last")
+        savedAccounts.addAll(saved)
+        for (account in saved) {
+            val worker = newEngine()
+            workers[account.key] = worker
+            worker.openSaved(account)
+        }
+        val active = saved.filterNot(SavedAccount::cleanup)
+        val selected = active.firstOrNull { it.hostname == host && it.account == last } ?: active.firstOrNull()
+        if (selected != null) openAccount(selected) else place.value = Place.Setup
+    }
+
+    private fun activeWorkers(): List<Engine> = (workers.values + engine).distinct()
+
+    private fun newEngine(): Engine {
+        lateinit var worker: Engine
+        worker =
+            Engine(
+                applicationContext,
+                vault,
+                platform,
+                { event -> runOnUiThread { if (!isDestroyed) workerEvent(worker, event) } },
+                { output -> runOnUiThread { if (worker === engine) call(output) } },
+                { counts ->
+                    runOnUiThread {
+                        if (worker === engine) {
+                            groups.unread = counts
+                            unreadCounts.clear()
+                            for ((chat, count) in counts.chats) {
+                                if (count > 0) unreadCounts[chat] = count
+                            }
+                        }
+                    }
+                },
+                { chat, seq, status ->
+                    runOnUiThread {
+                        if (worker === engine) updateCallOutcome(chat, seq, status.outcome, status)
+                    }
+                },
+                { runOnUiThread { if (worker === engine) blink() } },
+                { account ->
+                    workers.putIfAbsent(account.key, worker)
+                    runOnUiThread {
+                        val existing = savedAccounts.indexOfFirst { it.key == account.key }
+                        if (existing < 0) savedAccounts.add(account) else savedAccounts[existing] = account
+                        if (worker === engine && !account.cleanup) rememberSelection(account)
+                    }
+                },
+                { base, id, command ->
+                    val existing = workers[serverHostname(base) to id]
+                    if (existing != null && existing !== worker) {
+                        runOnUiThread {
+                            selectEngine(existing)
+                            existing.send(command)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+                { account ->
+                    runOnUiThread {
+                        workers.remove(account.key, worker)
+                        savedAccounts.removeAll { it.key == account.key }
+                        pausedWorkers.remove(worker)
+                        cachedAccountEvents.remove(worker)
+                        if (queueOpen.value === worker) queueOpen.value = null
+                        linkedWorkers.remove(worker)
+                        if (worker === engine) addAccount() else worker.close()
+                    }
+                },
+            )
+        return worker
+    }
+
+    private fun selectEngine(next: Engine) {
+        if (::engine.isInitialized) {
+            val prior = engine
+            if (prior === next) return
+            if (prior !in workers.values) prior.close()
+            session.value?.close()
+            session.value = null
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            ringing.value = null
+            callPreview.value = null
+            callDetail.value = null
+            callArchive.value = null
+            profileOf.value = null
+            ownerProfileOf.value = null
+            agentsOpen.value = false
+            groupOpen.value = null
+            newMenu.value = false
+            creatingType.value = null
+            invitationOpen.value = null
+            foundOpen.value = null
+            threadOpen.value = null
+            topicsSheet.value = false
+            topicPage.value = null
+            newTopic.value = null
+            rulesSeen.clear()
+            chats.clear()
+            list.clear()
+            folders.clear()
+            groups.clear()
+            people.clear()
+            messages.clear()
+            notices.clear()
+            deviceNames.clear()
+            unreadCounts.clear()
+            devicesOpen.value = false
+            listedDevices.value = null
+            endingDevice.value = null
+            opening.clear()
+            picking = null
+            starting = null
+            startingLocal = null
+            outgoingCall = null
+            messageSearch.start("")
+            talk.reset()
+            me.value = null
+            settings.clear()
+            queuePassword.value = null
+            actionNotice.value = null
+        }
+        engine = next
+        profiles = Profiles(next, people)
+        agentAccounts = AgentAccounts(next)
+        groupHost = GroupHost(groups, next) { me.value }
+        accountScreen.value += 1
+        engine.inApp(foreground.value)
+    }
+
+    private fun openAccount(account: SavedAccount) {
+        val worker = workers[account.key] ?: return
+        if ((worker.savedAccount ?: account).cleanup) {
+            queueOpen.value = worker
+            return
+        }
+        selectEngine(worker)
+        rememberSelection(account)
+        server.value = account.address
+        address.value = account.address
+        me.value = account.account
+        loadSettings(account.address, account.account)
+        linkState.value =
+            if (!netUp) {
+                Link.Waiting
+            } else if (worker in linkedWorkers) {
+                Link.Updating
+            } else {
+                Link.Connecting
+            }
+        cachedAccountEvents[worker]?.values?.toList()?.forEach(::apply)
+        if (worker in pausedWorkers) {
+            leaveForLogin()
+        } else {
+            place.value = Place.Chats
+            worker.send(Command.ChatList)
+            worker.refreshUnread()
+            if (netUp) probe()
+            worker.pendingActions.value.values.firstOrNull { it.status.state == "needs_password" }?.let {
+                queuePassword.value = worker to it.id
+            }
+        }
+    }
+
+    private fun rememberSelection(account: SavedAccount) {
+        saveScreenState {
+            vault.setNote("server", account.address)
+            vault.setNote("last", account.account)
+        }
+    }
+
+    private fun saveScreenState(save: () -> Unit) {
+        try {
+            save()
+        } catch (failure: Exception) {
+            actionNotice.value = getString(storageLabel(failure.storageError()))
+        }
+    }
+
+    private fun workerEvent(
+        worker: Engine,
+        event: Event,
+    ) {
+        when (event) {
+            Event.Online -> linkedWorkers.add(worker)
+            Event.Offline, Event.LoggedOut, Event.NeedLogin -> linkedWorkers.remove(worker)
+            else -> Unit
+        }
+        val cacheKey =
+            when (event) {
+                is Event.SignedIn -> {
+                    pausedWorkers.remove(worker)
+                    "signed_in"
+                }
+                Event.NeedLogin -> {
+                    pausedWorkers.add(worker)
+                    null
+                }
+                is Event.Account -> "account/${event.account.id}"
+                is Event.Chats, is Event.ChatPreviews -> "chats"
+                is Event.ChatProfile -> "chat_profile/${event.chat}"
+                is Event.Folders -> "folders"
+                is Event.Kv -> "kv"
+                is Event.OwnDevices -> "devices"
+                is Event.DeviceList -> "device_list"
+                else -> null
+            }
+        if (cacheKey != null && worker.savedAccount != null) {
+            cachedAccountEvents.getOrPut(worker, ::LinkedHashMap)[cacheKey] = event
+        }
+        if (worker === engine) apply(event)
+    }
+
+    private fun addAccount() {
+        selectEngine(newEngine())
+        leaveForLogin()
+        checkedAddress = null
+        reached.value = false
     }
 
     /**
@@ -805,7 +1260,13 @@ class MainActivity : ComponentActivity() {
         account: String?,
     ) {
         settings.clear()
-        val kept = account?.let { vault.get(base, it, "kv") } ?: return
+        val kept =
+            try {
+                account?.let { vault.get(base, it, "kv") }
+            } catch (failure: Exception) {
+                actionNotice.value = getString(storageLabel(failure.storageError()))
+                null
+            } ?: return
         val list =
             try {
                 wire.decodeFromString(ListSerializer(Setting.serializer()), kept.toString(Charsets.UTF_8))
@@ -819,7 +1280,12 @@ class MainActivity : ComponentActivity() {
     private fun settingsChanged(list: List<Setting>) {
         settings.clear()
         for (setting in list) settings[setting.key] = setting.value
-        me.value?.let { vault.put(server.value, it, "kv", wire.encodeToString(ListSerializer(Setting.serializer()), list).toByteArray()) }
+        saveScreenState {
+            me.value?.let { account ->
+                val encoded = wire.encodeToString(ListSerializer(Setting.serializer()), list)
+                vault.put(server.value, account, "kv", encoded.toByteArray())
+            }
+        }
         val code = (settings["lang"] as? JsonPrimitive)?.contentOrNull?.takeIf { it == "en" || it == "fa" } ?: return
         if (code == language.value) {
             pendingLanguage = null
@@ -840,7 +1306,7 @@ class MainActivity : ComponentActivity() {
     /** Kept as the plain note the next start reads, and the activity is built again so the screen mirrors. */
     private fun switchLanguage(code: String) {
         pendingLanguage = null
-        vault.setNote("lang", code)
+        saveScreenState { vault.setNote("lang", code) }
         localize(code)
     }
 
@@ -869,12 +1335,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         foreground.value = true
-        engine.inApp(true)
+        activeWorkers().forEach { it.inApp(true) }
     }
 
     override fun onStop() {
         foreground.value = false
-        engine.inApp(false)
+        activeWorkers().forEach { it.inApp(false) }
         super.onStop()
     }
 
@@ -886,6 +1352,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun logOut() {
+        if (engine.hasPendingWork()) {
+            confirmLogout.value = true
+        } else {
+            finishLogout()
+        }
+    }
+
+    private fun finishLogout() {
+        confirmLogout.value = false
         leaving = true
         engine.send(Command.LogOut)
     }
@@ -981,6 +1456,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun listPreview(message: Shown): String {
+        val preview = previewOf(message)
+        if (message.content_kind == CONTENT_GRAPH) return preview
+        return groupPreview(
+            message.chat,
+            message.topic,
+            senderFirst(message.chat, message.mine, message.account, message.content_kind, preview),
+        )
+    }
+
     private fun graphPreview(graph: JsonObject?): String = graph.graphTitle?.let(::firstLine) ?: getString(graph.graphKind.label)
 
     /** A suggestion with no text: the folder it suggests, or "Suggestion" for an action this client does not know. */
@@ -1070,6 +1555,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun check(base: String) {
+        if (engine.savedAccount != null && engine.base != base) selectEngine(newEngine())
         val id = ++checkGeneration
         pendingAddress = base
         checking.value = true
@@ -1279,6 +1765,7 @@ class MainActivity : ComponentActivity() {
         "link_expired" -> getString(R.string.link_expired)
         "wrong_words" -> getString(R.string.wrong_words)
         "bad_words" -> getString(R.string.bad_checksum)
+        "bad_password" -> getString(R.string.profile_password_wrong)
         "keys_set" -> getString(R.string.keys_set)
         else -> message
     }
@@ -1358,15 +1845,11 @@ class MainActivity : ComponentActivity() {
         if (watchingNet) connectivity.unregisterNetworkCallback(netCallback)
         session.value?.close()
         session.value = null
-        engine.close()
+        activeWorkers().forEach(Engine::close)
         super.onDestroy()
     }
 
     private fun apply(event: Event) {
-        if (event is Event.Progress) {
-            transfers[event.handle] = "${event.done} of ${event.total} chunks"
-            return
-        }
         profiles.apply(event)
         agentAccounts.apply(event)
         folders.apply(event)
@@ -1376,6 +1859,33 @@ class MainActivity : ComponentActivity() {
             happened.removeAt(happened.lastIndex)
         }
         when (event) {
+            is Event.Outbox -> {
+                if (event.status.state == "needs_password" && queuePassword.value == null) {
+                    queuePassword.value = engine to event.id
+                }
+                talk.outbox(event, me.value)
+                showQueuedSend(event)
+                if (event.status.state == "unsaved" || event.failureCode() != null) {
+                    val code = event.failureCode() ?: "storage_io"
+                    val message = statusLine(event)
+                    talk.refused(code)
+                    if (profileOf.value == null && !agentsOpen.value) {
+                        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            is Event.StorageFailed -> {
+                val message = getString(storageLabel(event.error))
+                if (place.value == Place.Words) {
+                    busy.value = false
+                    wordsError.value = message
+                } else if (place.value == Place.Setup) {
+                    busy.value = false
+                    formError.value = message
+                } else {
+                    actionNotice.value = message
+                }
+            }
             is Event.Words -> words.value = event.words
             is Event.Features -> onFeatures(event)
             is Event.Captcha -> {
@@ -1449,21 +1959,30 @@ class MainActivity : ComponentActivity() {
                     probeGen++
                 }
             }
+            is Event.ChatPreviews -> {
+                chats.clear()
+                chats.addAll(event.chat_list)
+                list.replace(event.chat_list)
+                for (preview in event.preview_list) {
+                    val label =
+                        when (val content = preview.content) {
+                            is PreviewContent.Message -> listPreview(content.message)
+                            is PreviewContent.Line ->
+                                groupPreview(
+                                    preview.chat,
+                                    null,
+                                    lineWords(this, content.action, content.account, content.account_list, me.value, people),
+                                )
+                            is PreviewContent.Notice -> noticePreview(content.device)
+                            PreviewContent.Unreadable -> getString(R.string.preview_unreadable)
+                        }
+                    list.preview(preview, label)
+                }
+            }
             is Event.Message -> {
                 val message = event.message
                 val known = list.rows.any { it.id == message.chat }
-                val preview = previewOf(message)
-                val displayed =
-                    if (message.content_kind == CONTENT_GRAPH) {
-                        preview
-                    } else {
-                        groupPreview(
-                            message.chat,
-                            message.topic,
-                            senderFirst(message.chat, message.mine, message.account, message.content_kind, preview),
-                        )
-                    }
-                list.message(message, displayed)
+                list.message(message, listPreview(message))
                 talk.message(message)
                 if (!known) engine.send(Command.ChatList)
                 if (message.chat == chosen.value) messages.add(message)
@@ -1476,7 +1995,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is Event.Pending -> {
-                if (event.handles.isEmpty()) talk.pending(event) else sendingAttachments[event.local] = event
+                talk.pending(event)
                 if (event.chat == starting && event.content_kind == CONTENT_CALL) {
                     startingLocal = event.local
                     starting = null
@@ -1515,13 +2034,6 @@ class MainActivity : ComponentActivity() {
             is Event.StickerImage -> stickersKept[event.sticker] = true
             is Event.StickerMissing -> stickersGone[event.sticker] = true
             is Event.Sent -> {
-                sendingAttachments.remove(event.local)?.let { sent ->
-                    val info = groups.info(event.chat)
-                    if (info != null && sent.thread == null && !groups.moderating(event.chat, sent.topic, me.value)) {
-                        val slow = groups.setting(event.chat, sent.topic).slow_mode ?: info.options?.slow_mode
-                        if (slow != null && slow > 0) groups.slowUntil[event.chat] = System.currentTimeMillis() + slow * 1000
-                    }
-                }
                 talk.sent(event)
                 if (event.local == startingLocal) {
                     startingLocal = null
@@ -1569,7 +2081,6 @@ class MainActivity : ComponentActivity() {
                     }
             }
             is Event.Failed -> {
-                sendingAttachments.remove(event.local)
                 talk.failed(event)
                 happened[0] = "Failed: ${event.code}"
                 if (event.local == startingLocal) {
@@ -1582,11 +2093,10 @@ class MainActivity : ComponentActivity() {
             is Event.CallArchive -> {
                 if (callDetail.value == (event.chat to event.call_seq)) callArchive.value = event.event_list
             }
-            is Event.Downloaded -> {
-                transfers[event.handle] = "downloaded"
-                opening.remove(event.handle)?.let { mime -> open(event.handle, mime) }
+            is Event.FileJob -> {
+                val file = event.attachment?.file
+                if (file != null && event.status.state == "available") opening.remove(file)?.let(::openAttachment)
             }
-            is Event.TransferFailed -> transfers[event.handle] = "failed: ${event.code}"
             is Event.MessageHits -> messageSearch.take(event)
             is Event.Notice -> {
                 notices[event.chat to event.seq] = event
@@ -1597,6 +2107,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is Event.DeviceList -> {
+                listedDevices.value = event.reply.device_list
                 devicesAsked = false
                 for (device in event.reply.device_list) {
                     val os = device.os?.replaceFirstChar { it.titlecase(Locale.ROOT) }
@@ -1639,7 +2150,8 @@ class MainActivity : ComponentActivity() {
                 }
                 busy.value = false
                 if (place.value == Place.Chats && searches > 0) searchAnswered(emptyList())
-                val shown = accountMessage(event.code, event.message)
+                val storage = engine.storageError.value.takeIf { event.code == "save_failed" }
+                val shown = storage?.let { getString(storageLabel(it)) } ?: accountMessage(event.code, event.message)
                 if (place.value == Place.Words) wordsError.value = shown
                 if (place.value == Place.Setup) formError.value = shown
             }
@@ -1653,7 +2165,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is Event.LoggedOut -> {
-                sendingAttachments.clear()
                 ringing.value = null
                 callPreview.value = null
                 starting = null
@@ -1704,6 +2215,38 @@ class MainActivity : ComponentActivity() {
         callDetail.value = null
         callArchive.value = null
         engine.callDetail(null)
+    }
+
+    private fun showQueuedSend(event: Event.Outbox) {
+        val row = event.stored ?: return
+        val command = event.command ?: return
+        val kind = row.content_kind
+        if (row.kind != 0 || kind == null) return
+        val sentAt = row.server_saved_at ?: return
+        val grouped = groups.info(row.chat)
+        if (grouped != null && row.thread_seq == null && !groups.moderating(row.chat, row.topic, me.value)) {
+            val slow = groups.setting(row.chat, row.topic).slow_mode ?: grouped.options?.slow_mode
+            if (slow != null && slow > 0) groups.slowUntil[row.chat] = sentAt + slow * 1000L
+        }
+        if (kind !in setOf(CONTENT_TEXT, CONTENT_STICKER, CONTENT_REACTION, CONTENT_ANSWER)) return
+        val shown =
+            Shown(
+                chat = row.chat,
+                seq = row.seq,
+                account = me.value,
+                mine = true,
+                content_kind = kind,
+                encrypted = row.encrypted == true,
+                sent_at = row.client_sent_at ?: sentAt,
+                saved_at = sentAt,
+                text = (command["text"] as? JsonPrimitive)?.contentOrNull,
+                sticker = (command["sticker"] as? JsonPrimitive)?.contentOrNull,
+                emoji = (command["emoji"] as? JsonPrimitive)?.contentOrNull,
+                topic = row.topic,
+                thread_seq = row.thread_seq,
+            )
+        list.message(shown, groupPreview(row.chat, row.topic, senderFirst(row.chat, true, me.value, kind, previewOf(shown))))
+        if (place.value == Place.Test && chosen.value == row.chat) choose(row.chat)
     }
 
     private fun updateCallOutcome(
@@ -1782,40 +2325,17 @@ class MainActivity : ComponentActivity() {
 
     /** Downloads a file the first time, and opens it in another app once it is here. */
     private fun fetch(file: FileInfo) {
-        val handle = fetching[file.id]
-        if (handle != null && transfers[handle] == "downloaded") {
-            open(handle, file.mime)
-            return
-        }
-        if (handle != null && transfers[handle]?.startsWith("failed") != true) {
-            return
-        }
-        val started = engine.download(file)
-        fetching[file.id] = started
-        transfers[started] = "asked"
-        opening[started] = file.mime
-    }
-
-    private fun open(
-        handle: Long,
-        mime: String,
-    ) {
-        val file = engine.downloadedFile(handle) ?: return
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
-        val view =
-            Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        try {
-            startActivity(view)
-        } catch (_: ActivityNotFoundException) {
-            happened.add(0, "No app opens $mime")
+        if (engine.readyAttachment(file) != null) {
+            openAttachment(file)
+        } else {
+            opening[file.id] = file
+            engine.fetchAttachment(file)
         }
     }
 
     private fun openAttachment(file: FileInfo) {
         val path = engine.readyAttachment(file) ?: return
-        val uri = FileProvider.getUriForFile(this, "$packageName.files", path)
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", path, file.name)
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
             startActivity(Intent.createChooser(view, getString(R.string.attachment_open)))
@@ -1871,7 +2391,8 @@ class MainActivity : ComponentActivity() {
                 if (tags.isNotEmpty()) {
                     Text(tags.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                 }
-                val state = fetching[file.id]?.let { transfers[it] }
+                val transfer by engine.attachmentTransfers.collectAsState()
+                val state = transfer.downloads[file.id]?.let { "${it.done}/${it.total}" }
                 Text("$kind, ${size(file.size)}${state?.let { ", $it" } ?: ""}", style = MaterialTheme.typography.bodySmall)
             }
             Text("Open")
@@ -1970,12 +2491,13 @@ class MainActivity : ComponentActivity() {
         // A chat with topics opens on its topic list, as the author chose.
         groups.topicOpen.remove(chat)
         talk.open(chat)
+        engine.pendingActions.value.values.forEach { talk.outbox(it, me.value) }
         engine.send(Command.OpenChat(chat))
         // A group's members, for names in its lines and its @ suggestions.
         if (groups.isGroupish(chat) && groups.members[chat] == null) engine.send(Command.Members(chat))
     }
 
-    private fun pointer(bubble: Bubble) = Pointer(seq = bubble.seq, local = bubble.local)
+    private fun pointer(bubble: Bubble) = talk.replyPointer(bubble)
 
     @Composable
     private fun OpenedChat() {
@@ -2063,13 +2585,16 @@ class MainActivity : ComponentActivity() {
         if (!groups.isGroupish(chat)) return
         val context = androidx.compose.ui.platform.LocalContext.current
         val account = me.value
+        val savedRules by engine.rulesSeen.collectAsState()
         val groupRules = groups.profiles[chat]?.rules?.takeIf { it.isNotBlank() }
         val open = groups.topicOpen[chat]
         val topicRules = open?.let { groups.topicProfile(chat, it)?.rules?.takeIf { rules -> rules.isNotBlank() } }
         val (key, rules) =
             when {
-                groupRules != null && "$chat " !in rulesSeen && !rulesShown(context, account, chat, null) -> "$chat " to groupRules
-                topicRules != null && "$chat $open" !in rulesSeen && !rulesShown(context, account, chat, open) ->
+                groupRules != null && RulesSeen(chat, null) !in savedRules && "$chat " !in rulesSeen &&
+                    !rulesShown(context, account, chat, null) -> "$chat " to groupRules
+                open != null && topicRules != null && RulesSeen(chat, wireTopic(open)) !in savedRules &&
+                    "$chat $open" !in rulesSeen && !rulesShown(context, account, chat, open) ->
                     "$chat $open" to topicRules
                 else -> return
             }
@@ -2181,8 +2706,8 @@ class MainActivity : ComponentActivity() {
                     else -> talk.close()
                 }
             },
-            onSend = { text, reply ->
-                engine.send(
+            onSend = { text, reply, saved ->
+                engine.submit(
                     Command.SendText(
                         chat,
                         text,
@@ -2191,9 +2716,10 @@ class MainActivity : ComponentActivity() {
                         thread = thread,
                         mentions = mentionsIn(chat, text),
                     ),
+                    saved = saved,
                 )
             },
-            onEdit = { bubble, text -> engine.send(Command.Edit(chat, pointer(bubble), text)) },
+            onEdit = { bubble, text, saved -> engine.submit(Command.Edit(chat, pointer(bubble), text), saved = saved) },
             onDelete = { list ->
                 for (bubble in list) engine.send(Command.Delete(chat, pointer(bubble), bubble.files.map { it.id }))
             },
@@ -2260,7 +2786,7 @@ class MainActivity : ComponentActivity() {
                 recentReaction(emoji)
             },
             onUnreact = { reaction ->
-                engine.send(Command.Delete(chat, Pointer(seq = reaction.seq, local = reaction.local)))
+                engine.send(Command.Delete(chat, Pointer(seq = reaction.seq, local = reaction.local, queued = reaction.queued)))
             },
             onSticker = { id, reply ->
                 engine.send(Command.SendSticker(chat, id, reply?.let(::pointer), placeTopic(chat, thread), thread))
@@ -2406,8 +2932,8 @@ class MainActivity : ComponentActivity() {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(text.value, { text.value = it }, Modifier.weight(1f), label = { Text("Message") })
                     Button({
-                        engine.send(Command.SendText(chat, text.value))
-                        text.value = ""
+                        val savedText = text.value
+                        engine.submit(Command.SendText(chat, savedText)) { if (it && text.value == savedText) text.value = "" }
                     }) { Text("Send") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2416,9 +2942,6 @@ class MainActivity : ComponentActivity() {
                         text.value = ""
                         picker.launch(arrayOf("*/*"))
                     }) { Text("File") }
-                }
-                for ((handle, state) in transfers) {
-                    if (handle !in fetching.values) Text("Sending $handle: $state", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button({ startCall(chat) }) { Text(getString(R.string.call_title)) }

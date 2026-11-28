@@ -12,6 +12,7 @@ use keryx_agent::index::Index;
 use keryx_agent::run::Settings;
 use keryx_agent::script::{self, Env};
 use keryx_agent::store::Store;
+use keryx_core::client::{StorageScope, agent_of_token};
 use keryx_core::ulid::Ulid;
 use tanzim::validator::{ByteSize, DynamicMap, List, StaticMap};
 use tokio::sync::{Notify, mpsc};
@@ -402,11 +403,38 @@ fn run(settings: Settings) -> anyhow::Result<()> {
             settings.directory.display()
         )
     })?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(settings.directory.join("agent.lock"))
+        .context("Could not open agent.lock")?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("An agent is already running in this directory")
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(error).context("Could not lock the agent directory");
+        }
+    }
+    let url = reqwest::Url::parse(&settings.url).context("Invalid server URL")?;
+    let scope = StorageScope {
+        hostname: url
+            .host_str()
+            .context("Server URL has no hostname")?
+            .to_string(),
+        account: agent_of_token(&settings.token)
+            .context("Agent token does not identify an account")?,
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("Could not start the runtime")?;
     let store = Store::open(&settings.directory).context("Could not open agent.db")?;
+    store
+        .bind_scope(&scope)
+        .context("Could not bind the agent database")?;
     let mut index = Index::open(&settings.directory).context("Could not open the search index")?;
     let mut covered = index.covered();
     if covered.notes == 0 {
@@ -442,6 +470,7 @@ fn run(settings: Settings) -> anyhow::Result<()> {
         &settings.url,
         &settings.token,
         &settings.words,
+        scope,
     );
     let env = Arc::new(Env::new(
         shared,

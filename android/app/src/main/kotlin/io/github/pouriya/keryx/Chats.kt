@@ -204,7 +204,8 @@ internal data class FolderSet(
  * sheet. Each session is an arrangement edited here and sent whole on its check, so Back throws it away.
  */
 internal class FolderState(
-    private val send: (Command) -> Unit,
+    private val submit: (Command.Folders) -> String,
+    private val draftId: () -> String,
 ) {
     var shown by mutableStateOf<FolderSet?>(null)
         private set
@@ -220,9 +221,8 @@ internal class FolderState(
     var toast by mutableStateOf<Int?>(null)
     private var editBase: FolderSet? = null
     private var sheetBase: FolderSet? = null
-    private var refused: String? = null
-    private var saved = false
-    private var idFor: ((String) -> Unit)? = null
+    private var waiting: String? = null
+    private var closeAfterSave: (() -> Unit)? = null
 
     val editChanged: Boolean get() = edit != null && edit != editBase
     val sheetChanged: Boolean get() = sheet != null && sheet != sheetBase
@@ -247,10 +247,7 @@ internal class FolderState(
     fun saveEdit() {
         val next = edit ?: return
         if (next == editBase) return endEdit()
-        // Shown before the tab is settled, or a folder made in this session would not be found.
-        edit = null
-        editBase = null
-        save(next)
+        save(next, ::endEdit)
     }
 
     fun openSheet() {
@@ -270,22 +267,18 @@ internal class FolderState(
 
     fun saveSheet() {
         val next = sheet ?: return
-        val changed = next != sheetBase
-        endSheet()
-        if (changed) save(next)
+        if (next == sheetBase) endSheet() else save(next, ::endSheet)
     }
 
-    /** A new folder's id, which needs a connection. Nothing is saved until the session's check. */
-    fun askId(then: (String) -> Unit) {
-        idFor = then
-        send(Command.FolderId)
-    }
+    fun askId(then: (String) -> Unit) = then(draftId())
 
-    private fun save(next: FolderSet) {
-        saved = true
-        shown = next
-        settleTab()
-        send(Command.Folders(next.folders, next.default))
+    private fun save(
+        next: FolderSet,
+        close: () -> Unit,
+    ) {
+        if (waiting != null) return
+        closeAfterSave = close
+        waiting = submit(Command.Folders(next.folders, next.default))
     }
 
     /** The open tab must be a folder on screen, and is the default until one is chosen. */
@@ -296,31 +289,22 @@ internal class FolderState(
 
     fun apply(event: Event) {
         when (event) {
-            is Event.Error -> {
-                val asked = idFor
-                if (asked != null) {
-                    idFor = null
-                    toast = if (event.code == "offline") R.string.folders_offline else refusal(event.code)
-                } else {
-                    refused = event.code
+            is Event.Outbox ->
+                if (event.id == waiting) {
+                    val code = event.failureCode()
+                    if (code != null) {
+                        toast = StorageError.entries.firstOrNull { it.code() == code }?.let(::storageLabel) ?: refusal(code)
+                        waiting = null
+                        closeAfterSave = null
+                    } else if (event.status.state == "succeeded") {
+                        closeAfterSave?.invoke()
+                        waiting = null
+                        closeAfterSave = null
+                    }
                 }
-                return
-            }
-            is Event.FolderId -> {
-                val then = idFor
-                idFor = null
-                then?.invoke(event.folder)
-            }
             is Event.Folders -> {
                 val next = FolderSet(event.folder_list, event.default)
-                val code = refused
-                // Core answers a refused save with its error, then at once the server's folders.
-                if (code != null && saved) {
-                    saved = false
-                    toast = refusal(code)
-                    if (edit != null) endEdit()
-                    if (sheet != null) endSheet()
-                } else {
+                if (waiting == null) {
                     if (edit != null && next != editBase) {
                         endEdit()
                         toast = R.string.folders_changed
@@ -335,7 +319,6 @@ internal class FolderState(
             }
             else -> Unit
         }
-        refused = null
     }
 
     fun clear() {
@@ -346,9 +329,8 @@ internal class FolderState(
         sheet = null
         sheetBase = null
         toast = null
-        refused = null
-        saved = false
-        idFor = null
+        waiting = null
+        closeAfterSave = null
     }
 
     private fun refusal(code: String) =
@@ -386,6 +368,24 @@ internal class ChatRows {
                 ),
             )
         }
+    }
+
+    fun preview(
+        preview: ChatPreview,
+        label: String,
+    ) {
+        val index = rows.indexOfFirst { it.id == preview.chat && it.lastSeq == preview.seq }
+        if (index < 0) return
+        val message = (preview.content as? PreviewContent.Message)?.message
+        rows[index] =
+            rows[index].copy(
+                preview = label,
+                mine = message?.mine == true,
+                waiting = false,
+                lastIsCall = message?.content_kind == CALL,
+                suggests = message?.content_kind == CONTENT_SUGGESTION && message.text.isNullOrBlank(),
+                graphKind = message?.graph.graphKind,
+            )
     }
 
     fun message(

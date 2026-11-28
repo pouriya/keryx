@@ -25,7 +25,8 @@ was shown, and gets the same kind of session token back.
     POST /login                  username, password, captcha?, device?{id, challenge, signature}
                                  -> account, device?
     POST /login/token            the same -> account, device?, token
-    POST /login/agent            token, device?{id, challenge, signature} -> account, device?, token
+    POST /login/agent            token, device?{id, challenge, signature}
+                                -> account, device?, token, bootstrap?{device, sealed}
     POST /setup                  token, password -> account, username
     POST /challenge              username or account, purpose -> challenge, account
     POST /password/reset         username, challenge, new_password, signature
@@ -83,21 +84,30 @@ An agent has one device: a second is refused with `device_limit`.
 
 ## Your agents, from a registered device
 
-    POST /agents                 agent.create: username, display_name, permission_list, admin?
+    POST /agents                 agent.create: account, username, display_name, permission_list, admin?,
+                                 keys as in PUT /account/keys, bootstrap{device, public_key, stamp,
+                                 sealed, key_package_list, last_resort}
                                  -> account, token
     GET  /agents                 -> agent_list{id, username, display_name?, disabled, admin,
                                     permission_list, token_at?, last_connected_at?, device?}
     PUT  /agents/{id}            display_name?, permission_list?, admin?
     POST /agents/{id}/token      statement?{device, signature} -> token: a new token
-    DEL  /agents/{id}/token      statement?{device, signature}: no token until a renew
-    POST /agents/{id}/disable    statement?{device, signature}
-    PUT  /accounts/{id}/keys     your agent's keys, once, as `PUT /account/keys` takes them
+    DEL  /agents/{id}/token      statement?{device, signature}, target?{token_at, device}
+    POST /agents/{id}/disable    statement?{device, signature}, target?{token_at, device}
+
+The create transaction saves the account and the device together. The agent gets its sealed
+device snapshot on the first login without proof and saves it before signing in as the device.
+That sign-in retires the snapshot and the last-resort package.
 
 The token is shown once. Making an agent needs `agent.create` even while registration is closed, and
 you may have `[limits] agents` agents that are not disabled, or `too_many_agents`. Each ticked name in
 `permission_list` is a server permission you hold, or `not_held`, and never `agent.create`; `admin`
 needs you to be admin. The agent holds each ticked permission only while you do. Someone else's agent
 is `not_owner`, and a disabled one `agent_disabled`.
+Queued revoke and disable requests include `target`. Its two fields can be null when the agent
+has no token or live device. The token write checks the current issue time and live device together.
+A different token or device returns `agent_target_changed`. An agent's issue time increases on
+each renewal, including after revocation.
 
 A renew, a revoke and disabling end the agent's sessions and its device at once. When it has a device,
 `statement` is that device's termination, signed with the agent's master key over `keryx v1 revoke
@@ -119,7 +129,7 @@ and photo are yours to set, through the routes below, signed by your own device.
     PUT  /chats/{id}/draft                {draft?: {epoch, body}}: keeps your sealed draft, or clears it
     POST /chat_folders/id                 -> folder: a new folder's id, yours for 5 minutes
     PUT  /chat_folders                    {folder_list, default}: your whole arrangement of folders
-    PUT  /devices/{id}/presence           this session's device: {in_app, trouble?, text?}
+    PUT  /devices/{id}/presence           this session's device: {in_app, busy?, trouble?, text?}
                                           -> presence_list
     GET  /accounts/{id}/presence          presence.in_app or presence.connected -> account, state?,
                                           in_app_at?, connected_at?
@@ -188,16 +198,20 @@ itself. To check the server yourself, send a WebSocket ping, or a `ping` frame, 
 
 Every frame is JSON with a `type`. A request's `ref` is a ULID you make, which comes back in its answer.
 
-You send: `send`, `seen`, `received`, `typing`, `sync`, `group_info`, `wraps`, `profile_keys`,
+You send: `send`, `seen`, `received`, `welcome_received`, `typing`, `sync`, `message_range`, `group_info`, `wraps`, `profile_keys`,
 `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `presence`, `presence_of`, `kv`,
 `kv_set`, `ping`, and for groups and channels `chat_remove`, `leave`, `chat_role`, `join_request`,
 `join_cancel`, `join_decline`, `invite`, `invite_answer`, `topic_id`, `topics`, `chat_profile`,
 `chat_options`, `topic_profile`, `topic_options`, `topic_role` and `findable`.
 
-The server sends: `features`, `sent`, `done`, `refused`, `message`, `chats`, `welcome`, `typing`,
+The server sends: `features`, `sent`, `done`, `refused`, `message`, `chats`, `message_range`, `welcome`, `typing`,
 `marks`, `revoked`, `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `profile`,
 `profile_keys`, `presence`, `presence_of`, `kv`, `chat_event`, `topic_id`, `topics`, `chat_profile`,
 `chat_options`, `topic`, `findable`, `join_request`, `invitation`.
+
+A `welcome` carries `id`, `chat` and `body`. After saving the MLS state, the device sends
+`welcome_received {welcome}` with that ID. The server retains the Welcome until its device
+confirms it and may send it again on reconnect.
 
 `profile` carries an `account` sharing a chat with you, or your own, with its `version`, `username` and
 `display_name`, whenever its names, photo, bio or links change. Each `chats` entry carries every
@@ -228,10 +242,12 @@ of them refuses the whole arrangement.
 `presence` carries `in_app`, whether your app is on screen, and may carry `trouble`, true while the
 device is having trouble, and `text`, sealed under your profile key, at most 1 KiB. Like `typing`, it is an event with no `ref`,
 and nothing answers it. Until a connection sends one, its device is not there to anyone. After the first,
-you get one `presence` per person sharing a chat with you. Send another on every open and close. Each
-`presence` is one account: `state` (`online`, `call`, `trouble`, `away` or `offline`), `in_app_at` and
+you get one `presence` per person sharing a chat with you. Send another on every open and close.
+`busy` is optional. An agent sets it before its observation loop and clears it on exit. The server also
+reports Busy while a device is in a call.
+`presence` is one account: `state` (`online`, `busy`, `trouble`, `away` or `offline`), `in_app_at` and
 `text?` under `presence.in_app`, `connected_at` under `presence.connected`, the server merging its
-devices. An agent's `text` goes to its owner alone. `trouble` and `text` are kept only while the
+devices. An agent's `text` goes to its owner alone. `busy`, `trouble` and `text` are kept only while the
 connection lasts, so send them again after reconnecting. Whenever it changes, everyone sharing a chat gets it
 on their devices that sent theirs, and so does each person of a direct chat when it is made. `presence_of` carries `account`, anyone's, and is answered with
 `presence_of` and `presence`, once.
@@ -257,8 +273,16 @@ less 1 second. With no `since` it starts from the beginning, and with `chat` it 
 only. A page holds at most `history_page` rows, in order of server time, chat, `seq` and `n`, and
 `more` says another follows: ask again with `after`, the last row's `{at, chat, seq, n}`, and it
 starts right after that row. Only the first page carries `chat_list`. Drop what you already hold by
-`(chat, seq)` and `(chat, call_seq, n)`. A removed message comes again with only its `seq` and the
-time it was removed.
+`(chat, seq)` and `(chat, call_seq, n)`. A removed message comes again with its `chat`, `seq` and
+`server_saved_at`, the time it was removed. A row in a topic you cannot see has only `chat`, `seq`,
+`server_saved_at` and `hidden: true` in live `message` frames and history. A later read with access
+returns the full row if it still exists.
+
+`message_range` repairs a gap in one chat. Send `ref`, `chat`, `first_seq` and `last_seq`, with both
+bounds inclusive. The chat requires membership, and `first_seq` equal to zero or above `last_seq`
+is refused with `bad_body`. The `message_range` reply carries `ref`, `chat`, `message_list` and
+`more`, with at most `history_page` existing rows, in ascending sequence order. If `more` is true,
+continue from one past the last sequence saved, keeping the same `last_seq`.
 
 A commit is a `send` with kind 3, carrying `epoch`, `wrap_list`, `welcome_list` and `group_info`, the
 chat's group info at that epoch, which is saved with it. The first commit for each epoch wins, and a

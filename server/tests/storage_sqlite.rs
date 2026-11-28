@@ -495,6 +495,13 @@ async fn calls_still_open_at_startup_end_and_keep_an_answer() {
     device(&connection, 11, 1);
     device(&connection, 12, 2);
     direct(&connection, 30, 1, 2).unwrap();
+    connection
+        .execute(
+            "INSERT INTO member (conversation_id, account_id, joined_seq)
+             VALUES (?1, ?2, 0), (?1, ?3, 0)",
+            params![id(30), id(1), id(2)],
+        )
+        .unwrap();
     // 1 rings, 2 was answered and has a join, 3 ended long ago, 4 is text.
     for seq in 1..=3 {
         message(&connection, 30, seq, 11, 0, Some(8), Some(1)).unwrap();

@@ -674,6 +674,7 @@ struct Agent {
     trimmed_at: i64,
     warned: bool,
     full: bool,
+    names_at: Option<i64>,
 }
 
 /// Runs the loop on the calling thread until the process stops or a system prompt fails to render.
@@ -700,11 +701,12 @@ pub fn run(env: Arc<Env>) -> anyhow::Result<()> {
         trimmed_at: 0,
         warned: false,
         full: false,
+        names_at: None,
     };
     agent.remove_old_runs(now());
     let running = lock(&agent.env.shared.store).running();
     match running {
-        Ok(Some(run)) => agent.resume(run),
+        Ok(Some(run)) => agent.observing(|agent| agent.resume(run)),
         Ok(None) => {}
         Err(error) => tracing::error!(error = %error, "could not read the run log"),
     }
@@ -715,7 +717,7 @@ pub fn run(env: Arc<Env>) -> anyhow::Result<()> {
         if sorted.woken.is_empty() {
             agent.sleep();
         } else {
-            agent.wake(sorted)?;
+            agent.observing(|agent| agent.wake(sorted))?;
         }
     }
 }
@@ -1188,7 +1190,8 @@ impl Agent {
     fn sort_waiting(&mut self, active: Option<&Wake>) -> Sorted {
         let idle = active.is_none();
         let scoped = self.env.settings.context.reuse_on_wake.enabled();
-        let rows = match lock(&self.env.shared.store).waiting_events(now()) {
+        let stamp = now();
+        let rows = match lock(&self.env.shared.store).waiting_events(stamp) {
             Ok(rows) => rows,
             Err(error) => {
                 tracing::error!(error = %error, "could not read the incoming queue");
@@ -1197,7 +1200,15 @@ impl Agent {
         };
         let mut sorted = Sorted::default();
         let mut ignored = Vec::new();
-        for row in rows {
+        self.names_at = None;
+        for mut row in rows {
+            if !crate::connect::fill_wake(&lock(&self.env.shared.view), &mut row, stamp) {
+                let until = row
+                    .received_at
+                    .saturating_add(crate::connect::WAKE_NAME_WAIT_MS);
+                self.names_at = Some(self.names_at.map_or(until, |earlier| earlier.min(until)));
+                continue;
+            }
             let scope = event_scope(&row);
             if scoped {
                 if let Some(wake) = active {
@@ -1440,7 +1451,7 @@ impl Agent {
     /// Waits for an event, the next schedule or deferred event, or a minute.
     fn sleep(&self) {
         let stamp = now();
-        let mut until = stamp + EVERY_MINUTE;
+        let mut until = self.names_at.unwrap_or(stamp + EVERY_MINUTE);
         {
             let store = lock(&self.env.shared.store);
             if let Ok(rows) = store.schedules()
@@ -1465,6 +1476,26 @@ impl Agent {
     // ---------------------------------------------------------------------------------------------
     // A wake
     // ---------------------------------------------------------------------------------------------
+
+    fn observing<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.busy(true);
+        let result = run(self);
+        self.busy(false);
+        result
+    }
+
+    fn busy(&self, busy: bool) {
+        let (applied, ready) = tokio::sync::oneshot::channel();
+        if self
+            .env
+            .shared
+            .asks
+            .send(Ask::Busy { busy, applied })
+            .is_ok()
+        {
+            let _ = self.env.runtime.block_on(ready);
+        }
+    }
 
     fn wake(&mut self, sorted: Sorted) -> anyhow::Result<()> {
         self.set_trouble(STUCK, None);
@@ -2075,22 +2106,24 @@ impl Agent {
             run,
             step,
             n: None,
-            chat,
+            chat: Some(chat),
             command: serde_json::to_value(&command).unwrap_or(Value::Null),
+            new_ids: Vec::new(),
             client_at: now(),
-            state: OutgoingState::Sent,
+            state: OutgoingState::Queued,
             seq: None,
             code: None,
         };
         if let Err(error) = lock(&self.env.shared.store).add_outgoing(&row, now()) {
             tracing::error!(error = %error, "could not keep a write in the outgoing queue");
+            return;
         }
         let (reply, answer) = oneshot::channel();
         let ask = Ask::Command {
             command: Box::new(command),
             reply: Some(reply),
             outgoing: Some(id),
-            handles: Vec::new(),
+            new_ids: Vec::new(),
         };
         if self.env.shared.asks.send(ask).is_ok() {
             self.env.runtime.spawn(async move {
@@ -2501,7 +2534,7 @@ impl Agent {
                         command: Box::new(seen),
                         reply: None,
                         outgoing: None,
-                        handles: Vec::new(),
+                        new_ids: Vec::new(),
                     });
                 }
             }

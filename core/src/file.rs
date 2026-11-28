@@ -9,6 +9,7 @@
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::protocol::{Bytes, ContentKind};
@@ -24,6 +25,33 @@ pub const BUNDLE_FILES: usize = 20;
 pub const MUSIC_TYPE: &str = "audio/mpeg";
 /// The number of amplitude samples in a voice preview, chosen by the author.
 pub(crate) const VOICE_SAMPLES: usize = 64;
+/// Stage uploads strictly below this size.
+pub(crate) const COPY_BELOW: u64 = 50 * CHUNK;
+/// Use parallel chunk requests strictly above this size.
+pub(crate) const PARALLEL_ABOVE: u64 = 10 * CHUNK;
+
+/// Download limits for one storage-bound account worker.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadLimits {
+    pub files: std::num::NonZeroUsize,
+    pub chunks_per_large_file: std::num::NonZeroUsize,
+    pub total_chunks: std::num::NonZeroUsize,
+}
+
+impl Default for DownloadLimits {
+    fn default() -> Self {
+        Self {
+            files: std::num::NonZeroUsize::new(3).expect("three is nonzero"),
+            chunks_per_large_file: std::num::NonZeroUsize::new(3).expect("three is nonzero"),
+            total_chunks: std::num::NonZeroUsize::new(6).expect("six is nonzero"),
+        }
+    }
+}
+
+pub(crate) fn chunk_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 
 /// The associated data's label, so a chunk's seal can never be taken for anything else's.
 const CHUNK_LABEL: &[u8] = b"keryx v1 file chunk";
@@ -97,6 +125,11 @@ pub fn chunks_for(size: u64) -> u64 {
 /// The sealed size, what the server stores and counts against its limits.
 pub fn sealed_size(size: u64) -> u64 {
     size + TAG * chunks_for(size)
+}
+
+/// Reject descriptors whose encrypted length cannot be represented.
+pub(crate) fn checked_sealed_size(size: u64) -> Option<u64> {
+    size.checked_add(TAG * chunks_for(size))
 }
 
 /// Chunk `n`'s plaintext length, for a file of `size` bytes.

@@ -119,6 +119,21 @@ is simple to add later.
 
 ## Storage
 
+**Durable MLS Welcomes, chosen by the author.** Keep each Welcome on the server until its
+authenticated recipient sends `welcome_received` with its ID. Core sends that event after saving the
+resulting MLS state. Delivery on a new connection can repeat an unconfirmed Welcome.
+
+**Agent creation, chosen by the author.** Save the account keys, device, public MLS packages and
+encrypted bootstrap atomically in the existing create operation. The last-resort package remains
+available after the one-use pool is exhausted. Only a valid agent-token login without a device
+gets the encrypted bootstrap. Proving the already saved device on login retires that bootstrap and
+its fallback in the session transaction.
+
+**Guarded agent termination, chosen by the author.** Queued agent revoke and disable
+carry the expected token issue time and live device. SQLite compares both in the write
+transaction and refuses a different target as `agent_target_changed`. The account keeps
+the last issued time after revocation, so renewal always changes the target.
+
 The trait in `storage.rs` is what the rest of the server sees, so that a Postgres
 implementation can be added later beside `storage/sqlite.rs`.
 

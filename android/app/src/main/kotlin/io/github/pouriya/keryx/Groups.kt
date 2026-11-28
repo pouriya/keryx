@@ -181,7 +181,6 @@ internal class GroupState {
 
     /** When slow mode lets this account write again in each chat, from the server's refusal or this phone's own send. */
     val slowUntil = mutableStateMapOf<String, Long>()
-    private val topicIdWaiting = ArrayDeque<(String) -> Unit>()
 
     fun info(chat: String) = infos[chat]
 
@@ -245,24 +244,16 @@ internal class GroupState {
         return info.type != TYPE_CHANNEL || managing(chat)
     }
 
-    fun askTopicId(
-        chat: String,
-        engine: Engine,
-        then: (String) -> Unit,
-    ) {
-        topicIdWaiting.addLast(then)
-        engine.send(Command.TopicId(chat))
-    }
-
     fun apply(
         event: Event,
         me: String?,
     ) {
         when (event) {
-            is Event.Chats -> {
-                val listed = event.chat_list.map { it.chat }.toSet()
+            is Event.Chats, is Event.ChatPreviews -> {
+                val chats = if (event is Event.Chats) event.chat_list else (event as Event.ChatPreviews).chat_list
+                val listed = chats.map { it.chat }.toSet()
                 infos.keys.filter { it !in listed }.forEach { infos.remove(it) }
-                for (item in event.chat_list) {
+                for (item in chats) {
                     if (item.type != TYPE_GROUP && item.type != TYPE_CHANNEL) continue
                     infos[item.chat] =
                         GroupInfo(
@@ -296,7 +287,6 @@ internal class GroupState {
                 val open = topicOpen[event.chat]
                 if (open != null && open.isNotEmpty() && event.topic_list.none { it.id == open }) topicOpen.remove(event.chat)
             }
-            is Event.TopicId -> topicIdWaiting.removeFirstOrNull()?.invoke(event.topic)
             is Event.TopicOptions -> {
                 val o = event.options
                 val item = TopicSetting(event.topic, o.allow, o.deny, o.slow_mode, o.write, o.closed, o.hidden, event.mod_list)
@@ -433,7 +423,6 @@ internal class GroupState {
         creating = null
         fresh = null
         refusal = null
-        topicIdWaiting.clear()
     }
 }
 
@@ -2048,6 +2037,7 @@ private fun MainGroupPage(
     onSub: (GroupSub) -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val groups = host.state
     val me = host.me()
     val type = info.type
@@ -2067,6 +2057,7 @@ private fun MainGroupPage(
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
             GroupCover(chat, name, info, onBack, if (groups.managing(chat)) ({ onSub(GroupSub.Edit) }) else null)
             Spacer(Modifier.height(6.dp))
+            if (asking == null) saving.Status(ink)
             val bio = profile?.bio?.takeIf { it.isNotBlank() }
             val links = profile?.link_list.orEmpty()
             if (bio != null || links.isNotEmpty()) {
@@ -2235,7 +2226,7 @@ private fun MainGroupPage(
     if (picking) {
         OwnerPicker(members.orEmpty(), me, people, ink, { picking = false }) { account ->
             picking = false
-            host.engine.send(Command.SetRole(chat, account, "owner"))
+            saving.write(Command.SetRole(chat, account, "owner"))
         }
     }
     asking?.let { what ->
@@ -2243,9 +2234,10 @@ private fun MainGroupPage(
         val last = what == "leave" && groups.owning(chat) && owners <= 1
         val close = { asking = null }
         val act = {
-            asking = null
-            host.engine.send(if (what == "delete") Command.RemoveChat(chat) else Command.Leave(chat))
-            onBack()
+            saving.write(if (what == "delete") Command.RemoveChat(chat) else Command.Leave(chat)) {
+                asking = null
+                onBack()
+            }
         }
         val cancel = DialogAct(stringResource(R.string.group_cancel), onClick = close)
         when {
@@ -2254,8 +2246,11 @@ private fun MainGroupPage(
                     stringResource(R.string.group_delete_ask, name),
                     stringResource(R.string.group_delete_body),
                     close,
-                    listOf(cancel, DialogAct(stringResource(R.string.group_delete_button), red = true, onClick = act)),
-                )
+                    listOf(
+                        cancel,
+                        DialogAct(stringResource(R.string.group_delete_button), red = true, enabled = !saving.busy, onClick = act),
+                    ),
+                ) { saving.Status(ink) }
             last ->
                 AskDialog(
                     stringResource(R.string.group_leave_last_title),
@@ -2267,16 +2262,19 @@ private fun MainGroupPage(
                             asking = null
                             picking = true
                         },
-                        DialogAct(stringResource(R.string.group_delete_leave), red = true, onClick = act),
+                        DialogAct(stringResource(R.string.group_delete_leave), red = true, enabled = !saving.busy, onClick = act),
                     ),
-                )
+                ) { saving.Status(ink) }
             else ->
                 AskDialog(
                     stringResource(R.string.group_leave_ask, name),
                     null,
                     close,
-                    listOf(cancel, DialogAct(stringResource(R.string.group_leave_button), red = true, onClick = act)),
-                )
+                    listOf(
+                        cancel,
+                        DialogAct(stringResource(R.string.group_leave_button), red = true, enabled = !saving.busy, onClick = act),
+                    ),
+                ) { saving.Status(ink) }
         }
     }
 }
@@ -2324,11 +2322,11 @@ private fun OwnerPicker(
     }
 }
 
-/** Online first, then in a call, then away, then offline. */
+/** Online first, then busy, then away, then offline. */
 private fun stateRank(state: String?) =
     when (state) {
         "online" -> 0
-        "call" -> 1
+        "busy" -> 1
         "away" -> 2
         else -> 3
     }
@@ -2418,7 +2416,7 @@ private fun MemberRow(
 ) {
     val name = if (member.account == me) stringResource(R.string.chat_you) else personName(member.account, people)
     val role = if (member.role == "member") null else roleText(type, member.role)
-    val here = presence?.state.let { it == "online" || it == "call" || it == "away" }
+    val here = presence?.state.let { it == "online" || it == "busy" || it == "away" }
     val last = if (here || member.account == me) null else presenceLine(presence)
     val line = listOfNotNull(role, last).joinToString(" · ").ifEmpty { null }
     val fill = cardFill()
@@ -2466,12 +2464,14 @@ private fun MemberSheet(
     onMessage: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val groups = host.state
     val kit = kit()
     val name = personName(member.account, people)
     val presence = LocalProfiles.current?.presence?.get(member.account)
     var removing by remember { mutableStateOf(false) }
     FootSheet(onClose) {
+        if (!removing) saving.Status(ink)
         Row(
             Modifier.fillMaxWidth().background(kit.card).padding(start = 18.dp, end = 18.dp, top = 6.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2487,8 +2487,7 @@ private fun MemberSheet(
         ValueLine(stringResource(R.string.profile_message), null, ink, icon = GroupGlyphs.bubble, onClick = onMessage)
 
         fun role(to: String) {
-            host.engine.send(Command.SetRole(chat, member.account, to))
-            onClose()
+            saving.write(Command.SetRole(chat, member.account, to), saved = onClose)
         }
         if (groups.owning(chat)) {
             if (member.role != "moderator") {
@@ -2524,13 +2523,14 @@ private fun MemberSheet(
             { removing = false },
             listOf(
                 DialogAct(stringResource(R.string.group_cancel)) { removing = false },
-                DialogAct(stringResource(R.string.group_remove), red = true) {
-                    removing = false
-                    host.engine.send(Command.RemoveMembers(chat, listOf(member.account)))
-                    onClose()
+                DialogAct(stringResource(R.string.group_remove), red = true, enabled = !saving.busy) {
+                    saving.write(Command.RemoveMembers(chat, listOf(member.account))) {
+                        removing = false
+                        onClose()
+                    }
                 },
             ),
-        )
+        ) { saving.Status(ink) }
     }
 }
 
@@ -2555,6 +2555,7 @@ private fun RequestsPage(
                 item { Text(stringResource(R.string.group_no_requests), Modifier.padding(20.dp), color = ink.muted, fontSize = 15.sp) }
             }
             items(list.orEmpty(), key = { it.account }) { request ->
+                val saving = remember(host.engine, chat, request.account) { GroupSave(host.engine) }
                 val name = request.name?.takeIf { it.isNotBlank() } ?: personName(request.account, people)
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2580,12 +2581,19 @@ private fun RequestsPage(
                             fontSize = 14.5.sp,
                         )
                     }
+                    saving.Status(ink)
                     Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        WideButton(stringResource(R.string.group_decline), ink, strong = false, modifier = Modifier.weight(1f)) {
-                            host.engine.send(Command.DeclineAsk(chat, request.account))
+                        WideButton(
+                            stringResource(R.string.group_decline),
+                            ink,
+                            strong = false,
+                            enabled = !saving.busy,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            saving.write(Command.DeclineAsk(chat, request.account))
                         }
-                        WideButton(stringResource(R.string.group_let_in), ink, modifier = Modifier.weight(1f)) {
-                            host.engine.send(Command.LetIn(chat, request.account))
+                        WideButton(stringResource(R.string.group_let_in), ink, enabled = !saving.busy, modifier = Modifier.weight(1f)) {
+                            saving.write(Command.LetIn(chat, request.account))
                         }
                     }
                 }
@@ -2754,6 +2762,45 @@ private fun OptionsPage(
 }
 
 /** The name, bio, links and photo, saved with the check; the photo goes up at once once cropped. */
+private class GroupSave(private val engine: Engine) {
+    var busy by mutableStateOf(false)
+        private set
+    var failure by mutableStateOf<Event.Outbox?>(null)
+        private set
+
+    fun write(
+        command: Command,
+        dependsOn: List<String> = emptyList(),
+        saved: () -> Unit = {},
+    ) {
+        if (busy) return
+        busy = true
+        failure = null
+        engine.submit(command, dependsOn = dependsOn, finished = { event ->
+            busy = false
+            if (event.status.state == "succeeded") saved() else failure = event
+        })
+    }
+}
+
+@Composable
+private fun GroupSave.Status(ink: Ink) {
+    val failed = failure
+    val label =
+        when {
+            failed != null ->
+                failed.status.error?.let { stringResource(storageLabel(it)) }
+                    ?: if (failed.status.state == "outcome_unknown") {
+                        stringResource(R.string.queue_outcome_unknown)
+                    } else {
+                        stringResource(R.string.queue_failed, failed.failureCode().orEmpty())
+                    }
+            busy -> stringResource(R.string.queue_queued)
+            else -> null
+        }
+    if (label != null) Text(label, Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = ink.muted)
+}
+
 @Composable
 private fun EditGroupPage(
     chat: String,
@@ -2762,6 +2809,7 @@ private fun EditGroupPage(
     onBack: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val profile = host.state.profiles[chat]
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2790,18 +2838,18 @@ private fun EditGroupPage(
         return
     }
     Over(onBack) {
-        val ready = name.trim().isNotEmpty()
+        val ready = name.trim().isNotEmpty() && !saving.busy
         PageBar(stringResource(R.string.group_edit), ink, onBack) {
             IconButton(stringResource(R.string.group_save), {
                 if (ready) {
                     val said = rules.trim().ifEmpty { null }
-                    host.engine.send(Command.ChatProfile(chat, name.trim(), bio.trim().ifEmpty { null }, usable(links), said))
-                    // Their writer has seen them, chosen by the author.
-                    if (said != null) markRulesShown(context, host.me(), chat, null)
-                    onBack()
+                    saving.write(Command.ChatProfile(chat, name.trim(), bio.trim().ifEmpty { null }, usable(links), said)) {
+                        onBack()
+                    }
                 }
             }, 44.dp) { Glyph(Glyphs.check, if (ready) kit.accent else ink.muted, 26.dp) }
         }
+        saving.Status(ink)
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -2867,6 +2915,7 @@ private fun AddPeoplePage(
     onBack: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val members = membersOf(chat, host)
     val picked = remember { mutableStateListOf<String>() }
     var query by remember { mutableStateOf("") }
@@ -2881,11 +2930,11 @@ private fun AddPeoplePage(
             onBack,
             sub = if (picked.isEmpty()) null else pluralStringResource(R.plurals.group_picked, picked.size, picked.size),
         ) {
-            BarWord(stringResource(R.string.group_add), picked.isNotEmpty()) {
-                host.engine.send(Command.AddMembers(chat, picked.toList()))
-                onBack()
+            BarWord(stringResource(R.string.group_add), picked.isNotEmpty() && !saving.busy) {
+                saving.write(Command.AddMembers(chat, picked.toList()), saved = onBack)
             }
         }
+        saving.Status(ink)
         PeoplePicker(me, people, known, found, picked, query, {
             query = it
         }, ink, Modifier.weight(1f), members.orEmpty().map { it.account }.toSet())
@@ -2904,6 +2953,7 @@ internal fun TopicsSheet(
     onClose: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val groups = host.state
     val kit = kit()
     val start = remember(chat) { groups.topics(chat) }
@@ -2928,13 +2978,25 @@ internal fun TopicsSheet(
             )
             IconButton(stringResource(R.string.group_save), {
                 if (changed) {
-                    host.engine.send(
-                        Command.Topics(chat, groups.info(chat)?.topicsOn ?: true, list.mapIndexed { at, t -> t.copy(place = at.toLong()) }),
+                    saving.write(
+                        Command.Topics(
+                            chat,
+                            groups.info(chat)?.topicsOn ?: true,
+                            list.mapIndexed {
+                                    at,
+                                    topic,
+                                ->
+                                topic.copy(place = at.toLong())
+                            },
+                        ),
+                        saved = onClose,
                     )
+                } else if (!saving.busy) {
+                    onClose()
                 }
-                onClose()
             }, 44.dp) { Glyph(Glyphs.check, if (changed) kit.accent else ink.muted, 24.dp) }
         }
+        saving.Status(ink)
         Row(
             Modifier.fillMaxWidth().background(kit.card).heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -3145,6 +3207,7 @@ internal fun InvitationPage(
     onBack: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val groups = host.state
     val ink = ink()
     val invitation = groups.invitations[chat]
@@ -3152,7 +3215,7 @@ internal fun InvitationPage(
     invitation ?: return
     val name = invitation.name.orEmpty()
     val channel = invitation.type == TYPE_CHANNEL
-    val joining = groups.joining[chat] == true
+    val joining = saving.busy
     val inviter = personName(invitation.inviter, people)
     Over(onBack) {
         CardBar(chat, name, stringResource(R.string.group_invitation), ink, onBack, invitation.blurhash)
@@ -3164,6 +3227,7 @@ internal fun InvitationPage(
                 ink,
                 invitation.blurhash,
             ) {
+                saving.Status(ink)
                 invitation.note?.takeIf { it.isNotBlank() }?.let { Quote(it, ink) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     WideButton(
@@ -3173,8 +3237,7 @@ internal fun InvitationPage(
                         enabled = !joining,
                         modifier = Modifier.weight(1f),
                     ) {
-                        host.engine.send(Command.AnswerInvite(chat, false))
-                        onBack()
+                        saving.write(Command.AnswerInvite(chat, false), saved = onBack)
                     }
                     WideButton(
                         stringResource(if (channel) R.string.channel_subscribe else R.string.group_join),
@@ -3182,8 +3245,7 @@ internal fun InvitationPage(
                         busy = joining,
                         modifier = Modifier.weight(1f),
                     ) {
-                        groups.joining[chat] = true
-                        host.engine.send(Command.AnswerInvite(chat, true))
+                        saving.write(Command.AnswerInvite(chat, true), saved = onBack)
                     }
                 }
                 Text(
@@ -3211,6 +3273,7 @@ internal fun FoundPage(
     onBack: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine) { GroupSave(host.engine) }
     val groups = host.state
     val ink = ink()
     val kit = kit()
@@ -3227,6 +3290,7 @@ internal fun FoundPage(
         CardBar(chat, name, sub, ink, onBack)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             MiddleCard(chat, name, findable, ink) {
+                if (!noting) saving.Status(ink)
                 if (!bio.isNullOrBlank()) Quote(bio, ink)
                 when (asked?.state) {
                     "waiting" -> {
@@ -3246,7 +3310,7 @@ internal fun FoundPage(
                             textAlign = TextAlign.Center,
                         )
                         WideButton(stringResource(R.string.group_cancel_request), ink, strong = false, big = true, tone = kit.red) {
-                            host.engine.send(Command.CancelAsk(chat))
+                            saving.write(Command.CancelAsk(chat))
                         }
                     }
                     "declined" -> {
@@ -3280,9 +3344,9 @@ internal fun FoundPage(
                 Text(stringResource(R.string.group_ask_join), color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Field(note, { note = it }, stringResource(R.string.group_ask_note), ink, single = false, max = NOTE_MAX, count = true)
                 Text(stringResource(R.string.group_ask_note_help), color = ink.muted, fontSize = 12.5.sp)
-                WideButton(stringResource(R.string.group_ask_send), ink, big = true) {
-                    host.engine.send(Command.AskToJoin(chat, note.trim().ifEmpty { null }))
-                    noting = false
+                saving.Status(ink)
+                WideButton(stringResource(R.string.group_ask_send), ink, big = true, enabled = !saving.busy) {
+                    saving.write(Command.AskToJoin(chat, note.trim().ifEmpty { null })) { noting = false }
                 }
             }
         }
@@ -4185,6 +4249,7 @@ private fun TopicEditPage(
     onBack: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
+    val saving = remember(host.engine, chat) { GroupSave(host.engine) }
     val groups = host.state
     val profile = groups.topicProfile(chat, topic)
     val context = LocalContext.current
@@ -4218,28 +4283,34 @@ private fun TopicEditPage(
         return
     }
     Over(onBack) {
-        val ready = !naming || name.trim().isNotEmpty()
+        val ready = !saving.busy && (!naming || name.trim().isNotEmpty())
         PageBar(stringResource(R.string.topic_edit), ink, onBack) {
             IconButton(stringResource(R.string.group_save), {
                 if (ready) {
                     val info = groups.info(chat)
-                    if (naming && info != null && name.trim() != start) {
-                        host.engine.send(
-                            Command.Topics(
-                                chat,
-                                info.topicsOn,
-                                groups.topics(chat).map { if (it.id == topic) it.copy(name = name.trim()) else it },
-                            ),
-                        )
-                    }
+                    val rename =
+                        if (naming && info != null && name.trim() != start) {
+                            host.engine.submit(
+                                Command.Topics(
+                                    chat,
+                                    info.topicsOn,
+                                    groups.topics(chat).map { if (it.id == topic) it.copy(name = name.trim()) else it },
+                                ),
+                            )
+                        } else {
+                            null
+                        }
                     val said = rules.trim().ifEmpty { null }
-                    host.engine.send(Command.TopicProfile(chat, wireTopic(topic), bio.trim().ifEmpty { null }, usable(links), said))
-                    // Their writer has seen them, chosen by the author.
-                    if (said != null) markRulesShown(context, host.me(), chat, topic)
-                    onBack()
+                    saving.write(
+                        Command.TopicProfile(chat, wireTopic(topic), bio.trim().ifEmpty { null }, usable(links), said),
+                        dependsOn = listOfNotNull(rename),
+                    ) {
+                        onBack()
+                    }
                 }
             }, 44.dp) { Glyph(Glyphs.check, if (ready) kit.accent else ink.muted, 26.dp) }
         }
+        saving.Status(ink)
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -4336,6 +4407,10 @@ internal fun NewTopicPage(
     var photo by remember { mutableStateOf<Bitmap?>(null) }
     var cropping by remember { mutableStateOf<Bitmap?>(null) }
     var making by remember { mutableStateOf(false) }
+    var createId by remember { mutableStateOf<String?>(null) }
+    var draftId by remember { mutableStateOf<String?>(null) }
+    var created by remember { mutableStateOf<String?>(null) }
+    var refusal by remember { mutableStateOf<Event.Outbox?>(null) }
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             if (uri != null) scope.launch { cropping = withContext(Dispatchers.IO) { forCrop(context, uri) } }
@@ -4354,36 +4429,71 @@ internal fun NewTopicPage(
         PageBar(stringResource(R.string.group_new_topic), ink, onBack) {
             BarWord(stringResource(R.string.group_create), ready) {
                 making = true
-                groups.askTopicId(chat, host.engine) { id ->
-                    val trimmed = name.trim()
-                    groups.topicNames[chat] = groups.topicNames[chat].orEmpty() + (id to trimmed)
-                    host.engine.send(
-                        Command.Topics(
-                            chat,
-                            info.topicsOn,
-                            groups.topics(chat) + TopicName(id, trimmed, groups.topics(chat).size.toLong()),
-                        ),
-                    )
-                    val body = bio.trim().ifEmpty { null }
-                    val said = rules.trim().ifEmpty { null }
-                    val kept = usable(links)
-                    if (body != null || said != null || kept.isNotEmpty()) {
-                        host.engine.send(
-                            Command.TopicProfile(chat, id, body, kept, said),
-                        )
-                    }
-                    // Their writer has seen them, chosen by the author.
-                    if (said != null) markRulesShown(context, host.me(), chat, id)
-                    if (options.options != TopicOptionsBody()) host.engine.send(Command.TopicOptions(chat, id, options.options))
-                    photo?.let { square ->
-                        scope.launch {
-                            val (jpeg, thumbnail) = withContext(Dispatchers.Default) { encode(square) }
-                            if (jpeg != null) host.engine.send(Command.TopicPhoto(chat, id, jpeg, thumbnail))
+                refusal = null
+                val installed = created
+                val draft = installed ?: draftId ?: host.engine.localId().also { draftId = it }
+                val parent = if (installed == null) createId ?: Core.ulid().also { createId = it } else null
+                val wantedName = name.trim()
+                val body = bio.trim().ifEmpty { null }
+                val said = rules.trim().ifEmpty { null }
+                val kept = usable(links)
+                val wantedOptions = options.options
+                val portrait = photo
+                scope.launch {
+                    val writes =
+                        buildList<Command> {
+                            if (body != null || said != null || kept.isNotEmpty()) {
+                                add(Command.TopicProfile(chat, draft, body, kept, said))
+                            }
+                            if (wantedOptions != TopicOptionsBody()) add(Command.TopicOptions(chat, draft, wantedOptions))
+                            if (portrait != null) {
+                                val (jpeg, thumbnail) = withContext(Dispatchers.Default) { encode(portrait) }
+                                if (jpeg != null) add(Command.TopicPhoto(chat, draft, jpeg, thumbnail))
+                            }
+                        }
+                    var remaining = writes.size + if (parent == null) 0 else 1
+
+                    fun complete(event: Event.Outbox) {
+                        remaining--
+                        if (event.status.state != "succeeded" && refusal == null) refusal = event
+                        if (remaining == 0) {
+                            making = false
+                            if (refusal == null) {
+                                created?.let(onMade)
+                            }
                         }
                     }
-                    onMade(id)
+                    if (parent != null) {
+                        host.engine.submit(
+                            Command.Topics(
+                                chat,
+                                info.topicsOn,
+                                groups.topics(chat) + TopicName(draft, wantedName, groups.topics(chat).size.toLong()),
+                            ),
+                            id = parent,
+                            finished = {
+                                created = it.allocated[draft] ?: created
+                                complete(it)
+                            },
+                        )
+                    }
+                    for (write in writes) host.engine.submit(write, dependsOn = listOfNotNull(parent), finished = ::complete)
+                    if (remaining == 0) {
+                        making = false
+                        created?.let(onMade)
+                    }
                 }
             }
+        }
+        if (making) {
+            Text(stringResource(R.string.queue_queued), Modifier.padding(horizontal = 16.dp), color = ink.muted)
+        }
+        refusal?.let {
+            val code = it.failureCode().orEmpty()
+            val reason =
+                it.status.error?.let { error -> stringResource(storageLabel(error)) }
+                    ?: stringResource(R.string.queue_failed, code)
+            Text(reason, Modifier.padding(horizontal = 16.dp), color = ink.text)
         }
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),

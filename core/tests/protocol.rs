@@ -325,6 +325,7 @@ fn every_client_frame_has_the_agreed_shape() {
 #[test]
 fn every_server_frame_has_the_agreed_shape() {
     let removed = MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat: ulid(CHAT),
@@ -488,10 +489,11 @@ fn every_server_frame_has_the_agreed_shape() {
         ),
         (
             ServerFrame::Welcome {
+                id: ulid(ID),
                 chat: ulid(CHAT),
                 body: Bytes(vec![1]),
             },
-            json!({"type": "welcome", "chat": CHAT, "body": "AQ=="}),
+            json!({"type": "welcome", "id": ID, "chat": CHAT, "body": "AQ=="}),
         ),
         (
             ServerFrame::Typing {
@@ -567,6 +569,7 @@ fn a_removed_message_has_no_header_and_a_stored_one_verifies_after_the_wire() {
     let signature = device.sign(&header, b"hello").unwrap();
 
     let frame = MessageFrame {
+        hidden: false,
         thread_seq: None,
         topic: None,
         chat: header.chat,

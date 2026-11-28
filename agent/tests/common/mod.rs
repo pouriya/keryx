@@ -459,7 +459,7 @@ impl Agent {
     /// Waits until it is connected with its key packages up, so a chat can be started with it.
     pub fn wait_ready(&self) {
         self.wait_log("\"message\":\"connected\"", 1);
-        self.wait_log("\"path\":\"/api/v1/key_packages\"", 2);
+        self.wait_log("\"path\":\"/api/v1/key_packages\"", 1);
     }
 }
 
