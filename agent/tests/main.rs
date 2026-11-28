@@ -51,7 +51,7 @@ fn the_template_is_fine() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "agent.toml is fine: 1 wake rule, 0 skills\n"
+        "agent.toml is fine: 0 wake rules, 0 skills\n"
     );
     assert!(output.stderr.is_empty());
 }
@@ -185,7 +185,7 @@ fn the_template_with_every_commented_part_on_is_fine() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "agent.toml is fine: 2 wake rules, 0 skills\n"
+        "agent.toml is fine: 1 wake rule, 0 skills\n"
     );
 }
 
@@ -284,7 +284,7 @@ fn every_system_template_is_compiled_and_tested_before_startup() {
     let (_, after) = rest.split_once("\n\"\"\"\n").unwrap();
     let body = format!(
         "{before}\nsystem = '{{{{ not_a_template_variable }}}}'\n{after}\
-         \n[wake.prompt]\nsystem = '{{{{ owner.missing_field }}}}'\n\
+         \n[[wake]]\naction = \"wake\"\n[wake.prompt]\nsystem = '{{{{ owner.missing_field }}}}'\n\
          [[wake]]\naction = \"ignore\"\n[wake.prompt]\nsystem = '{{% if nickname_list %}}'\n"
     );
     let output = check(&body);
@@ -325,7 +325,7 @@ fn a_missing_required_key_stops() {
 
 #[test]
 fn every_problem_is_listed_at_once() {
-    let body = TEMPLATE
+    let mut body = TEMPLATE
         .replace(
             "url = \"http://127.0.0.1:7777\"",
             "url = \"ws://127.0.0.1:7777\"",
@@ -344,13 +344,12 @@ fn every_problem_is_listed_at_once() {
         .replace(
             "# [skills]\n# directory = \"/var/lib/keryx-agent/skills\"",
             "[skills]\ndirectory = \"skills\"",
-        )
-        .replace(
-            "[[wake]]\nchat_type = [\"direct\"]\naction = \"wake\"",
-            "[[wake]]\nchat_type = [\"room\"]\ncontent_kind = [\"gif\"]\nevent = [\"poke\"]\n\
-             chat = [\"nope\"]\ntopic = [\"01JC0000000000000000000000\", \"bad\"]\n\
-             script = \"wake.star\"\naction = \"maybe\"",
         );
+    body.push_str(
+        "\n[[wake]]\nchat_type = [\"room\"]\ncontent_kind = [\"gif\"]\nevent = [\"poke\"]\n\
+         chat = [\"nope\"]\ntopic = [\"01JC0000000000000000000000\", \"bad\"]\n\
+         script = \"wake.star\"\naction = \"maybe\"\n",
+    );
     let output = check(&body);
     assert!(!output.status.success());
     let stderr = text(&output.stderr);
@@ -381,7 +380,9 @@ fn every_problem_is_listed_at_once() {
 
 #[test]
 fn an_empty_wake_list_is_refused() {
-    let output = check(&TEMPLATE.replace("chat_type = [\"direct\"]", "chat_type = []"));
+    let output = check(&format!(
+        "{TEMPLATE}\n[[wake]]\nchat_type = []\naction = \"wake\"\n"
+    ));
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("chat_type"));
 }

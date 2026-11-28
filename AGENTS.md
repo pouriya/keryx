@@ -142,6 +142,11 @@ Delete this section when it stops being true.
   saved both chats and its snapshot in SQLite, and reused them after a restart. The server
   retired its bootstrap and Welcomes. The final signed APK with both native ABIs was installed
   over that test account.
+- **Agent wake defaults.** The shipped configuration has zero active wake rules. Direct chats
+  and groups of at most two accounts wake on messages. Larger groups, channels and unknown group
+  sizes require a mention or direct reply. Explicit rules replace the defaults and can allow
+  unaddressed messages per rule. The agent's full gate passed all 87 tests, including live changes
+  to group size and the per-rule override. See [agent/AGENTS.md](agent/AGENTS.md#waking).
 
 ## Layout
 

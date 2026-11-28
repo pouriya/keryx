@@ -284,6 +284,9 @@ pub struct WakeRule {
     pub event: Vec<String>,
     pub mentions_me: Option<bool>,
     pub replies_to_me: Option<bool>,
+    /// Let this rule wake on ordinary messages that do not address the agent.
+    #[serde(default)]
+    pub allow_unaddressed: bool,
     /// A Starlark file defining `wake(event)`.
     pub script: Option<PathBuf>,
     /// Send an encrypted message to the owner for each script failure.
@@ -1249,7 +1252,7 @@ impl Agent {
                     continue;
                 }
                 _ if row.deferred => Some(None),
-                _ => self.decide(&row).map(Some),
+                _ => self.decide(&row),
             };
             match wakes {
                 Some(rule) => {
@@ -1279,9 +1282,15 @@ impl Agent {
         sorted
     }
 
-    /// The rule that wakes the loop for an event, or none when it is ignored. The first rule that
-    /// matches decides; no match ignores.
-    fn decide(&self, row: &EventRow) -> Option<usize> {
+    /// Decides whether to wake and which rule supplies the overrides, if any.
+    fn decide(&self, row: &EventRow) -> Option<Option<usize>> {
+        let unaddressed = row.kind == EventKind::Message
+            && row.body["mentions_me"].as_bool() != Some(true)
+            && row.body["replies_to_me"].as_bool() != Some(true)
+            && lock(&self.env.shared.view).needs_address(row.chat);
+        if self.env.settings.wake.is_empty() {
+            return (row.kind == EventKind::Message && !unaddressed).then_some(None);
+        }
         for (index, rule) in self.env.settings.wake.iter().enumerate() {
             if !self.conditions(rule, row) {
                 continue;
@@ -1359,10 +1368,8 @@ impl Agent {
                     }
                 }
             }
-            if rule.action == "wake" {
-                return Some(index);
-            }
-            return None;
+            return (rule.action == "wake" && (!unaddressed || rule.allow_unaddressed))
+                .then_some(Some(index));
         }
         None
     }

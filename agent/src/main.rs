@@ -119,6 +119,7 @@ fn read_configuration(path: &Path, check_skills: bool) -> anyhow::Result<Setting
         .optional("event", List::new().min_len(1))
         .optional_any("mentions_me")
         .optional_any("replies_to_me")
+        .optional_any("allow_unaddressed")
         .optional_any("script")
         .optional_any("report_failure")
         .required_any("action")

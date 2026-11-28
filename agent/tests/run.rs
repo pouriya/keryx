@@ -684,6 +684,129 @@ fn a_failing_wake_rule_can_open_the_owners_chat_to_report_each_failure() {
     assert!(owner.pump(500, "msg ").is_empty());
 }
 
+/// The new group or channel's ID once the owner device has its keys.
+fn created_group(owner: &mut Drive, command: &str) -> String {
+    owner.pump(100, "ready ");
+    owner.send(command);
+    owner.expect("chat ");
+    owner.expect("ready ")[6..].to_string()
+}
+
+#[test]
+fn default_wakes_follow_group_membership_and_require_addressing_in_channels() {
+    let mut world = World::start(|_, _| text("done"), "", "# Built-in wake policy\n");
+    let mut sara = Drive::sign_up(&world.server, "sara", SARA_WORDS);
+    sara.pump(500, "ready ");
+    world.owner.send("say direct message");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(1);
+    assert_eq!(
+        event_texts(&events_of(&requests[0]).unwrap()),
+        ["direct message"]
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+
+    let group = created_group(&mut world.owner, "group Crew helper_agent");
+    world.owner.send(&format!("use {group}"));
+    world.owner.expect("using ");
+    world.owner.send("say small group message");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(2);
+    assert_eq!(chat_of(&requests[1]), group);
+    assert_eq!(
+        event_texts(&events_of(&requests[1]).unwrap()),
+        ["small group message"]
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 2);
+
+    world.owner.send(&format!("use {group}"));
+    world.owner.expect("using ");
+    world.owner.send("add sara");
+    world.owner.expect("add asked");
+    world.owner.send(&format!("use {group}"));
+    world.owner.expect("using ");
+    world.owner.send("say large group chatter");
+    world.owner.expect("sent");
+    world.owner.send("mention helper_agent group request");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(3);
+    assert_eq!(
+        event_texts(&events_of(&requests[2]).unwrap()),
+        ["@helper_agent group request"]
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 3);
+
+    world.owner.send(&format!("use {group}"));
+    world.owner.expect("using ");
+    world.owner.send("remove sara");
+    world.owner.expect("remove asked");
+    world.owner.send(&format!("use {group}"));
+    world.owner.expect("using ");
+    world.owner.send("say small again");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(4);
+    assert_eq!(
+        event_texts(&events_of(&requests[3]).unwrap()),
+        ["small again"]
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 4);
+
+    let channel = created_group(&mut world.owner, "channel Updates helper_agent");
+    world.owner.send(&format!("use {channel}"));
+    world.owner.expect("using ");
+    world.owner.send("say channel announcement");
+    world.owner.expect("sent");
+    world.owner.send("mention helper_agent channel request");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(5);
+    assert_eq!(
+        event_texts(&events_of(&requests[4]).unwrap()),
+        ["@helper_agent channel request"]
+    );
+    assert_eq!(settled(&world, 500), 5);
+}
+
+#[test]
+fn a_custom_rule_must_opt_in_to_unaddressed_group_messages() {
+    let mut world = World::start(
+        |_, _| text("done"),
+        "",
+        "[[wake]]\nchat_type = [\"group\"]\nevent = [\"message\"]\nsender = [\"sara\"]\n\
+         allow_unaddressed = true\naction = \"wake\"\n\
+         [[wake]]\nchat_type = [\"group\"]\nevent = [\"message\"]\naction = \"wake\"\n",
+    );
+    let mut sara = Drive::sign_up(&world.server, "sara", SARA_WORDS);
+    sara.pump(500, "ready ");
+    world
+        .owner
+        .send("say configured rules replace the direct default");
+    world.owner.expect("sent");
+    let chat = created_group(&mut world.owner, "group Crew helper_agent sara");
+    world.owner.send(&format!("use {chat}"));
+    world.owner.expect("using ");
+    world.owner.send("say filtered by the address requirement");
+    world.owner.expect("sent");
+    world.owner.send("mention helper_agent addressed");
+    world.owner.expect("sent");
+    let requests = world.llm.wait_for(1);
+    assert_eq!(
+        event_texts(&events_of(&requests[0]).unwrap()),
+        ["@helper_agent addressed"]
+    );
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+
+    sara.pump(1000, "ready ");
+    sara.send(&format!("use {chat}"));
+    sara.expect("using ");
+    sara.send("say allowed by the rule");
+    sara.expect("sent");
+    let requests = world.llm.wait_for(2);
+    assert_eq!(
+        event_texts(&events_of(&requests[1]).unwrap()),
+        ["allowed by the rule"]
+    );
+}
+
 #[test]
 fn group_events_wake_on_being_added_and_on_mentions() {
     let mut world = World::start(

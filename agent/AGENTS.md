@@ -382,10 +382,16 @@ use the same red Busy presence.
 
 ## Waking
 
+- **Default wakes, chosen by the author:** the shipped config has no active `[[wake]]` rules.
+  Incoming message events wake in direct chats and groups of at most two accounts including the
+  agent. In larger groups, channels of any size and chats whose size is unknown, a message must
+  mention the agent or reply directly to its message. Group size comes from the current server
+  chat list and newer membership lines. Cached membership is treated as unknown on disconnect.
 - **Ordered `[[wake]]` rules, first match wins, chosen by the author**, each matching on any of chat
   ids, chat type, folder, topic, thread, sender usernames, content kind, event kind, mentions me and
-  replies to me, with action wake or ignore. No match ignores. A rule may override the prompts and the
-  context size.
+  replies to me, with action wake or ignore. Configured rules replace the default wakes. No match
+  ignores. A matched `wake` rule needs `allow_unaddressed = true` to wake on messages that would
+  otherwise require a mention or reply. A rule may override the prompts and the context size.
 - **Its keys, chosen by the author:** lists `chat` (chat ids), `chat_type` (`self`, `direct`, `group`,
   `channel`), `folder` (names, folded as search folds), `topic` (topic ids), `sender` (usernames),
   `content_kind` and `event` (`message`, `reaction`, `answer`, `ack`, `added`, `removed`, `invitation`,
@@ -412,8 +418,7 @@ use the same red Busy presence.
   sending device and time for the wake rules.
 - **Wake scripts have separate background limits, chosen by the author.**
   `[context_limits.wake_script]` has `count = 10` and `bytes = "16KiB"` by default.
-- **An invitation wakes the loop to decide, chosen by the author**, which accepts or declines it from
-  Starlark.
+- A matching invitation rule can wake the loop to decide whether to accept or decline from Starlark.
 
 ## Schedules
 
@@ -748,15 +753,13 @@ runs_keep = "90d"                    # run logs older than this go. Unset: kept 
 # [secrets]
 # github = { value = "...", hosts = ["api.github.com"] }
 
-[[wake]]
-chat_type = ["direct"]
-action = "wake"
-
+# Configure wake rules only to replace the built-in policy described under Waking.
 # [[wake]]
 # chat = ["01J..."]
 # sender = ["sara"]
 # event = ["message"]
 # mentions_me = true
+# allow_unaddressed = true           # let this rule wake on messages without a mention or reply
 # script = "/var/lib/keryx-agent/wake/sara.star"   # defines wake(event)
 # report_failure = false              # true: send each script failure to the owner in a direct chat
 # action = "wake"

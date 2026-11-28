@@ -183,11 +183,11 @@ runs_keep = "90d"                    # run logs older than this go. Unset: kept 
 # [secrets]
 # github = { value = "...", hosts = ["api.github.com"] }
 
-# Wake rules, in order: the first that matches an event decides. No match ignores it. Every condition
-# set must hold, any item of a list may match, and a rule with no conditions matches everything.
-[[wake]]
-chat_type = ["direct"]
-action = "wake"
+# Without wake rules, incoming messages wake the agent in direct chats and groups of up to two
+# accounts including the agent. In larger groups, channels, and chats of unknown size, a message
+# must mention the agent or reply directly to its message.
+# Configured rules replace those defaults. The first match decides and no match ignores the event.
+# Every condition set must hold, any item of a list may match, and no conditions matches everything.
 
 # [[wake]]
 # chat = ["01J..."]                  # chat ids
@@ -203,6 +203,7 @@ action = "wake"
 #                                    # invitation | join_request | edit | delete
 # mentions_me = true
 # replies_to_me = true
+# allow_unaddressed = true           # let this rule wake on messages without a mention or reply
 # script = "/var/lib/keryx-agent/wake/sara.star"   # defines wake(event)
 # report_failure = false              # true: send each script failure to the owner in a direct chat
 # action = "wake"                    # wake | ignore

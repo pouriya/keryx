@@ -18,17 +18,17 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 <!-- coverage:start -->
 | File | Lines | Covered | Coverage |
 |------|------:|--------:|---------:|
-| `src/connect.rs` | 1866 | 1332 | 71.38% |
+| `src/connect.rs` | 1920 | 1380 | 71.88% |
 | `src/index.rs` | 839 | 692 | 82.48% |
 | `src/llm.rs` | 166 | 147 | 88.55% |
-| `src/main.rs` | 353 | 339 | 96.03% |
+| `src/main.rs` | 354 | 340 | 96.05% |
 | `src/normalize.rs` | 188 | 157 | 83.51% |
-| `src/run.rs` | 1885 | 1632 | 86.58% |
+| `src/run.rs` | 1890 | 1637 | 86.61% |
 | `src/schedule.rs` | 119 | 119 | 100.00% |
 | `src/script.rs` | 3773 | 2561 | 67.88% |
 | `src/speech.rs` | 248 | 228 | 91.94% |
-| `src/store.rs` | 1596 | 1314 | 82.33% |
-| **Total** | **11033** | **8521** | **77.23%** |
+| `src/store.rs` | 1596 | 1312 | 82.21% |
+| **Total** | **11093** | **8573** | **77.28%** |
 <!-- coverage:end -->
 
 ## Rules

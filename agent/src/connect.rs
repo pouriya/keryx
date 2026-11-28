@@ -185,6 +185,8 @@ pub struct ChatView {
     pub topic_options: HashMap<Ulid, (TopicOptionsBody, Vec<Ulid>)>,
     pub findable: Option<FindableItem>,
     pub member_list: Option<Vec<MemberItem>>,
+    /// Other current accounts, from the latest server chat list and newer membership lines.
+    wake_members: Option<(u64, HashSet<Ulid>)>,
     /// Its newest content, opened.
     pub preview: Option<Value>,
     /// Ready to send in.
@@ -212,6 +214,21 @@ pub struct View {
 }
 
 impl View {
+    /// Whether an ordinary message must address the agent to wake it by default.
+    pub fn needs_address(&self, chat: Option<Ulid>) -> bool {
+        let Some(chat) = chat.and_then(|chat| self.chats.get(&chat)) else {
+            return true;
+        };
+        match chat.item.chat_type {
+            ChatType::SelfChat | ChatType::Direct => false,
+            ChatType::Group => chat
+                .wake_members
+                .as_ref()
+                .is_none_or(|(_, accounts)| accounts.len() > 1),
+            ChatType::Channel => true,
+        }
+    }
+
     /// A person by account, as results name one: id, username and display name.
     pub fn person(&self, account: Ulid) -> Value {
         let known = self.accounts.get(&account);
@@ -1763,13 +1780,25 @@ impl Driver {
     fn view_event(&mut self, event: &Event) {
         let mut view = lock(&self.shared.view);
         match event {
+            Event::Offline | Event::LoggedOut => {
+                for chat in view.chats.values_mut() {
+                    chat.wake_members = None;
+                }
+            }
             Event::Chats { chat_list } | Event::ChatPreviews { chat_list, .. } => {
                 let mut present = HashSet::new();
+                let fresh = matches!(event, Event::Chats { .. }) && view.connected;
                 for item in chat_list {
                     present.insert(item.chat);
                     let topics_on = item.topics_on;
                     let options = item.options.clone();
                     let findable = item.findable.clone();
+                    let wake_members = (fresh && item.chat_type == ChatType::Group).then(|| {
+                        (
+                            item.last_seq.unwrap_or(0),
+                            item.mark_list.iter().map(|mark| mark.account).collect(),
+                        )
+                    });
                     match view.chats.get_mut(&item.chat) {
                         Some(chat) => {
                             chat.item = item.clone();
@@ -1778,6 +1807,9 @@ impl Driver {
                                 chat.options = options;
                             }
                             chat.findable = findable;
+                            if fresh {
+                                chat.wake_members = wake_members;
+                            }
                         }
                         None => {
                             let profile = self.unlisted_profiles.remove(&item.chat);
@@ -1796,6 +1828,7 @@ impl Driver {
                                     topic_options: HashMap::new(),
                                     findable,
                                     member_list: None,
+                                    wake_members,
                                     preview: None,
                                     ready: false,
                                 },
@@ -1805,6 +1838,42 @@ impl Driver {
                 }
                 view.chats.retain(|chat, _| present.contains(chat));
                 self.shared.chats_changed.notify_one();
+            }
+            Event::Line {
+                chat,
+                seq,
+                account,
+                action,
+                account_list,
+                ..
+            } => {
+                let me = view.account;
+                if let Some((through, accounts)) = view
+                    .chats
+                    .get_mut(chat)
+                    .and_then(|chat| chat.wake_members.as_mut())
+                    && seq > through
+                {
+                    match action {
+                        LineAction::Added | LineAction::LetIn => {
+                            accounts
+                                .extend(account_list.iter().copied().filter(|id| Some(*id) != me));
+                        }
+                        LineAction::Joined if Some(*account) != me => {
+                            accounts.insert(*account);
+                        }
+                        LineAction::Removed => {
+                            for account in account_list {
+                                accounts.remove(account);
+                            }
+                        }
+                        LineAction::Left => {
+                            accounts.remove(account);
+                        }
+                        _ => {}
+                    }
+                    *through = *seq;
+                }
             }
             Event::ChatReady { chat } => {
                 if let Some(view_chat) = view.chats.get_mut(chat) {

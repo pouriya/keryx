@@ -485,7 +485,7 @@ pub struct World {
 }
 
 /// `agent.toml` for a test: `sections` go after `[prompt]`, and `wake` holds the `[[wake]]` rules,
-/// the template's one when empty.
+/// an explicit direct-only rule when empty.
 pub fn configuration(
     server: &Server,
     llm: &FakeLlm,
