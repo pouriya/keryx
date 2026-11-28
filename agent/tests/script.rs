@@ -1492,7 +1492,10 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 [ "$(cat "$input")" = OggS ] || exit 1
-[ "$language" = en ] || exit 1
+if [ "$language" != en ]; then
+    printf '%s\n' 'Error: cannot decode Ogg Opus input' 'Caused by:' '    0: invalid Ogg Opus page position' '    1: private-stt-diagnostic' >&2
+    exit 1
+fi
 printf '%s\n' '{"text":"hello","segments":[{"text":"hello","start_us":0,"end_us":250000}]}'
 "#,
     )
@@ -1520,7 +1523,10 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 printf 'OggS' > "$output"
-[ "$(cat)" = 'سلام' ] && [ "$voice" = woman ] || exit 1
+if [ "$(cat)" != 'سلام' ] || [ "$voice" != woman ]; then
+    printf '%s\n' 'Error: cannot write Ogg Opus output' 'private-tts-diagnostic' >&2
+    exit 1
+fi
 printf '%s\n' '{{"duration_ms":250,"waveform":{}}}'
 "#,
             json!(vec![128; 64])
@@ -1552,6 +1558,7 @@ show(keryx.send_files("$CHAT", [path], voice_preview={"duration_ms": 250, "wavef
 show(keryx.send_files("$CHAT", [path, path], voice_preview=preview))
 show(keryx.send_files("$CHAT", [path], kind="file", voice_preview=preview))
 show(keryx.send_files("$CHAT", [path], voice_preview=preview))
+show(speech.transcribe(path))
 "#])),
         &format!("{stt_config}{tts_config}"),
         "",
@@ -1571,6 +1578,24 @@ show(keryx.send_files("$CHAT", [path], voice_preview=preview))
         assert_eq!(step.code(at), "bad_argument");
     }
     let seq = step.value(9)["seq"].as_u64().unwrap();
+    assert_eq!(step.code(10), "internal");
+    let log = world.agent.log();
+    for (operation, diagnostic) in [
+        ("speech.transcribe", "invalid Ogg Opus page position"),
+        ("speech.synthesize", "cannot write Ogg Opus output"),
+    ] {
+        assert!(log.lines().any(|line| {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            value["msg"] == "Speech call failed"
+                && value["operation"] == operation
+                && value["stage"] == "process"
+                && value["diagnostic"] == diagnostic
+        }));
+    }
+    assert!(!log.contains("private-stt-diagnostic"));
+    assert!(!log.contains("private-tts-diagnostic"));
     let chat = Ulid::parse(&world.chat).unwrap();
     let received = world.owner.pump_until(&format!("msg {chat} {seq} "));
     assert!(received.contains("kind=Some(Voice)"), "{received}");

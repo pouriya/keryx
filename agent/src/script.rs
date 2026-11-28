@@ -728,6 +728,7 @@ pub struct Fail {
     code: String,
     message: String,
     extra: Map<String, Value>,
+    speech_error: Option<speech::Error>,
 }
 
 impl Fail {
@@ -748,6 +749,7 @@ fn fail(code: &str, message: impl Into<String>) -> Fail {
         code: code.to_string(),
         message: message.into(),
         extra: Map::new(),
+        speech_error: None,
     }
 }
 
@@ -1414,11 +1416,7 @@ impl Context {
             Ok(Err(id)) => {
                 action["queued"] = json!(id.to_string());
                 self.action(action);
-                Err(Fail {
-                    code: "queued".to_string(),
-                    message: id.to_string(),
-                    extra: Map::new(),
-                })
+                Err(fail("queued", id.to_string()))
             }
             Err(failed) => {
                 action["err"] = json!(failed.code);
@@ -1750,6 +1748,14 @@ fn builtin<'v>(
         Some(builtin) => {
             if builtin.reach != Reach::Read && matches!(context.mode, Mode::Wake) {
                 context.forbidden.set(true);
+                if name.starts_with("speech.") {
+                    tracing::error!(
+                        msg = "Speech call failed",
+                        operation = name,
+                        stage = "request",
+                        code = "forbidden"
+                    );
+                }
                 return Err(starlark::Error::new_other(WakeFailure::Forbidden));
             }
             match arguments(name, builtin, args, kwargs) {
@@ -1760,6 +1766,25 @@ fn builtin<'v>(
         None => Err(bad(format!("{name} is not a built-in"))),
     };
     let heap = eval.heap();
+    if name.starts_with("speech.")
+        && let Err(failed) = &result
+    {
+        let error = failed.speech_error.as_ref();
+        let (run, step) = match &context.mode {
+            Mode::Step { run, step, .. } => (Some(*run), Some(*step)),
+            Mode::Wake => (None, None),
+        };
+        tracing::error!(
+            msg = "Speech call failed",
+            operation = name,
+            stage = error.map_or("request", speech::Error::stage),
+            run = run.map(tracing::field::display),
+            step,
+            code = failed.code.as_str(),
+            error = error.map(tracing::field::display),
+            diagnostic = error.map(speech::Error::diagnostic),
+        );
+    }
     let (value, err) = match result {
         Ok(value) => (value, Value::Null),
         // A write that queued is a value, not an error.
@@ -4551,10 +4576,13 @@ fn file(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> {
 }
 
 fn speech_failure(error: speech::Error) -> Fail {
-    match error {
-        speech::Error::Timeout => fail("timeout", error.to_string()),
-        _ => fail("internal", error.to_string()),
-    }
+    let code = match error {
+        speech::Error::Timeout => "timeout",
+        _ => "internal",
+    };
+    let mut failed = fail(code, error.to_string());
+    failed.speech_error = Some(error);
+    failed
 }
 
 fn transcribe(context: &Context, args: &Args) -> Result<Value, Fail> {

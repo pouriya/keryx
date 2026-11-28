@@ -229,6 +229,7 @@ fn configured_speech_tools_must_be_available_and_compatible() {
     let output = check(&body);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("voice.stt: startup measurement failed"));
+    assert!(text(&output.stderr).contains("\"msg\":\"Speech startup probe failed\""));
 
     speech_cli(
         &binary,

@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const MEASURE_LIMIT: Duration = Duration::from_secs(20);
+const DIAGNOSTIC_LIMIT: usize = 4096;
 
 #[derive(Default, Deserialize)]
 pub struct Settings {
@@ -98,12 +99,35 @@ struct Source {
 pub enum Error {
     #[error("the speech command took too long")]
     Timeout,
-    #[error("the speech command failed with {0}")]
-    Exit(ExitStatus),
+    #[error("the speech command failed with {status}")]
+    Exit {
+        status: ExitStatus,
+        diagnostic: Option<&'static str>,
+    },
     #[error("the speech command could not be run: {0}")]
     Io(#[from] std::io::Error),
     #[error("the speech command returned an invalid result")]
-    Result,
+    Result(&'static str),
+}
+
+impl Error {
+    pub fn stage(&self) -> &'static str {
+        match self {
+            Self::Timeout | Self::Exit { .. } | Self::Io(_) => "process",
+            Self::Result(_) => "result",
+        }
+    }
+
+    pub fn diagnostic(&self) -> &str {
+        match self {
+            Self::Timeout => "speech deadline exceeded",
+            Self::Exit { diagnostic, .. } => {
+                diagnostic.unwrap_or("speech process exited unsuccessfully")
+            }
+            Self::Io(_) => "speech process I/O failed",
+            Self::Result(reason) => reason,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -152,6 +176,7 @@ impl Settings {
         {
             Ok(runtime) => runtime,
             Err(error) => {
+                tracing::error!(msg = "Could not start speech probe", %error);
                 problems.push(format!("could not start the voice probe: {error}"));
                 return;
             }
@@ -170,7 +195,7 @@ impl Settings {
                 Ok(())
             });
             if let Err(error) = result {
-                problems.push(format!("voice.stt: {error:#}"));
+                probe_failure("stt", &error, problems);
                 if matches!(error.downcast_ref::<Error>(), Some(Error::Timeout)) {
                     return;
                 }
@@ -190,10 +215,16 @@ impl Settings {
                 Ok(())
             });
             if let Err(error) = result {
-                problems.push(format!("voice.tts: {error:#}"));
+                probe_failure("tts", &error, problems);
             }
         }
     }
+}
+
+fn probe_failure(tool: &str, error: &anyhow::Error, problems: &mut Vec<String>) {
+    let diagnostic = error.downcast_ref::<Error>().map(Error::diagnostic);
+    tracing::error!(msg = "Speech startup probe failed", tool, stage = "startup", error = %format_args!("{error:#}"), diagnostic);
+    problems.push(format!("voice.{tool}: {error:#}"));
 }
 
 impl Tool {
@@ -308,13 +339,14 @@ impl Stt {
             limit,
         )
         .await?;
-        let transcript: Transcript = serde_json::from_slice(&bytes).map_err(|_| Error::Result)?;
+        let transcript: Transcript = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Result("invalid transcription JSON"))?;
         if transcript
             .segments
             .iter()
             .any(|segment| segment.end_us < segment.start_us)
         {
-            return Err(Error::Result);
+            return Err(Error::Result("transcription segment ends before it starts"));
         }
         Ok(transcript)
     }
@@ -347,13 +379,16 @@ impl Tts {
             limit,
         )
         .await?;
-        let preview: Preview = serde_json::from_slice(&bytes).map_err(|_| Error::Result)?;
-        if !preview.valid()
-            || !output
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        let preview: Preview = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Result("invalid synthesis preview JSON"))?;
+        if !preview.valid() {
+            return Err(Error::Result("invalid synthesis duration or waveform"));
+        }
+        if !output
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
         {
-            return Err(Error::Result);
+            return Err(Error::Result("synthesis output is missing or empty"));
         }
         Ok(preview)
     }
@@ -374,12 +409,12 @@ async fn execute(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        // The tool can include speech or input text in diagnostics.
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("stdout was piped");
+    let mut stderr = child.stderr.take().expect("stderr was piped");
     let exchange = async {
         let send = async {
             if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -396,11 +431,27 @@ async fn execute(
             stdout.read_to_end(&mut bytes).await?;
             Ok(bytes)
         };
-        tokio::try_join!(child.wait(), send, read)
+        let diagnostics = async {
+            let mut tail = Vec::new();
+            let mut chunk = [0; 1024];
+            loop {
+                let count = stderr.read(&mut chunk).await?;
+                if count == 0 {
+                    return Ok(tail);
+                }
+                let discard = (tail.len() + count).saturating_sub(DIAGNOSTIC_LIMIT);
+                tail.drain(..discard);
+                tail.extend_from_slice(&chunk[..count]);
+            }
+        };
+        tokio::try_join!(child.wait(), send, read, diagnostics)
     };
     match tokio::time::timeout(limit, exchange).await {
-        Ok(Ok((status, (), output))) if status.success() => Ok(output),
-        Ok(Ok((status, (), _))) => Err(Error::Exit(status)),
+        Ok(Ok((status, (), output, _))) if status.success() => Ok(output),
+        Ok(Ok((status, (), _, diagnostics))) => Err(Error::Exit {
+            status,
+            diagnostic: safe_diagnostic(&diagnostics),
+        }),
         Ok(Err(error)) => {
             let _ = child.kill().await;
             Err(Error::Io(error))
@@ -410,4 +461,44 @@ async fn execute(
             Err(Error::Timeout)
         }
     }
+}
+
+/// Speech engines may print private input. Recognize whole lines and return only static text.
+fn safe_diagnostic(stderr: &[u8]) -> Option<&'static str> {
+    const KNOWN: &[&str] = &[
+        "cannot open input audio",
+        "cannot decode Ogg Opus input",
+        "invalid Ogg Opus granule position",
+        "invalid Ogg Opus page position",
+        "invalid Ogg Opus end position",
+        "missing Ogg Opus end of stream",
+        "missing Ogg Opus comment header",
+        "expected a mono or stereo Ogg Opus identification header",
+        "expected one complete Ogg Opus stream",
+        "Ogg Opus audio is empty",
+        "cannot decode WAV input",
+        "cannot initialize the Taraneh model",
+        "cannot initialize the Cilla model",
+        "cannot create output file",
+        "cannot write Ogg Opus output",
+        "benchmark audio produced no transcript",
+        "benchmark text produced no audio",
+    ];
+    for line in String::from_utf8_lossy(stderr).lines().rev() {
+        let line = line.trim();
+        let line = match line.split_once(": ") {
+            Some((prefix, detail))
+                if prefix == "Error" || prefix.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                detail
+            }
+            _ => line,
+        };
+        for &reason in KNOWN {
+            if line == reason {
+                return Some(reason);
+            }
+        }
+    }
+    None
 }

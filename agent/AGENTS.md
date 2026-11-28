@@ -857,6 +857,9 @@ flow. Calls are a later integration.
   transcribe a 1.96-second WAV and 133 seconds to synthesize a 4-second note. Both started with cold
   models. The operator must raise CPU or disable a tool if its startup measurement times out.
   [Measurements](../voice/AGENTS.md#measurements)
+- **Speech failure logs, chosen by the author.** STT and TTS startup and call failures log the
+  operation, failure stage and any recognized diagnostic. The agent drains subprocess stderr and
+  keeps a bounded tail for matching known error lines. Only fixed diagnostic text reaches the log.
 - **Packaging and runtime.** The author chose Alpine. `agent/Dockerfile` inherits the prebuilt
   voice image supplied by digest through `VOICE_IMAGE` for both executables and their local
   model files. Updating the agent can reuse that layer. The same executable and model path

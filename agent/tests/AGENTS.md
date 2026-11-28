@@ -25,10 +25,10 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 | `src/normalize.rs` | 188 | 157 | 83.51% |
 | `src/run.rs` | 1890 | 1637 | 86.61% |
 | `src/schedule.rs` | 119 | 119 | 100.00% |
-| `src/script.rs` | 3773 | 2561 | 67.88% |
-| `src/speech.rs` | 248 | 228 | 91.94% |
-| `src/store.rs` | 1596 | 1312 | 82.21% |
-| **Total** | **11093** | **8573** | **77.28%** |
+| `src/script.rs` | 3789 | 2579 | 68.07% |
+| `src/speech.rs` | 302 | 276 | 91.39% |
+| `src/store.rs` | 1596 | 1313 | 82.27% |
+| **Total** | **11163** | **8640** | **77.40%** |
 <!-- coverage:end -->
 
 ## Rules
