@@ -175,9 +175,11 @@ at most 1,000 data points, counting all series or pie slices. Aggregate or sampl
 before plotting them. Include the column names in the first row. For `kind="xy"`, put numeric X
 values in the first column and a named numeric Y series in each remaining column. Set `show` to
 `"points"`, `"lines"` or `"both"`.
-The `x_label`, `y_label` and `title` fields are optional. For `kind="pie"`, use two columns
-with a slice name and a nonnegative value, and include at least one positive value. Both kinds
-can have a title.
+For `kind="bar"`, use a category name in the first column and a named numeric series
+in each remaining column. Groups are spaced evenly in CSV order. Use `show_values=True`
+to print compact values at bar tips. Both X/Y and bar charts take optional `x_label` and
+`y_label` fields. For `kind="pie"`, use two columns with a slice name and a nonnegative
+value, and include at least one positive value. Every chart kind can have a title.
 
 ```starlark
 graph = {"kind": "pie", "title": "Requests by status", "csv": "status,count\nDone,8\nOpen,2\n"}

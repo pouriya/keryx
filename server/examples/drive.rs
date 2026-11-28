@@ -23,6 +23,7 @@
 //! words once, `agent list`, `agent perms <username> [permission ...]`, `agent token renew|revoke
 //! <username> -- <words>`, `agent profile <username> [bio] [-- photo.jpg]` and `agent disable
 //! <username> -- <words>`. A renew, revoke or disable signs the agent's device's end with its words.
+//! The graph payload accepts X/Y, pie and grouped bar charts. Bar charts take an optional `show_values` boolean.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};

@@ -2154,6 +2154,7 @@ internal val GraphKind?.label: Int
         when (this) {
             GraphKind.Xy -> R.string.graph_xy
             GraphKind.Pie -> R.string.graph_pie
+            GraphKind.Bar -> R.string.graph_bar
             null -> R.string.graph_label
         }
 
@@ -2201,7 +2202,7 @@ private fun GraphContent(
         )
     }
     val picture = image
-    val chart = Modifier.fillMaxWidth().aspectRatio(if (kind == GraphKind.Pie) 1f else 1.5f).clip(RoundedCornerShape(9.dp))
+    val chart = Modifier.fillMaxWidth().aspectRatio(1.5f).clip(RoundedCornerShape(9.dp))
     when {
         picture != null && seq != null -> {
             val open = stringResource(R.string.graph_open)

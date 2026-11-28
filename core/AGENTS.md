@@ -370,9 +370,17 @@ theme and renderer version, so a missing or invalid entry can be redrawn.
 it renders a new image.
 
 **The same graph and theme render alike across platforms, chosen by the author.** Core renders
-1440 × 960 px (3:2) for X/Y and 1440 × 1440 px (1:1) for pie. Both give desktop displays
-a 720 CSS px image at 2× pixel density. The square pie canvas gives its legend more vertical room.
-Clients scale the one cached PNG to fit the chat bubble or the viewer.
+all graphs at 1440 × 960 px (3:2), giving desktop displays a 720 CSS px image at 2× pixel density.
+Clients scale the cached PNG to fit the chat bubble or the viewer. The renderer version changes so
+a previously sealed square pie or old X/Y image is redrawn.
+
+**The author approved the revised gallery with type at 75% of the first draft, two-line
+long labels and grouped bars.** The pie distributes the largest slices outward from the top so the small slices meet at
+six o’clock. Labels are fitted by size, and their colored lines leave the upper half upward and
+the lower half downward. A label counts toward the overflow if it has no slice or cannot fit.
+X/Y keeps its plot and legend placement and wraps long series names. Bars share the legend and
+keep their zero baseline. When requested, the optional value labels use compact suffixes or
+scientific notation to save room, and drop a label when it would overlap another.
 
 **Visual approval comes before integration, chosen by the author.** The first image creator is a
 standalone Rust and `resvg` prototype in `tmp/design/graph-renderer/`. It reads the graph JSON and
@@ -382,8 +390,10 @@ compare native and WASM output. The author approves the images before graph work
 
 **Use the approved renderer, chosen by the author.** Core lays out the SVG and renders it with
 `resvg` 0.50 with text support, `unicode-segmentation` for label fitting, and the prototype's four
-Noto Sans and Noto Sans Arabic fonts under `fonts/graph/`. In the standalone comparison both builds
-were about 1.62 MB gzipped. The approved renderer drew the same English and Persian PNGs natively
+Noto Sans and Noto Sans Arabic fonts under `fonts/graph/`. The author approved using the already
+locked `unicode-bidi` and `unicode-script` directly for paragraph direction and font selection,
+so mixed Persian and English do not depend on automatic font fallback. In the standalone
+comparison both builds were about 1.62 MB gzipped. The approved renderer drew the same English and Persian PNGs natively
 and under Node WASM. Plotters with `resvg` shaped Persian on native but accessed the browser
 document under WASM, so it could not render in Node.
 

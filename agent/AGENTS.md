@@ -740,15 +740,17 @@ People may also call you {% for name in nickname_list %}{{ name }}{% if not loop
 
 ## Graph messages
 
-**One Starlark send function, chosen by the author.** It takes typed graph data so both chart
-kinds use the same sending path. The optional caption follows the image message convention.
+**One Starlark send function, chosen by the author.** It takes typed graph data so X/Y, pie and bar charts
+use the same sending path. The optional caption follows the image message convention.
 
 ```python
 keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)
 ```
 
 The `graph` value includes `kind`, `csv` and options for its kind. The caption is the message's
-encrypted `text` field. See [the graph message design](../AGENTS.md#graph-messages).
+encrypted `text` field. As approved by the author, scripts can send grouped vertical bars
+with `kind="bar"` and turn on compact tip labels with `show_values=True`. See
+[the graph message design](../AGENTS.md#graph-messages).
 The agent's script guide tells it to plot at most 1,000 data points per chart and to aggregate or
 sample larger datasets, as requested by the author. The server's graph body limit still applies.
 Sends use the existing outgoing queue. Restart recovery matches the graph data along with the

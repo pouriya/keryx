@@ -74,6 +74,7 @@
     <string name="graph_label">نمودار</string>
     <string name="graph_xy">نمودار XY</string>
     <string name="graph_pie">نمودار دایره‌ای</string>
+    <string name="graph_bar">نمودار میله‌ای</string>
     <string name="graph_open">باز کردن نمودار</string>
     <string name="graph_unavailable">نمودار در دسترس نیست</string>
     <string name="graph_invalid">داده‌های نمودار معتبر نیست.</string>

@@ -397,7 +397,9 @@ pub fn time_text(at: i64) -> String {
 
 fn graph_title(graph: &Graph) -> Option<&Secret> {
     match graph {
-        Graph::Xy { title, .. } | Graph::Pie { title, .. } => title.as_ref(),
+        Graph::Xy { title, .. } | Graph::Pie { title, .. } | Graph::Bar { title, .. } => {
+            title.as_ref()
+        }
     }
 }
 

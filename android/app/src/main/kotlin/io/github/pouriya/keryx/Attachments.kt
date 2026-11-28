@@ -2349,7 +2349,12 @@ internal fun graphExport(
     val uri = createAttachmentExport(context, "${name}_$time.$suffix", mime, AttachmentDestination.Downloads)
     try {
         writeAttachmentExport(context, uri) { output ->
-            if (excel) graphWorkbook(csv, graph.graphKind == GraphKind.Pie, output) else output.write(csv.toByteArray(Charsets.UTF_8))
+            if (excel) {
+                val kind = graph.graphKind
+                graphWorkbook(csv, kind == GraphKind.Pie || kind == GraphKind.Bar, output)
+            } else {
+                output.write(csv.toByteArray(Charsets.UTF_8))
+            }
         }
         finishAttachmentExport(context, uri)
     } catch (error: Exception) {
@@ -2432,7 +2437,7 @@ private fun excelText(value: String): String =
 
 private fun graphWorkbook(
     csv: String,
-    pie: Boolean,
+    firstColumnIsLabel: Boolean,
     output: OutputStream,
 ) {
     ZipOutputStream(output).use { zip ->
@@ -2494,7 +2499,7 @@ private fun graphWorkbook(
             xml.startTag(SPREADSHEET_NS, "row").attribute(null, "r", (row + 1).toString())
             cells.forEachIndexed { col, cell ->
                 xml.startTag(SPREADSHEET_NS, "c")
-                if (row == 0 || (pie && col == 0)) {
+                if (row == 0 || (firstColumnIsLabel && col == 0)) {
                     xml.attribute(null, "t", "inlineStr")
                     xml.startTag(SPREADSHEET_NS, "is").startTag(SPREADSHEET_NS, "t")
                         .attribute("http://www.w3.org/XML/1998/namespace", "space", "preserve")

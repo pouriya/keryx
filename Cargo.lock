@@ -2640,6 +2640,8 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror",
  "tsify",
+ "unicode-bidi",
+ "unicode-script",
  "unicode-segmentation",
  "wasm-bindgen",
  "web-time",
