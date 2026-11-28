@@ -45,6 +45,9 @@ show(keryx.send_graph(c, pie, topic="general"))
 show(keryx.send_graph(c, {"kind": "xy", "csv": xy["csv"]}))
 show(keryx.send_graph(c, {"kind": "pie", "csv": "Slice,Value\nOpen,0\n"}))
 show(keryx.send_graph(c, {"kind": "xy", "show": "lines", "csv": "X,Y\n" + "1,2\n" * 17000}))
+bar = {"kind": "bar", "csv": "Office,Sales,Adjustment\nTehran,12500000,-4500000\nShiraz,7400000,0\n",
+       "title": "Territory results", "show_values": True}
+show(keryx.send_graph(c, bar))
 "#,
             r#"
 c = "$CHAT"
@@ -58,6 +61,8 @@ show(search.message_list("rainmillimeters", chat=c))
 show(keryx.graph(c, 2))
 show(keryx.delete(c, pie["seq"]))
 show(keryx.graph(c, pie["seq"]))
+bar = search.message_list("territory", chat=c)[0]["message_list"][0]
+show(keryx.graph(c, bar["seq"]))
 "#,
             r#"
 show(search.message_list("workload", chat="$CHAT"))
@@ -76,11 +81,14 @@ show([m["seq"] for m in page["message_list"] if m.get("title") == "Workload"])
     assert_eq!(steps[0].code(3), "bad_graph");
     assert_eq!(steps[0].code(4), "body_too_large");
     let actions = steps[0].actions_of("keryx.send_graph");
-    assert_eq!(actions.len(), 4);
+    let bar_seq = steps[0].value(5)["seq"].as_u64().unwrap();
+    assert!(bar_seq > pie_seq);
+    assert_eq!(actions.len(), 5);
     assert_eq!(actions[0]["seq"], xy_seq);
     assert_eq!(actions[1]["seq"], pie_seq);
     assert_eq!(actions[2]["err"], "bad_graph");
     assert_eq!(actions[3]["err"], "body_too_large");
+    assert_eq!(actions[4]["seq"], bar_seq);
 
     let xy_line = world
         .owner
@@ -90,6 +98,10 @@ show([m["seq"] for m in page["message_list"] if m.get("title") == "Workload"])
         .owner
         .pump_until(&format!("msg {} {pie_seq} ", world.chat));
     assert!(pie_line.contains("kind=Some(Graph)"));
+    let bar_line = world
+        .owner
+        .pump_until(&format!("msg {} {bar_seq} ", world.chat));
+    assert!(bar_line.contains("kind=Some(Graph)"));
 
     let xy = steps[1].value(0);
     assert_eq!(xy["kind"], "graph");
@@ -110,6 +122,11 @@ show([m["seq"] for m in page["message_list"] if m.get("title") == "Workload"])
     assert_eq!(steps[1].code(5), "bad_argument");
     assert!(steps[1].value(6)["seq"].as_u64().is_some());
     assert_eq!(steps[1].code(7), "not_found");
+    assert_eq!(
+        steps[1].value(8),
+        &json!({"kind":"bar", "title":"Territory results", "show_values":true,
+                "csv":"Office,Sales,Adjustment\nTehran,12500000,-4500000\nShiraz,7400000,0\n"})
+    );
     assert_eq!(steps[2].value(0)["message_list"], json!([]));
     assert_eq!(steps[2].printed[1], json!([]));
 }

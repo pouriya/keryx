@@ -9,6 +9,10 @@ fn graph_csv_preserves_quoted_labels_and_checks_every_numeric_field() {
     for (kind, csv) in [
         ("xy", "x,\"Series, A\",Series B\r\n3,1,2\r\n-1,4,5\r\n"),
         ("pie", "name,value\n\"نام\nآزمایشی\",2\nZero,0\n"),
+        (
+            "bar",
+            "City,Revenue,Cost\n\"تهران, مرکز\",12.5e6,-4.5e6\n007,0,1",
+        ),
     ] {
         let mut plain = json!({"kind": kind, "csv": csv, "title": "Series"});
         if kind == "xy" {
@@ -34,6 +38,10 @@ fn graph_csv_preserves_quoted_labels_and_checks_every_numeric_field() {
         ("pie", "name,value\nA,-1\nB,2"),
         ("pie", "name,value\nA,0"),
         ("pie", "name,value\n"),
+        ("bar", "City,Revenue\n"),
+        ("bar", "City,Revenue\n ,2"),
+        ("bar", "City,Revenue\nTehran,inf"),
+        ("bar", "City,Revenue,Cost\nTehran,12"),
     ] {
         let graph: Graph =
             serde_json::from_value(json!({"kind": kind, "csv": csv, "show": "both"})).unwrap();
@@ -44,17 +52,13 @@ fn graph_csv_preserves_quoted_labels_and_checks_every_numeric_field() {
 
 #[test]
 fn graph_renders_expected_dimensions_in_both_themes() {
-    for (plain, height) in [
-        (
-            json!({"kind": "xy", "csv": "X,الف,ب\n2,4,7\n1,8,2\n3,9,1",
+    for plain in [
+        json!({"kind": "xy", "csv": "X,الف,ب\n2,4,7\n1,8,2\n3,9,1",
             "title": "آمار فروش <۲۰۲۶>", "show": "both", "y_label": "فروش"}),
-            960_u32,
-        ),
-        (
-            json!({"kind": "pie", "csv": "name,value\nمستقیم,4\nجست‌وجو,1\nصفر,0",
-            "title": "منابع ترافیک"}),
-            1440_u32,
-        ),
+        json!({"kind": "pie", "csv": "name,value\nمستقیم,4\nجست‌وجو,1\nصفر,0",
+            "title": "Traffic sources · منابع ترافیک"}),
+        json!({"kind": "bar", "csv": "Office,فروش خالص (Net sales),Cost\nتهران,12.5e306,-8e306\nShiraz,6e306,0",
+            "title": "Territory results · نتایج مناطق", "show_values": true}),
     ] {
         let graph: Graph = serde_json::from_value(plain).unwrap();
         let light = graph.render(Theme::Light).unwrap();
@@ -62,10 +66,27 @@ fn graph_renders_expected_dimensions_in_both_themes() {
         for png in [&light, &dark] {
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(&png[16..20], &1440_u32.to_be_bytes());
-            assert_eq!(&png[20..24], &height.to_be_bytes());
+            assert_eq!(&png[20..24], &960_u32.to_be_bytes());
         }
         assert_ne!(light, dark);
     }
+}
+
+#[test]
+fn bar_value_labels_are_opt_in_and_keep_the_csv() {
+    let mut plain = json!({
+        "kind": "bar",
+        "csv": "Office,Revenue,Adjustment\nTehran,12500000,-1250000\nShiraz,7400000,0",
+    });
+    let graph: Graph = serde_json::from_value(plain.clone()).unwrap();
+    let default_image = graph.render(Theme::Light).unwrap();
+    plain["show_values"] = json!(false);
+    let graph: Graph = serde_json::from_value(plain.clone()).unwrap();
+    assert_eq!(graph.render(Theme::Light).unwrap(), default_image);
+    plain["show_values"] = json!(true);
+    let graph: Graph = serde_json::from_value(plain.clone()).unwrap();
+    assert_ne!(graph.render(Theme::Light).unwrap(), default_image);
+    assert_eq!(serde_json::to_value(&graph).unwrap(), plain);
 }
 
 #[test]

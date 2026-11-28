@@ -74,6 +74,7 @@
     <string name="graph_label">Graph</string>
     <string name="graph_xy">XY graph</string>
     <string name="graph_pie">Pie graph</string>
+    <string name="graph_bar">Bar graph</string>
     <string name="graph_open">Open graph</string>
     <string name="graph_unavailable">Chart unavailable</string>
     <string name="graph_invalid">The chart data is invalid.</string>

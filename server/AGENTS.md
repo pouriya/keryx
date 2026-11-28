@@ -87,6 +87,7 @@ examples/drive.rs Drives core as a real client against a running server, to send
                   `react <seq> <emoji>` and `delete <seq>` for reactions, chosen by the author
                   `graph <payload.json>` sends the file's `graph` and optional `text` in the topic
                   and thread in use, chosen by the author to reuse preview files
+                  Accepts X/Y, pie and grouped bar payloads through core, including bar `show_values`
 Makefile          Every build and check entry point
 ```
 

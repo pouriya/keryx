@@ -7,13 +7,16 @@ use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_bidi::{BidiClass, bidi_class};
+use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::client::Secret;
 
 /// A change to the pixels invalidates the locally sealed PNGs.
-pub(crate) const RENDERER_VERSION: u32 = 1;
+pub(crate) const RENDERER_VERSION: u32 = 2;
 const WIDTH: f64 = 480.0;
+const TEXT_SCALE: f64 = 0.75;
 const FONT: &str = "Noto Sans, Noto Sans Arabic";
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
@@ -29,6 +32,17 @@ pub enum Graph {
         x_label: Option<Secret>,
         #[serde(skip_serializing_if = "Option::is_none")]
         y_label: Option<Secret>,
+    },
+    Bar {
+        csv: Secret,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<Secret>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x_label: Option<Secret>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y_label: Option<Secret>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        show_values: Option<bool>,
     },
     Pie {
         csv: Secret,
@@ -78,6 +92,10 @@ pub enum GraphError {
     Number,
     #[error("X/Y requires at least one data row")]
     NoPoints,
+    #[error("Bar requires at least one category row")]
+    NoBars,
+    #[error("Each bar group needs a category name")]
+    BarCategory,
     #[error("Pie requires exactly two columns: name and value")]
     PieColumns,
     #[error("Each pie slice needs a name and a nonnegative value")]
@@ -97,7 +115,7 @@ pub enum GraphError {
 impl Graph {
     pub(crate) fn title(&self) -> Option<&str> {
         match self {
-            Self::Xy { title, .. } | Self::Pie { title, .. } => {
+            Self::Xy { title, .. } | Self::Pie { title, .. } | Self::Bar { title, .. } => {
                 title.as_ref().map(|title| title.0.as_str())
             }
         }
@@ -112,10 +130,11 @@ impl Graph {
         &self,
         mut point: impl FnMut(&StringRecord, &StringRecord, &[f64]),
     ) -> Result<(), GraphError> {
-        let (csv, pie) = match self {
-            Self::Xy { csv, .. } => (&csv.0, false),
-            Self::Pie { csv, .. } => (&csv.0, true),
+        let csv = match self {
+            Self::Xy { csv, .. } | Self::Bar { csv, .. } | Self::Pie { csv, .. } => &csv.0,
         };
+        let pie = matches!(self, Self::Pie { .. });
+        let bar = matches!(self, Self::Bar { .. });
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
         let Ok(headers) = reader.headers() else {
             return Err(GraphError::Headers);
@@ -138,7 +157,10 @@ impl Graph {
             if pie && row[0].trim().is_empty() {
                 return Err(GraphError::PieValue);
             }
-            for field in row.iter().skip(usize::from(pie)) {
+            if bar && row[0].trim().is_empty() {
+                return Err(GraphError::BarCategory);
+            }
+            for field in row.iter().skip(usize::from(pie || bar)) {
                 let Ok(value) = field.trim().parse::<f64>() else {
                     return Err(GraphError::Number);
                 };
@@ -160,7 +182,11 @@ impl Graph {
             return Err(GraphError::NoSlices);
         }
         if !has_row {
-            return Err(GraphError::NoPoints);
+            return Err(if bar {
+                GraphError::NoBars
+            } else {
+                GraphError::NoPoints
+            });
         }
         Ok(())
     }
@@ -299,73 +325,276 @@ impl Graph {
                     chart.svg.push_str("</g>");
                 }
 
-                let items = series.iter().map(|series| (series.name.as_str(), None));
-                chart.legend(items, 278.0, 2, Marker::Xy(show))?;
+                chart.series_legend(&series, 274.0, Marker::Xy(show))?;
+                chart.finish()
+            }
+            Self::Bar {
+                x_label,
+                y_label,
+                show_values,
+                ..
+            } => {
+                let mut categories = Vec::new();
+                let mut series = Vec::new();
+                self.read(|headers, row, values| {
+                    if series.is_empty() {
+                        series.extend(headers.iter().skip(1).map(|name| Series {
+                            name: name.to_owned(),
+                            values: Vec::new(),
+                        }));
+                    }
+                    categories.push(row[0].to_owned());
+                    for (series, &value) in series.iter_mut().zip(values) {
+                        series.values.push(value);
+                    }
+                })?;
+                let show_values = show_values.unwrap_or(false);
+                let title = self.title();
+                let x_label = x_label.as_ref().map(|label| label.0.as_str());
+                let y_label = y_label.as_ref().map(|label| label.0.as_str());
+                let mut chart = Chart::new(&options, 320, colors);
+                chart.title(title)?;
+                let axis = Axis::new(
+                    series
+                        .iter()
+                        .flat_map(|series| series.values.iter().copied())
+                        .chain([0.0]),
+                    4.0,
+                );
+                let mut ticks = axis.ticks();
+                for (index, (_, label)) in ticks.iter_mut().enumerate() {
+                    let value = (axis.start + axis.step * index as f64) * axis.scale;
+                    if value.is_finite() && value.abs() >= 1000.0 {
+                        *label = compact_value(value);
+                    }
+                }
+                let mut tick_width = 0.0_f64;
+                for (_, label) in &ticks {
+                    tick_width = tick_width.max(chart.text_width(label, 18, false)?);
+                }
+                let left = (tick_width + if y_label.is_some() { 46.0 } else { 21.0 }).max(60.0);
+                let right = WIDTH - 22.0;
+                let top = if title.is_some() { 65.0 } else { 32.0 };
+                let labels_above = if x_label.is_some() { 204.0 } else { 223.0 };
+                let bottom = if show_values && axis.start < 0.0 {
+                    labels_above - 14.0
+                } else {
+                    labels_above
+                };
+                let y_pos = |ratio: f64| bottom - (bottom - top) * ratio;
+                for (ratio, label) in &ticks {
+                    let y = y_pos(*ratio);
+                    chart.line((left, y), (right, y), colors.grid, 1.0)?;
+                    chart.label((left - 9.0, y + 6.0), label, 18, colors.muted, "end", false)?;
+                }
+
+                let category_width = (right - left) / categories.len() as f64;
+                let group_width = (0.72 * category_width).min(70.0);
+                let slot_width = group_width / series.len() as f64;
+                let bar_width = slot_width - (0.16 * slot_width).min(2.0);
+                let zero = y_pos(axis.position(0.0));
+                let label_stride = (54.0 / category_width).ceil().max(1.0) as usize;
+                let mut values: Vec<BarValue> = Vec::new();
+                for (index, name) in categories.iter().enumerate() {
+                    let center = left + (index as f64 + 0.5) * category_width;
+                    let start = center - group_width / 2.0;
+                    for (column, series) in series.iter().enumerate() {
+                        let number = series.values[index];
+                        let value = y_pos(axis.position(number));
+                        let x = start + column as f64 * slot_width + (slot_width - bar_width) / 2.0;
+                        if value != zero {
+                            chart.rect(
+                                (x, value.min(zero)),
+                                bar_width,
+                                (zero - value).abs(),
+                                colors.series(column),
+                            )?;
+                        }
+                        if show_values {
+                            let at = (
+                                x + bar_width / 2.0,
+                                value + if number < 0.0 { 12.0 } else { -5.0 },
+                            );
+                            let text = compact_value(number);
+                            let width = chart.text_width(&text, 13, true)?;
+                            let label = BarValue {
+                                at,
+                                text,
+                                width,
+                                paint: colors.series(column),
+                            };
+                            let within_plot =
+                                at.0 - width / 2.0 >= left && at.0 + width / 2.0 <= right;
+                            if within_plot
+                                && !values.iter().any(|other| {
+                                    let x_distance = (label.at.0 - other.at.0).abs();
+                                    let y_distance = (label.at.1 - other.at.1).abs();
+                                    x_distance < (label.width + other.width) / 2.0 + 3.0
+                                        && y_distance < 13.0
+                                })
+                            {
+                                values.push(label);
+                            }
+                        }
+                    }
+                    if index % label_stride == 0 {
+                        let width = (category_width * label_stride as f64)
+                            .min(center.min(WIDTH - center) * 2.0)
+                            - 6.0;
+                        if width >= 13.0 {
+                            let lines = chart.fit_lines(name, 14, width)?;
+                            for (line, name) in lines.iter().enumerate() {
+                                chart.label(
+                                    (
+                                        center,
+                                        labels_above + 17.0 + line as f64 * 14.0 * TEXT_SCALE,
+                                    ),
+                                    name,
+                                    14,
+                                    colors.ink,
+                                    "middle",
+                                    false,
+                                )?;
+                            }
+                        }
+                    }
+                }
+
+                chart.line((left, top), (left, bottom), colors.axis, 1.4)?;
+                chart.line((left, zero), (right, zero), colors.axis, 1.4)?;
+                for value in values {
+                    chart.label(value.at, &value.text, 13, value.paint, "middle", true)?;
+                }
+                if let Some(label) = x_label {
+                    let label = chart.fit(label, 17, false, right - left)?;
+                    chart.label(
+                        ((left + right) / 2.0, labels_above + 53.0),
+                        &label,
+                        17,
+                        colors.ink,
+                        "middle",
+                        false,
+                    )?;
+                }
+                if let Some(label) = y_label {
+                    let label = chart.fit(label, 17, false, bottom - top + 12.0)?;
+                    write!(
+                        chart.svg,
+                        r#"<g transform="translate(25 {}) rotate(-90)">"#,
+                        (top + bottom) / 2.0
+                    )?;
+                    chart.label((0.0, 0.0), &label, 17, colors.ink, "middle", false)?;
+                    chart.svg.push_str("</g>");
+                }
+                chart.series_legend(&series, 280.0, Marker::Bar)?;
                 chart.finish()
             }
             Self::Pie { .. } => {
                 let mut slices = Vec::new();
                 self.read(|_, row, values| slices.push((row[0].to_owned(), values[0])))?;
                 let title = self.title();
-                let mut chart = Chart::new(&options, 480, colors);
+                let mut chart = Chart::new(&options, 320, colors);
                 chart.title(title)?;
                 let largest = slices
                     .iter()
-                    .fold(0.0_f64, |largest, (_, value)| largest.max(*value));
+                    .fold(0.0_f64, |max, (_, value)| max.max(*value));
                 let total: f64 = slices.iter().map(|(_, value)| value / largest).sum();
-                let last = slices
+                let mut ranked: Vec<_> = slices
                     .iter()
-                    .rposition(|(_, value)| *value > 0.0)
-                    .unwrap_or_default();
-                let center = (WIDTH / 2.0, if title.is_some() { 201.0 } else { 182.0 });
-                let radius = 132.0;
+                    .enumerate()
+                    .filter(|(_, (_, value))| *value > 0.0)
+                    .map(|(index, (name, value))| (index, name, value / largest / total))
+                    .collect();
+                ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+                // Lay out the largest pieces outward from the top and let the two runs
+                // meet at six o'clock, with the smallest pieces at the join.
+                let (mut clockwise, mut counterclockwise) = (Vec::new(), Vec::new());
+                let (mut clockwise_total, mut counterclockwise_total) = (0.0, 0.0);
+                for slice in ranked {
+                    if clockwise_total <= counterclockwise_total {
+                        clockwise_total += slice.2;
+                        clockwise.push(slice);
+                    } else {
+                        counterclockwise_total += slice.2;
+                        counterclockwise.push(slice);
+                    }
+                }
+                clockwise.extend(counterclockwise.into_iter().rev());
+                let first_turn = 0.5 - clockwise_total;
+                let last_turn = first_turn + 1.0;
+                let count = clockwise.len();
+                let center = (WIDTH / 2.0, if title.is_some() { 162.0 } else { 151.0 });
+                let radius = 93.0;
                 let rim = |turn: f64| {
                     let (sin, cos) = (turn * TAU).sin_cos();
                     (center.0 + radius * sin, center.1 - radius * cos)
                 };
-                let mut previous = 0.0_f64;
-                for (index, (_, value)) in slices.iter().enumerate() {
-                    let next = if index == last {
-                        1.0
+
+                let mut previous = first_turn;
+                let mut left = Vec::new();
+                let mut right = Vec::new();
+                for (position, (index, name, ratio)) in clockwise.into_iter().enumerate() {
+                    let next = if position + 1 == count {
+                        last_turn
                     } else {
-                        (previous + value / largest / total).min(1.0)
+                        (previous + ratio).min(last_turn)
                     };
                     let fraction = next - previous;
-                    if fraction >= 1.0 {
-                        chart.circle(center, radius, colors.series(index))?;
+                    let paint = colors.series(index);
+                    let middle = if count == 1 || fraction >= 1.0 {
+                        chart.circle(center, radius, paint)?;
+                        1.0 / 6.0
                     } else if fraction > 0.0 {
                         let start = rim(previous);
                         let end = rim(next);
                         let large_arc = u8::from(fraction > 0.5);
-                        let paint = colors.series(index);
                         write!(
                             chart.svg,
-                            r#"<path d="M {} {} L {:.3} {:.3} A {radius} {radius} 0 {large_arc} 1 {:.3} {:.3} Z" fill="{paint}""#,
+                            r#"<path d="M {} {} L {:.4} {:.4} A {radius} {radius} 0 {large_arc} 1 {:.4} {:.4} Z" fill="{paint}""#,
                             center.0, center.1, start.0, start.1, end.0, end.1
                         )?;
                         if fraction > 0.004 {
                             write!(
                                 chart.svg,
-                                r#" stroke="{}" stroke-width="2""#,
+                                r#" stroke="{}" stroke-width="1.4""#,
                                 colors.background
                             )?;
                         }
                         chart.svg.push_str("/>");
-                    }
+                        previous + fraction / 2.0
+                    } else {
+                        previous = next;
+                        continue;
+                    };
+                    let point = rim(middle);
+                    let column = if point.0 >= center.0 {
+                        &mut right
+                    } else {
+                        &mut left
+                    };
+                    column.push(PieLabel {
+                        name,
+                        point,
+                        percent: ratio * 100.0,
+                        paint,
+                    });
                     previous = next;
                 }
-                let items = slices.iter().map(|(name, value)| {
-                    let percent = value / largest / total * 100.0;
-                    let label = if percent > 0.0 && percent < 0.1 {
-                        "<0.1%".to_owned()
-                    } else if (percent - percent.round()).abs() < 0.05 {
-                        format!("{percent:.0}%")
-                    } else {
-                        format!("{percent:.1}%")
-                    };
-                    (name.as_str(), Some(label))
-                });
-                chart.legend(items, 368.0, 4, Marker::Pie)?;
+
+                let shown = chart.pie_column(&left, false, center.1, title.is_some())?
+                    + chart.pie_column(&right, true, center.1, title.is_some())?;
+                let hidden = slices.len() - shown;
+                if hidden > 0 {
+                    chart.label(
+                        (WIDTH / 2.0, 304.0),
+                        &format!("+{hidden}"),
+                        15,
+                        colors.muted,
+                        "middle",
+                        true,
+                    )?;
+                }
                 chart.finish()
             }
         };
@@ -380,6 +609,85 @@ impl Graph {
             Err(error) => Err(GraphError::Png(Box::new(error))),
         }
     }
+}
+
+struct BarValue {
+    at: (f64, f64),
+    text: String,
+    width: f64,
+    paint: &'static str,
+}
+
+fn compact_value(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    if !(0.001..999.5e12).contains(&magnitude) {
+        let text = format!("{value:.2e}");
+        if let Some((mantissa, exponent)) = text.split_once('e') {
+            return format!(
+                "{}e{exponent}",
+                mantissa.trim_end_matches('0').trim_end_matches('.')
+            );
+        }
+        return text;
+    }
+
+    for (scale, suffix) in [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")] {
+        if magnitude >= scale * 0.9995 {
+            let scaled = value / scale;
+            let digits = (2 - scaled.abs().log10().floor() as i32).clamp(0, 2) as usize;
+            let text = format!("{scaled:.digits$}");
+            let text = if digits > 0 {
+                text.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                &text
+            };
+            return format!("{text}{suffix}");
+        }
+    }
+
+    let digits = (2 - magnitude.log10().floor() as i32).clamp(0, 5) as usize;
+    let text = format!("{value:.digits$}");
+    if digits > 0 {
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        text
+    }
+}
+
+struct PieLabel<'a> {
+    name: &'a str,
+    point: (f64, f64),
+    percent: f64,
+    paint: &'static str,
+}
+
+struct PieCallout<'a> {
+    slice: &'a PieLabel<'a>,
+    lines: Vec<String>,
+    half_height: f64,
+}
+
+fn pie_positions(
+    callouts: &[PieCallout<'_>],
+    middle: f64,
+    direction: f64,
+    extent: f64,
+) -> Option<Vec<f64>> {
+    let mut previous_edge = 1.0;
+    let mut positions = Vec::with_capacity(callouts.len());
+    for callout in callouts {
+        let anchor = (callout.slice.point.1 - middle) * direction;
+        let distance = (previous_edge + callout.half_height + 3.0).max(anchor + 8.0);
+        previous_edge = distance + callout.half_height;
+        if previous_edge > extent {
+            return None;
+        }
+        positions.push(middle + direction * distance);
+    }
+    Some(positions)
 }
 
 struct Colors {
@@ -514,7 +822,7 @@ impl Axis {
 #[derive(Clone, Copy)]
 enum Marker {
     Xy(Show),
-    Pie,
+    Bar,
 }
 
 struct Chart<'a> {
@@ -578,6 +886,20 @@ impl<'a> Chart<'a> {
         Ok(())
     }
 
+    fn rect(
+        &mut self,
+        (x, y): (f64, f64),
+        width: f64,
+        height: f64,
+        color: &str,
+    ) -> Result<(), GraphError> {
+        write!(
+            self.svg,
+            r#"<rect x="{x:.4}" y="{y:.4}" width="{width:.4}" height="{height:.4}" fill="{color}"/>"#,
+        )?;
+        Ok(())
+    }
+
     fn label(
         &mut self,
         (x, y): (f64, f64),
@@ -587,19 +909,51 @@ impl<'a> Chart<'a> {
         anchor: &str,
         bold: bool,
     ) -> Result<(), GraphError> {
+        // usvg shapes every text element in a left-to-right paragraph.
+        // An isolate sets the direction for names beginning with Persian.
+        let first_strong = value
+            .chars()
+            .map(bidi_class)
+            .find(|class| matches!(class, BidiClass::L | BidiClass::R | BidiClass::AL));
+        let rtl = matches!(first_strong, Some(BidiClass::R | BidiClass::AL));
         let mut escaped = String::new();
+        if rtl {
+            escaped.push('\u{2067}');
+        }
+        let mut arabic_span = false;
         for character in value.chars() {
+            let extension = character.script_extension();
+            let arabic = match character.script() {
+                Script::Arabic => true,
+                Script::Inherited if extension.is_inherited() => arabic_span,
+                _ => !extension.is_common() && extension.contains_script(Script::Arabic),
+            };
+            if arabic != arabic_span {
+                if arabic {
+                    escaped.push_str(r#"<tspan font-family="Noto Sans Arabic">"#);
+                } else {
+                    escaped.push_str("</tspan>");
+                }
+                arabic_span = arabic;
+            }
             match character {
                 '&' => escaped.push_str("&amp;"),
                 '<' => escaped.push_str("&lt;"),
                 '>' => escaped.push_str("&gt;"),
-                '\n' | '\r' | '\t' => escaped.push(' '),
+                '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => escaped.push(' '),
                 '\u{fffe}' | '\u{ffff}' => escaped.push(' '),
                 character if character.is_control() => escaped.push(' '),
                 character => escaped.push(character),
             }
         }
+        if arabic_span {
+            escaped.push_str("</tspan>");
+        }
+        if rtl {
+            escaped.push('\u{2069}');
+        }
         let weight = if bold { 700 } else { 400 };
+        let size = f64::from(size) * TEXT_SCALE;
         write!(
             self.svg,
             r#"<text x="{x:.3}" y="{y:.3}" font-family="{FONT}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}" fill="{color}">{}</text>"#,
@@ -638,7 +992,11 @@ impl<'a> Chart<'a> {
         let (mut lower, mut upper) = (0, stops.len());
         while lower < upper {
             let middle = (lower + upper) / 2;
-            let candidate = format!("{}…", value[..stops[middle]].trim_end());
+            let prefix = value[..stops[middle]].trim_end();
+            let tail = &value[prefix.len()..];
+            let unclosed_parenthesis = prefix.rfind('(') > prefix.rfind(')') && tail.contains(')');
+            let suffix = if unclosed_parenthesis { "…)" } else { "…" };
+            let candidate = format!("{prefix}{suffix}");
             if self.text_width(&candidate, size, bold)? <= width {
                 best = candidate;
                 lower = middle + 1;
@@ -649,69 +1007,217 @@ impl<'a> Chart<'a> {
         Ok(best)
     }
 
-    fn legend<'b>(
+    fn pie_column(
         &mut self,
-        mut items: impl ExactSizeIterator<Item = (&'b str, Option<String>)>,
-        top: f64,
-        rows: usize,
-        marker: Marker,
-    ) -> Result<(), GraphError> {
-        let mut row = 0;
-        let mut x = 26.0;
-        let end = WIDTH - 26.0;
-        let gap = 20.0;
-        let mut index = 0;
-        while let Some((name, detail)) = items.next() {
-            let detail_width = detail.as_ref().map_or(Ok(0.0), |text| {
-                self.text_width(text, 17, true).map(|width| width + 8.0)
-            })?;
-            let name = self.fit(name, 18, false, (end - 26.0) - 28.0 - detail_width)?;
-            let name_width = self.text_width(&name, 18, false)?;
-            let item_width = 28.0 + name_width + detail_width;
-            if x + item_width > end && row + 1 < rows {
-                row += 1;
-                x = 26.0;
-            }
-            let y = top + row as f64 * 27.0;
-            let more = format!("+{}", items.len() + 1);
-            let overflow_width = if items.len() > 0 {
-                self.text_width(&more, 18, true)? + gap
-            } else {
-                0.0
-            };
-            if row + 1 == rows && x + item_width + overflow_width > end {
-                self.label((end, y), &more, 18, self.colors.muted, "end", true)?;
-                break;
-            }
-            if matches!(marker, Marker::Xy(Show::Lines | Show::Both)) {
-                self.line(
-                    (x, y - 6.0),
-                    (x + 19.0, y - 6.0),
-                    self.colors.series(index),
-                    3.2,
-                )?;
-            }
-            if !matches!(marker, Marker::Xy(Show::Lines)) {
-                let radius = if matches!(marker, Marker::Pie) {
-                    6.5
+        labels: &[PieLabel<'_>],
+        right: bool,
+        middle: f64,
+        title: bool,
+    ) -> Result<usize, GraphError> {
+        let sign = if right { 1.0 } else { -1.0 };
+        let elbow = WIDTH / 2.0 + sign * 107.0;
+        let end = WIDTH / 2.0 + sign * 114.0;
+        let x = WIDTH / 2.0 + sign * 120.0;
+        let anchor = if right { "start" } else { "end" };
+        let upper = middle - if title { 52.0 } else { 11.0 };
+        let lower = 315.0 - middle;
+        let mut shown = 0;
+        for (direction, extent) in [(-1.0, upper), (1.0, lower)] {
+            let mut ranked: Vec<_> = labels
+                .iter()
+                .filter(|slice| {
+                    if direction > 0.0 {
+                        slice.point.1 >= middle
+                    } else {
+                        slice.point.1 < middle
+                    }
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.percent.total_cmp(&a.percent));
+            let mut callouts: Vec<PieCallout<'_>> = Vec::new();
+            let mut positions = Vec::new();
+            for slice in ranked {
+                let insert = callouts.partition_point(|callout| {
+                    (callout.slice.point.1 - slice.point.1) * direction <= 0.0
+                });
+                callouts.insert(
+                    insert,
+                    PieCallout {
+                        slice,
+                        lines: Vec::new(),
+                        half_height: 12.5,
+                    },
+                );
+                if pie_positions(&callouts, middle, direction, extent).is_none() {
+                    callouts.remove(insert);
+                    continue;
+                }
+                let lines = self.fit_lines(slice.name, 14, 105.0)?;
+                if lines.len() > 1 {
+                    callouts[insert].half_height = 19.0;
+                }
+                callouts[insert].lines = lines;
+                if let Some(new_positions) = pie_positions(&callouts, middle, direction, extent) {
+                    positions = new_positions;
                 } else {
-                    4.0
-                };
-                self.circle((x + 9.5, y - 6.0), radius, self.colors.series(index))?;
+                    callouts.remove(insert);
+                }
             }
-            self.label((x + 28.0, y), &name, 18, self.colors.ink, "start", false)?;
-            if let Some(detail) = detail {
+
+            shown += callouts.len();
+            for (callout, y) in callouts.iter().zip(positions) {
+                let slice = callout.slice;
+                let (rim_x, rim_y) = slice.point;
+                write!(
+                    self.svg,
+                    r#"<polyline points="{rim_x:.4},{rim_y:.4} {elbow},{y:.4} {end},{y:.4}" fill="none" stroke="{}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                    slice.paint
+                )?;
+                let baseline = if callout.lines.len() == 1 {
+                    y - 1.5
+                } else {
+                    y - 7.5
+                };
+                for (index, line) in callout.lines.iter().enumerate() {
+                    self.label(
+                        (x, baseline + index as f64 * 16.0 * TEXT_SCALE),
+                        line,
+                        14,
+                        self.colors.ink,
+                        anchor,
+                        false,
+                    )?;
+                }
+                let percent = slice.percent;
+                let detail = if percent > 0.0 && percent < 0.1 {
+                    "<0.1%".to_owned()
+                } else if (percent - percent.round()).abs() < 0.05 {
+                    format!("{percent:.0}%")
+                } else {
+                    format!("{percent:.1}%")
+                };
                 self.label(
-                    (x + 28.0 + name_width + 8.0, y),
+                    (x, baseline + callout.lines.len() as f64 * 16.0 * TEXT_SCALE),
                     &detail,
-                    17,
+                    14,
                     self.colors.muted,
-                    "start",
+                    anchor,
                     true,
                 )?;
             }
-            x += item_width + gap;
-            index += 1;
+        }
+        Ok(shown)
+    }
+
+    fn fit_lines(&self, value: &str, size: u32, width: f64) -> Result<Vec<String>, GraphError> {
+        let value = value.trim();
+        let single = self.fit(value, size, false, width)?;
+        if single == value {
+            return Ok(vec![single]);
+        }
+
+        // Fit the first line without reserving space for an ellipsis.
+        let mut word_end = 0;
+        for (index, character) in value.char_indices().take(300) {
+            if index == 0 || !character.is_whitespace() {
+                continue;
+            }
+            if self.text_width(value[..index].trim_end(), size, false)? > width {
+                break;
+            }
+            word_end = index;
+        }
+
+        // Keep a final parenthetical together when it fits on the next line.
+        if let Some(open) = value.rfind(" (")
+            && open <= word_end
+            && value.ends_with(')')
+            && self.text_width(value[open..].trim(), size, false)? <= width
+        {
+            word_end = open;
+        }
+
+        let boundary = if word_end > 0 {
+            word_end
+        } else {
+            single
+                .strip_suffix("…)")
+                .or_else(|| single.strip_suffix('…'))
+                .map_or(0, str::len)
+        };
+        if boundary == 0 || !value.is_char_boundary(boundary) {
+            return Ok(vec![single]);
+        }
+        let first = value[..boundary].trim_end().to_owned();
+        let rest = self.fit(value[boundary..].trim_start(), size, false, width)?;
+        Ok(vec![first, rest])
+    }
+
+    fn series_legend(
+        &mut self,
+        series: &[Series],
+        top: f64,
+        marker: Marker,
+    ) -> Result<(), GraphError> {
+        let legend_width = 404.0;
+        let mut columns = 2;
+        if series.len() > 4 {
+            let mut widest = 0.0_f64;
+            // Stop once a long name requires half a row.
+            for series in series {
+                let name = self.fit(&series.name, 14, false, 166.0)?;
+                widest = widest.max(self.text_width(&name, 14, false)?);
+                if widest + 36.0 > legend_width / 3.0 {
+                    break;
+                }
+            }
+            columns = ((legend_width / (widest + 36.0)).floor() as usize).max(2);
+        }
+        let column_width = legend_width / columns as f64;
+        let capacity = 2 * columns;
+        let limit = if series.len() > capacity {
+            capacity - 1
+        } else {
+            series.len()
+        };
+        for (index, series) in series.iter().take(limit).enumerate() {
+            let x = 61.0 + (index % columns) as f64 * column_width;
+            let y = top + (index / columns) as f64 * 25.0;
+            let lines = self.fit_lines(&series.name, 14, column_width - 36.0)?;
+            let color = self.colors.series(index);
+            let marker_y = y - 4.5;
+            match marker {
+                Marker::Bar => self.rect((x + 3.5, marker_y - 5.0), 9.0, 10.0, color)?,
+                Marker::Xy(show) => {
+                    if matches!(show, Show::Lines | Show::Both) {
+                        self.line((x, marker_y), (x + 15.0, marker_y), color, 2.7)?;
+                    }
+                    if matches!(show, Show::Points | Show::Both) {
+                        self.circle((x + 7.5, marker_y), 3.4, color)?;
+                    }
+                }
+            }
+            for (line, name) in lines.iter().enumerate() {
+                self.label(
+                    (x + 22.0, y + line as f64 * 13.0 * TEXT_SCALE),
+                    name,
+                    14,
+                    self.colors.ink,
+                    "start",
+                    false,
+                )?;
+            }
+        }
+        let remaining = series.len() - limit;
+        if remaining > 0 {
+            self.label(
+                (61.0 + (columns - 1) as f64 * column_width, top + 25.0),
+                &format!("+{remaining}"),
+                14,
+                self.colors.muted,
+                "start",
+                true,
+            )?;
         }
         Ok(())
     }

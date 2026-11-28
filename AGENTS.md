@@ -427,14 +427,25 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
 
 The author approved this first release design and chose to build server and core before Android.
 
-- **`graph` is content kind 16.** Its encrypted body carries `graph` with `kind` (`xy` or `pie`),
+- **`graph` is content kind 16.** Its encrypted body carries `graph` with `kind` (`xy`, `pie` or `bar`),
   inline UTF-8 `csv` and an optional `title`. The optional message description uses the existing
   encrypted `text` caption field, so clients display it below the graph like an image caption.
 - **X/Y** uses the first CSV column as numeric X and each remaining column as a named Y series.
   Each chart has a legend and may supply `x_label` and `y_label`. The sender chooses the required
   `show` value (`points`, `lines` or `both`). Lines follow CSV row order.
-- **Pie** uses one CSV row per slice, with a name and value. The chart uses a name-and-percent
-  legend. Values may be zero and at least one must be positive.
+- **Pie** uses one CSV row per slice, with a name and value. Values may be zero and at least
+  one must be positive. The author approved a 3:2 pie with colored leaders to name-and-percent
+  labels on both sides. The smaller slices collect around six o’clock. Leaders rise from the
+  top half and descend from the bottom half before turning outward. Long names get two lines
+  with an ellipsis if needed. The largest callouts that fit are shown, with a count for the
+  rest, including zeros because they have no slice to connect.
+- **Bar**, chosen by the author, groups vertical bars at equal intervals in CSV row order
+  so categories such as city names can be compared. The first column is the category name.
+  Remaining columns are named series of finite numbers, including negative numbers and zero.
+  Like X/Y, bars can supply `x_label` and `y_label`. The optional boolean `show_values`
+  defaults to off. When on, compact values appear at the tips, below negative bars and at
+  the baseline for zeros. Very large values use scientific notation. Overlapping value
+  labels are skipped to keep the ones shown readable. The CSV keeps the original values.
 - **The server caps the full encrypted body** with `[limits.body] graph = "64KiB"` by default,
   matching the text and question caps. A body over the limit gets `body_too_large` on the WebSocket.
   This uses the normal message size check and keeps the CSV encrypted. Core checks CSV
@@ -447,8 +458,8 @@ The author approved this first release design and chose to build server and core
   Core's graph command seals the body. A permitted sender may also send an unencrypted graph.
 - **Agent scripts and `server/examples/drive.rs` send graphs in the first release.** Android is
   the first client to display them and will be checked on the author's phone. Shared Rust core
-  renders a 1440 px wide PNG in the light or dark theme passed by the client, chosen by the author.
-  The chart follows the Keryx chat theme, which follows the OS when the user chooses System.
+  renders a 1440 × 960 px PNG for every graph kind in the light or dark theme passed by the
+  client, chosen by the author. The chart follows the Keryx chat theme, which follows the OS when the user chooses System.
   The platform persists each variant under the account's profile key on first use and reuses both
   across app restarts and theme changes, chosen by the author. For a given theme, every platform
   uses the same appearance and scales the whole graph to fit the bubble. Tapping or

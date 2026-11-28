@@ -187,13 +187,14 @@ Long captions use the same preview and reading sheet as attachments. The viewer 
 over the chart so the chart keeps its size and position. Tapping the empty space in the message
 row opens Keryx's existing options modal with **Download as CSV** and **Download as Excel**.
 Downloads go straight to Android's Downloads, chosen by the author. CSV keeps the graph's original
-UTF-8 bytes. Excel saves a real `.xlsx` workbook with numeric data and literal headers and pie
+UTF-8 bytes. Excel saves a real `.xlsx` workbook with numeric data and literal headers and category or pie
 labels, built with Android's XML and ZIP APIs in `Attachments.kt` without a new dependency.
 The filename has the graph title with spaces replaced by dashes, or `graph` for an untitled
 chart, followed by an underscore and local time with its RFC 3339 offset. Colons become dashes
 for the filename, as in `Coast-route_2026-11-26T14-30-05+03-30.xlsx`, chosen by the author.
-The conversation-list preview uses the title, or **Pie graph** or **XY graph** when the title is
-empty, with a small icon for its graph kind. The approved errors keep the caption when a graph's
+The conversation-list preview uses the title, or **Pie graph**, **XY graph** or **Bar graph**
+when the title is empty, with a small icon for its kind. The author approved the same 3:2 bubble
+and viewer for all three kinds, following the core PNG size. The approved errors keep the caption when a graph's
 data is invalid or the device cannot draw it. A message without a key uses the existing locked
 message view.
 

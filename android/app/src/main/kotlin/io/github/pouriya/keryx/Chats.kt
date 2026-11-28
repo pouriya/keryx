@@ -1365,7 +1365,12 @@ private fun Conversation(
                     Box(Modifier.padding(end = 4.dp)) { Glyph(Glyphs.folder, ink.muted, 16.dp) }
                 }
                 row.graphKind?.let { kind ->
-                    val paths = if (kind == GraphKind.Pie) Glyphs.pieGraph else Glyphs.xyGraph
+                    val paths =
+                        when (kind) {
+                            GraphKind.Xy -> Glyphs.xyGraph
+                            GraphKind.Pie -> Glyphs.pieGraph
+                            GraphKind.Bar -> Glyphs.barGraph
+                        }
                     Box(Modifier.padding(end = 4.dp)) { Glyph(paths, ink.muted, 16.dp) }
                 }
                 Text(

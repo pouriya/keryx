@@ -1697,13 +1697,14 @@ data class Shown(
     val problem: String? = null,
 )
 
-internal enum class GraphKind { Xy, Pie }
+internal enum class GraphKind { Xy, Pie, Bar }
 
 internal val JsonObject?.graphKind: GraphKind?
     get() =
         when ((this?.get("kind") as? JsonPrimitive)?.contentOrNull) {
             "xy" -> GraphKind.Xy
             "pie" -> GraphKind.Pie
+            "bar" -> GraphKind.Bar
             else -> null
         }
 
