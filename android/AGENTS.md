@@ -238,6 +238,8 @@ prototypes are local under `tmp/design/`. Match their layout, colors and spacing
   the microphone and its temporary draft do not stay active. Record mono Opus in Ogg, which Android 10 supports and
   matches Telegram's voice-note container. Show a voice note's duration and waveform before
   download using the encrypted metadata approved under Files in the root instructions.
+  Before uploading a single or paused-and-resumed recording, Android rewrites the Ogg pages with
+  Opus packet end positions and an end-of-stream marker. The encoded Opus packets are preserved.
   Outgoing voice notes show the same waveform and duration while uploading, with the percentage
   inside the progress circle and delivery status in its usual place.
 - **Receiving.** Tap an attachment to download it, with progress and retry. Open images and videos

@@ -128,10 +128,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.NumberFormat
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
@@ -2001,7 +2003,7 @@ internal class VoiceRecorder(private val context: Context) {
         val parts = segments.toList()
         val duration = previous
         val wave = waveform()
-        val prepared = combine(parts)
+        val prepared = combine(parts, forSend = true)
         if (state != State.Paused || segments != parts) {
             if (prepared != null && prepared !in parts) prepared.delete()
             return null
@@ -2036,56 +2038,215 @@ internal class VoiceRecorder(private val context: Context) {
         failed = false
     }
 
-    /** Pausing finalizes each Ogg segment so the built-in player can preview it. Remux without re-encoding. */
-    private suspend fun combine(parts: List<File>): File? =
+    /** Pausing finalizes each segment for preview. Only the upload needs the corrected Ogg pages. */
+    private suspend fun combine(
+        parts: List<File>,
+        forSend: Boolean = false,
+    ): File? =
         withContext(Dispatchers.IO) {
-            if (parts.size <= 1) return@withContext parts.firstOrNull()
-            var file: File? = null
-            val result =
-                runCatching {
-                    val output = File.createTempFile("voice-", ".ogg", context.cacheDir)
-                    file = output
-                    val muxer = MediaMuxer(output.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG)
-                    try {
-                        var track = -1
-                        var last = -20_000L
-                        val bytes = ByteBuffer.allocate(64 * 1024)
-                        val info = MediaCodec.BufferInfo()
-                        for (segment in parts) {
-                            val extractor = MediaExtractor()
-                            try {
-                                extractor.setDataSource(segment.path)
-                                extractor.selectTrack(0)
-                                if (track == -1) {
-                                    track = muxer.addTrack(extractor.getTrackFormat(0))
-                                    muxer.start()
-                                }
-                                val base = last + 20_000L - extractor.sampleTime
-                                while (true) {
-                                    val length = extractor.readSampleData(bytes, 0)
-                                    if (length < 0) break
-                                    last = base + extractor.sampleTime
-                                    val sync = extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
-                                    val flags = if (sync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                    info.set(0, length, last, flags)
-                                    muxer.writeSampleData(track, bytes, info)
-                                    extractor.advance()
-                                }
-                            } finally {
-                                extractor.release()
+            val source = if (parts.size <= 1) parts.firstOrNull() else mergeVoiceParts(parts)
+            if (source == null || !forSend) return@withContext source
+            var output: File? = null
+            try {
+                val normalized = File.createTempFile("voice-", ".ogg", context.cacheDir)
+                output = normalized
+                finalizeVoiceOgg(source, normalized)
+                normalized
+            } catch (_: Exception) {
+                output?.delete()
+                null
+            } finally {
+                if (source !in parts) source.delete()
+            }
+        }
+
+    /** Remux paused segments without re-encoding. */
+    private fun mergeVoiceParts(parts: List<File>): File? {
+        var file: File? = null
+        val result =
+            runCatching {
+                val output = File.createTempFile("voice-", ".ogg", context.cacheDir)
+                file = output
+                val muxer = MediaMuxer(output.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG)
+                try {
+                    var track = -1
+                    var last = -20_000L
+                    val bytes = ByteBuffer.allocate(64 * 1024)
+                    val info = MediaCodec.BufferInfo()
+                    for (segment in parts) {
+                        val extractor = MediaExtractor()
+                        try {
+                            extractor.setDataSource(segment.path)
+                            extractor.selectTrack(0)
+                            if (track == -1) {
+                                track = muxer.addTrack(extractor.getTrackFormat(0))
+                                muxer.start()
+                            }
+                            val base = last + 20_000L - extractor.sampleTime
+                            while (true) {
+                                val length = extractor.readSampleData(bytes, 0)
+                                if (length < 0) break
+                                last = base + extractor.sampleTime
+                                val sync = extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                                val flags = if (sync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                info.set(0, length, last, flags)
+                                muxer.writeSampleData(track, bytes, info)
+                                extractor.advance()
+                            }
+                        } finally {
+                            extractor.release()
+                        }
+                    }
+                    muxer.stop()
+                } finally {
+                    muxer.release()
+                }
+                output
+            }.getOrElse {
+                file?.delete()
+                null
+            }
+        return result
+    }
+}
+
+private val voiceOggCrcTable =
+    IntArray(256) { index ->
+        var crc = index shl 24
+        repeat(8) {
+            crc = (crc shl 1) xor if (crc < 0) 0x04c11db7 else 0
+        }
+        crc
+    }
+
+private class VoiceOggPage(val header: ByteArray, val lacing: ByteArray, val body: ByteArray) {
+    val fields: ByteBuffer = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+    val flags: Int get() = header[5].toInt()
+
+    fun checksum(): Int {
+        var crc = 0
+        for (part in arrayOf(header, lacing, body)) {
+            for (byte in part) {
+                crc = (crc shl 8) xor voiceOggCrcTable[(crc ushr 24) xor (byte.toInt() and 0xff)]
+            }
+        }
+        return crc
+    }
+
+    fun audioSamples(): Long {
+        var samples = 0L
+        var start = 0
+        var size = 0
+        for (lace in lacing) {
+            val length = lace.toInt() and 0xff
+            size += length
+            if (length == 255) continue
+            require(size > 0)
+            val toc = body[start].toInt() and 0xff
+            val frames =
+                when (toc and 3) {
+                    0 -> 1
+                    3 -> {
+                        require(size >= 2)
+                        body[start + 1].toInt() and 63
+                    }
+                    else -> 2
+                }
+            // The Opus TOC gives the frame duration. Ogg counts it on the 48 kHz granule clock.
+            val duration = (toc shr 3) and 3
+            val frameSamples =
+                when {
+                    toc and 0x80 != 0 -> 120 shl duration
+                    toc and 0x60 == 0x60 -> if (duration and 1 == 0) 480 else 960
+                    duration == 3 -> 2880
+                    else -> 480 shl duration
+                }
+            val packetSamples = frames * frameSamples
+            require(packetSamples in 120..5760)
+            samples += packetSamples
+            start += size
+            size = 0
+        }
+        // Android flushes complete Opus packets, so a continued packet indicates a partial file.
+        require(samples > 0 && size == 0)
+        return samples
+    }
+}
+
+private fun readVoiceOggPage(input: DataInputStream): VoiceOggPage? {
+    val first = input.read()
+    if (first < 0) return null
+    val header = ByteArray(27)
+    header[0] = first.toByte()
+    input.readFully(header, 1, header.size - 1)
+    require(header.copyOfRange(0, 4).decodeToString() == "OggS" && header[4] == 0.toByte())
+    val lacing = ByteArray(header[26].toInt() and 0xff)
+    input.readFully(lacing)
+    val body = ByteArray(lacing.sumOf { it.toInt() and 0xff })
+    input.readFully(body)
+    return VoiceOggPage(header, lacing, body).also { page ->
+        val expected = page.fields.getInt(22)
+        page.fields.putInt(22, 0)
+        require(page.checksum() == expected)
+    }
+}
+
+/** Android's Ogg writer can store packet start positions and omit the final EOS flag. */
+private fun finalizeVoiceOgg(
+    source: File,
+    output: File,
+) {
+    DataInputStream(source.inputStream().buffered()).use { input ->
+        output.outputStream().buffered().use { sink ->
+            var page = requireNotNull(readVoiceOggPage(input))
+            val serial = page.fields.getInt(14)
+            var sequence = 0
+            var samples = 0L
+            var preSkip = 0L
+            var hasEndPositions = true
+            while (true) {
+                val next = readVoiceOggPage(input)
+                require(page.fields.getInt(14) == serial && page.fields.getInt(18) == sequence)
+                val flags = page.flags
+                require(if (sequence == 0) flags == 2 else flags == 0 || (next == null && flags == 4))
+                val oldPosition = page.fields.getLong(6)
+                val position =
+                    when (sequence) {
+                        0 -> {
+                            require(page.body.size >= 19 && page.body.copyOfRange(0, 8).decodeToString() == "OpusHead")
+                            preSkip = (ByteBuffer.wrap(page.body).order(ByteOrder.LITTLE_ENDIAN).getShort(10).toInt() and 0xffff).toLong()
+                            0L
+                        }
+                        1 -> {
+                            require(page.body.size >= 8 && page.body.copyOfRange(0, 8).decodeToString() == "OpusTags")
+                            0L
+                        }
+                        else -> {
+                            val before = samples
+                            samples += page.audioSamples()
+                            if (next == null && flags == 4 && hasEndPositions && oldPosition in maxOf(before, preSkip + 1)..samples) {
+                                oldPosition
+                            } else {
+                                if (oldPosition != samples) hasEndPositions = false
+                                samples
                             }
                         }
-                        muxer.stop()
-                    } finally {
-                        muxer.release()
                     }
-                    output
-                }.getOrElse {
-                    file?.delete()
-                    null
+                if (next == null) {
+                    require(sequence >= 2 && position > preSkip)
+                    page.header[5] = 4
                 }
-            result
+                page.fields.putLong(6, position)
+                page.fields.putInt(22, page.checksum())
+                sink.write(page.header)
+                sink.write(page.lacing)
+                sink.write(page.body)
+                if (next == null) break
+                page = next
+                sequence++
+            }
         }
+    }
 }
 
 @Composable
