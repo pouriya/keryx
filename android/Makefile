@@ -30,9 +30,9 @@ build: ffi
 	$(GRADLE) assembleDebug
 
 
-# Installs on the phone over adb, which reaches this machine's keryx serve at 127.0.0.1:7778.
+# Installs on the phone over adb, which reaches this machine's keryx serve at 127.0.0.1:5991.
 install: build
-	adb reverse tcp:7778 tcp:7778
+	adb reverse tcp:5991 tcp:5991
 	adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 

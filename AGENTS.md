@@ -904,7 +904,7 @@ chats, groups and channels. The existing test build supports direct chats only a
   **`connect` waits at most 10 seconds for the upgrade, fixed in code, chosen by the author**, the same
   as a dead socket takes to be noticed, so a hung server never freezes a call screen or a test.
   **It speaks `ws://` only for now, chosen by the author:** no rustls and no root store, as the tests use
-  plain HTTP and the phone test reaches `127.0.0.1:7778` through `adb reverse`. How it trusts a `wss://`
+  plain HTTP and the phone test reaches `127.0.0.1:5991` through `adb reverse`. How it trusts a `wss://`
   server's certificate is on the Open list.
 - **The server keeps axum's `WebSocketUpgrade` and adapts its socket for `qmux`, chosen by the author.**
   So the `Origin` check, cookie or Bearer, subprotocol choice, the `[tcp]` socket wrapper and the 4403
@@ -2452,8 +2452,8 @@ accepts the first for each step. The loser gets a rejection, catches up and retr
   and other parts added when they are built:
 
   ```toml
-  listen = "127.0.0.1:7777"
-  public_url = "http://127.0.0.1:7777"
+  listen = "127.0.0.1:5991"
+  public_url = "http://127.0.0.1:5991"
   # name = "North"       # unset, or blank: a client shows the host, with no port
   # max_devices = 8      # unset: unlimited
 

@@ -1,6 +1,6 @@
 //! Drives core as a real client against a running server, for the phone test: it sends what a phone
 //! cannot, such as a question. Not part of the server, and not a test. Its one argument is the server,
-//! `http://127.0.0.1:7778` when left out, which agent/tests give their own. Reads one command per line on
+//! `http://127.0.0.1:5991` when left out, which agent/tests give their own. Reads one command per line on
 //! stdin: `signup` or `login` with a username, password and words, `find <username>`, `say <text>`,
 //! `many <n>`, `seen`, `call`, `question`, `graph <payload.json>`, `bio <text>`, `link <name> <url>`, `photo <file.jpg>`,
 //! `app <on|off>`, `kv <key> <json>`, `react <seq> <emoji>`, `delete <seq>`, `sticker [n]`,
@@ -50,7 +50,7 @@ fn origin() -> &'static str {
     ORIGIN.get_or_init(|| {
         std::env::args()
             .nth(1)
-            .unwrap_or_else(|| "http://127.0.0.1:7778".to_string())
+            .unwrap_or_else(|| "http://127.0.0.1:5991".to_string())
     })
 }
 

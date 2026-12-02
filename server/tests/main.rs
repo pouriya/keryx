@@ -203,7 +203,7 @@ fn the_commented_example_is_a_valid_configuration() {
     let example = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/server.toml")).unwrap();
     let mut filled = example
         .replace("/var/lib/keryx", directory.path().to_str().unwrap())
-        .replace("127.0.0.1:7777", &format!("127.0.0.1:{port}"));
+        .replace("127.0.0.1:5991", &format!("127.0.0.1:{port}"));
 
     // The commented-out sections have to be valid too.
     let mut uncommented = String::new();

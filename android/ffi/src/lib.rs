@@ -615,7 +615,7 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_drop<'caller>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-/// Connects the call the last `join_call` named, at `server` such as `http://127.0.0.1:7777`,
+/// Connects the call the last `join_call` named, at `server` such as `http://127.0.0.1:5991`,
 /// blocking for up to 10 seconds. Call it on the call's own thread. False when there is nothing
 /// to join, the connection failed, or the call was left meanwhile; a refusal after the upgrade
 /// comes from `callNext` as closed.

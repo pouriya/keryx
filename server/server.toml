@@ -2,11 +2,11 @@
 # --config. Every path must be absolute, and an unknown key stops startup.
 
 # Where `serve` listens, and the port every other subcommand connects to by default.
-listen = "127.0.0.1:7777"
+listen = "127.0.0.1:5991"
 
 # Where people reach this server. Setup links start with it, its scheme decides whether the login
 # cookie is Secure, and the WebSocket's Origin must match it.
-public_url = "http://127.0.0.1:7777"
+public_url = "http://127.0.0.1:5991"
 
 # The name a client shows for this server. Unset, or blank: the client shows the host, with no port.
 # name = "North"

@@ -95,9 +95,9 @@ class MainActivity : ComponentActivity() {
     private enum class After { None, EnterSignUp, LogIn, SignUp, SetupLink }
 
     private val place = mutableStateOf(Place.Welcome)
-    private val server = mutableStateOf("http://127.0.0.1:7778")
+    private val server = mutableStateOf("http://127.0.0.1:5991")
     private val serverFine = mutableStateOf<Boolean?>(null)
-    private val address = mutableStateOf("http://127.0.0.1:7778")
+    private val address = mutableStateOf("http://127.0.0.1:5991")
     private val username = mutableStateOf("")
     private val password = mutableStateOf("")
     private val signingUp = mutableStateOf(false)
