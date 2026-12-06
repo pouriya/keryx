@@ -218,7 +218,7 @@ private val viewerLink = Color(0xFFC5D4E8)
 private val lightAttachmentCanvas = Color(0xFFEEEFF2)
 
 @Composable
-private fun attachmentLink() = if (isDark()) viewerLink else Color(0xFF315E9C)
+private fun attachmentLink() = actionLinkColor(Color(0xFF315E9C))
 
 @Composable
 private fun attachmentSoft() = if (isDark()) Color(0xFF23354C) else Color(0xFFE6EEF9)
@@ -1021,7 +1021,6 @@ internal fun AttachmentBubble(
     media: AttachmentMedia,
     color: Color,
     quiet: Color,
-    mine: Boolean,
     selecting: Boolean,
     access: AttachmentAccess,
     onRead: (List<CaptionPart>) -> Unit,
@@ -1032,7 +1031,7 @@ internal fun AttachmentBubble(
     val visuals = files.all { it.kind == 3 || it.kind == 5 }
     val parts = listOfNotNull(media.caption?.takeIf(String::isNotBlank)?.let { CaptionPart(it) })
     val bare = parts.isEmpty()
-    val link = if (mine || !isDark()) attachmentLink() else quiet
+    val link = attachmentLink()
     if (visuals) {
         Column(Modifier.fillMaxWidth()) {
             val tile: @Composable (Int, Modifier) -> Unit = { index, modifier ->

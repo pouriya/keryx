@@ -961,7 +961,7 @@ private fun AgentSetup(
                     stringResource(R.string.agent_configuration),
                     null,
                     ink,
-                    tone = kit().accent,
+                    tone = actionLinkColor(),
                     icon = AgentGlyphs.external,
                     onClick = { linkFailed = runCatching { uri.openUri(CONFIGURATION) }.isFailure },
                 )

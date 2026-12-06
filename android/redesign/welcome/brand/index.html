@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keryx logo review</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #eeeff2;
+      color: #141b24;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    main { width: min(1120px, 100% - 32px); margin: 36px auto; }
+    .review-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: clamp(24px, 4vw, 36px); }
+    button {
+      padding: 8px 0;
+      border: 0;
+      background: transparent;
+      color: #2a436b;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .themes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    section {
+      --muted: #5e6a78;
+      padding: clamp(12px, 2.2vw, 24px);
+      border: 1px solid #e4e8f0;
+      border-radius: 20px;
+      background: #fff;
+    }
+    .dark {
+      --muted: #a9b5c5;
+      border-color: #243041;
+      background: #141b24;
+      color: #f4f6f8;
+    }
+    h2 { margin: 0 0 12px; font-size: 15px; }
+    .variants { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    figure { min-width: 0; margin: 0; }
+    img { display: block; width: 100%; height: auto; }
+    figcaption { margin-top: 12px; font-size: 14px; font-weight: 650; }
+    .downloads { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; }
+    .downloads a { color: var(--muted); font-size: 12px; font-weight: 400; text-underline-offset: 3px; }
+    .dark .downloads a { color: #4576c4; }
+    @media (max-width: 680px) { .themes { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="review-heading">
+      <h1>Keryx logo</h1>
+      <button type="button" id="swap-colors">Swap colors</button>
+    </header>
+    <div class="themes">
+      <section>
+        <h2>Light background</h2>
+        <div class="variants">
+          <figure>
+            <img src="../../../../assets/wing-navy-1254.png" width="1254" height="1254" alt="Navy Keryx wing">
+            <figcaption>
+              Navy wing
+              <div class="downloads">
+                <a href="../../../../assets/wing-navy-128.png" download>128 px</a>
+                <a href="../../../../assets/wing-navy-256.png" download>256 px</a>
+                <a href="../../../../assets/wing-navy-512.png" download>512 px</a>
+                <a href="../../../../assets/wing-navy-1024.png" download>1024 px</a>
+                <a href="../../../../assets/wing-navy-1254.png" download>1254 px</a>
+              </div>
+            </figcaption>
+          </figure>
+          <figure>
+            <img src="../../../../assets/tile-white-1254.png" width="1254" height="1254" alt="Navy Keryx wing on a white rounded square">
+            <figcaption>
+              White tile
+              <div class="downloads">
+                <a href="../../../../assets/tile-white-128.png" download>128 px</a>
+                <a href="../../../../assets/tile-white-256.png" download>256 px</a>
+                <a href="../../../../assets/tile-white-512.png" download>512 px</a>
+                <a href="../../../../assets/tile-white-1024.png" download>1024 px</a>
+                <a href="../../../../assets/tile-white-1254.png" download>1254 px</a>
+              </div>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section class="dark">
+        <h2>Dark background</h2>
+        <div class="variants">
+          <figure>
+            <img src="../../../../assets/wing-white-1254.png" width="1254" height="1254" alt="White Keryx wing">
+            <figcaption>
+              White wing
+              <div class="downloads">
+                <a href="../../../../assets/wing-white-128.png" download>128 px</a>
+                <a href="../../../../assets/wing-white-256.png" download>256 px</a>
+                <a href="../../../../assets/wing-white-512.png" download>512 px</a>
+                <a href="../../../../assets/wing-white-1024.png" download>1024 px</a>
+                <a href="../../../../assets/wing-white-1254.png" download>1254 px</a>
+              </div>
+            </figcaption>
+          </figure>
+          <figure>
+            <img src="../../../../assets/tile-navy-1254.png" width="1254" height="1254" alt="White Keryx wing on a navy rounded square">
+            <figcaption>
+              Navy tile
+              <div class="downloads">
+                <a href="../../../../assets/tile-navy-128.png" download>128 px</a>
+                <a href="../../../../assets/tile-navy-256.png" download>256 px</a>
+                <a href="../../../../assets/tile-navy-512.png" download>512 px</a>
+                <a href="../../../../assets/tile-navy-1024.png" download>1024 px</a>
+                <a href="../../../../assets/tile-navy-1254.png" download>1254 px</a>
+              </div>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const themes = document.querySelector(".themes");
+    document.querySelector("#swap-colors").addEventListener("click", () => {
+      themes.append(themes.firstElementChild);
+    });
+  </script>
+</body>
+</html>

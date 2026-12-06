@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="icon_tile">#2A436B</color>
+    <color name="icon_tile">#FFFFFF</color>
+    <item name="keryx_launcher_tile" type="drawable">@drawable/keryx_tile_white</item>
 </resources>

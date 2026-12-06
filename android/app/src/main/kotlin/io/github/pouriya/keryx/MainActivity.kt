@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
     private enum class After { None, EnterSignUp, LogIn, SignUp, SetupLink }
 
     private val place = mutableStateOf(Place.Welcome)
+    private val welcomePage = mutableStateOf(0)
+    private val welcomeDark = mutableStateOf<Boolean?>(null)
     private val server = mutableStateOf("http://127.0.0.1:5991")
     private val serverFine = mutableStateOf<Boolean?>(null)
     private val address = mutableStateOf("http://127.0.0.1:5991")
@@ -359,11 +361,17 @@ class MainActivity : ComponentActivity() {
                     Place.Welcome, Place.Chats -> Unit
                 }
             }
-            val dark =
+            val accountDark =
                 when ((settings["theme"] as? JsonPrimitive)?.contentOrNull) {
                     "dark" -> true
                     "light" -> false
                     else -> null
+                }
+            val dark =
+                when (place.value) {
+                    Place.Welcome -> welcomeDark.value ?: false
+                    Place.Setup, Place.Words -> accountDark ?: welcomeDark.value
+                    else -> accountDark
                 }
             CompositionLocalProvider(
                 androidx.compose.ui.platform.LocalConfiguration provides configuration,
@@ -467,7 +475,18 @@ class MainActivity : ComponentActivity() {
             )
         } else {
             when (place.value) {
-                Place.Welcome -> Welcome(language.value, ::chooseLanguage) { place.value = Place.Setup }
+                Place.Welcome ->
+                    Welcome(
+                        language = language.value,
+                        onLanguage = ::chooseLanguage,
+                        page = welcomePage.value,
+                        onPage = { welcomePage.value = it },
+                        onTheme = { welcomeDark.value = it },
+                        onConnect = {
+                            welcomeDark.value = welcomeDark.value ?: false
+                            place.value = Place.Setup
+                        },
+                    )
                 Place.Setup ->
                     Box(Modifier.fillMaxSize()) {
                         Setup(

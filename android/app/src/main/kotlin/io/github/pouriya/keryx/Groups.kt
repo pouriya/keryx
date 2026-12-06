@@ -1060,7 +1060,7 @@ internal fun BarWord(
             .clip(RoundedCornerShape(10.dp))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        color = if (enabled) kit().accent else ink.muted,
+        color = if (enabled) actionLinkColor() else ink.muted,
         fontSize = 15.sp,
         fontWeight = FontWeight.SemiBold,
     )
@@ -1416,7 +1416,7 @@ internal fun AskDialog(
                     ) {
                         Text(
                             act.label,
-                            color = (if (act.red) kit.red else kit.accent).copy(alpha = if (act.enabled) 1f else 0.4f),
+                            color = (if (act.red) kit.red else actionLinkColor()).copy(alpha = if (act.enabled) 1f else 0.4f),
                             fontSize = 14.5.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1652,7 +1652,7 @@ internal fun Links(
     }
     if (links.size < LINKS_MAX) {
         GroupCard(null, ink, fill, Modifier) {
-            ValueLine(stringResource(R.string.group_add_link), null, ink, tone = kit().accent, icon = Glyphs.link) {
+            ValueLine(stringResource(R.string.group_add_link), null, ink, tone = actionLinkColor(), icon = Glyphs.link) {
                 onChange(links + ProfileLink("", ""))
             }
         }
@@ -2128,7 +2128,13 @@ private fun MainGroupPage(
             GroupCard(memberCountText(type, count), ink) {
                 Column(Modifier.fillMaxWidth().background(cardFill())) {
                     if (mayAdd) {
-                        ValueLine(stringResource(R.string.group_add_people), null, ink, tone = kit.accent, icon = GroupGlyphs.userPlus) {
+                        ValueLine(
+                            stringResource(R.string.group_add_people),
+                            null,
+                            ink,
+                            tone = actionLinkColor(),
+                            icon = GroupGlyphs.userPlus,
+                        ) {
                             onSub(GroupSub.Add)
                         }
                     }
@@ -3066,7 +3072,7 @@ internal fun TopicsSheet(
             }
         }
         if (list.size < TOPICS_MAX) {
-            ValueLine(stringResource(R.string.group_new_topic), null, ink, tone = kit.accent, icon = Glyphs.plus, onClick = onNew)
+            ValueLine(stringResource(R.string.group_new_topic), null, ink, tone = actionLinkColor(), icon = Glyphs.plus, onClick = onNew)
         }
     }
     naming?.let { asked ->
@@ -3591,7 +3597,7 @@ internal fun RulesCard(
                 Text(
                     stringResource(R.string.topic_read_all),
                     Modifier.padding(top = 6.dp),
-                    color = kit().accent,
+                    color = actionLinkColor(),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -4133,7 +4139,7 @@ private fun TopicModsPage(
                         stringResource(R.string.topic_add_mod),
                         null,
                         ink,
-                        tone = kit.accent,
+                        tone = actionLinkColor(),
                         icon = GroupGlyphs.userPlus,
                     ) { adding = true }
                 }

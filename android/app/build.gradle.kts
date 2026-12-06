@@ -1,9 +1,49 @@
+import javax.inject.Inject
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
     id("org.jlleitschuh.gradle.ktlint")
+}
+
+abstract class GenerateLogoResources : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val logos: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @get:Inject
+    abstract val files: FileSystemOperations
+
+    @TaskAction
+    fun generate() {
+        files.sync {
+            from(logos) {
+                rename { file -> "keryx_${file.substringBeforeLast('-').replace('-', '_')}.png" }
+            }
+            into(output.dir("drawable-nodpi"))
+        }
+    }
+}
+
+val logoResources =
+    tasks.register<GenerateLogoResources>("generateLogoResources") {
+        val assets = rootProject.file("../assets")
+        logos.from(
+            assets.resolve("wing-navy-1024.png"),
+            assets.resolve("wing-white-1024.png"),
+            assets.resolve("tile-navy-512.png"),
+            assets.resolve("tile-white-512.png"),
+        )
+        output.set(layout.buildDirectory.dir("generated/brandRes"))
+    }
+
+androidComponents.onVariants { variant ->
+    variant.sources.res?.addGeneratedSourceDirectory(logoResources, GenerateLogoResources::output)
 }
 
 android {

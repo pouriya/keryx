@@ -1,8 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="welcome_name">کریکس</string>
-    <string name="welcome_line">یک پیام‌رسان متن‌باز، خصوصی و امن، با رمزنگاری انتهابه‌انتها، با گفتگوی دونفره، گروه، کانال، تماس و یکپارچگی با هوش مصنوعی.</string>
+    <string name="welcome_name">کِریکس</string>
+    <string name="welcome_line">پیام‌رسانیِ امن با یکپارچگیِ هوش‌مصنوعی</string>
     <string name="welcome_connect">اتصال به سرور</string>
+    <string name="welcome_page">معرفی، صفحهٔ %1$d از %2$d</string>
+    <string name="welcome_encryption_title">رمزنگاریِ انتهابه‌انتها برای عصر کوانتوم</string>
+    <string name="welcome_encryption_body">دستگاه شما پیش از ارسال، پیام‌ها را به شکلی رمزنگاری می‌کند که فقط دستگاه‌های اعضای همان گفت‌وگو بتوانند آن‌ها را رمزگشایی کنند و بخوانند.</string>
+    <string name="welcome_open_source">سرور، عاملِ هوش‌مصنوعی (Agent) و برنامه‌های کِریکس (Clients) متن‌بازند.</string>
+    <string name="welcome_chat_intro">پس از راه‌اندازیِ یک یا چند عاملِ کِریکس (Agent) و ایجاد مهارت‌های (Skill) مورد نیازتان، آن‌ها در گفتگوها به شما کمک چشمگیری خواهند کرد.</string>
+    <string name="welcome_chat_request">فروش روزانهٔ این هفته رو توی نمودار نشون بده.</string>
+    <string name="welcome_chat_activity">در حال دریافت داده‌های فروش این هفته از پایگاه داده</string>
+    <string name="welcome_chat_chart_title">فروش روزانهٔ این هفته</string>
+    <string name="welcome_chat_chart_description">فروش از شنبه تا جمعه به‌ترتیب ۱۲، ۱۶، ۱۳، ۱۹، ۱۷، ۲۴ و ۲۱ بود.</string>
+    <string name="welcome_chat_reminder_request">سه ساعت دیگه یادم بنداز دوباره این نمودار رو بررسی کنم.</string>
+    <string name="welcome_chat_reminder_confirm">حتماً. ساعت ۱۳:۰۲ بهت یادآوری می‌کنم.</string>
+    <string name="welcome_chat_reminder">وقتشه نمودار فروش این هفته رو بررسی کنی.</string>
     <string name="server_address">آدرس سرور</string>
     <string name="username">نام کاربری</string>
     <string name="password">رمز عبور</string>

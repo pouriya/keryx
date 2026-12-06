@@ -10,16 +10,10 @@ points here too. The test screen stays on Material until this replaces it.
 
 ## Home icon
 
-A white wing on a tide tile. The wing is the approved six-feather mark.
-
-| Part | Colour |
-|------|--------|
-| Tile | `#2A436B` |
-| Wing | `#FFFFFF` |
-| Size | 58% of the tile, so a circular mask keeps the whole mark |
-
-The phone cuts the tile into its own circle or rounded square. Every committed logo file is this same
-tile, wing `#FFFFFF` on `#2A436B`, and it is not recoloured per theme.
+The [rounded Keryx artwork](assets) includes a navy wing on a white tile
+for light mode and a white wing on a navy tile for dark mode. The Android
+launcher applies its adaptive icon mask. For themed launcher icons it
+tints the standalone wing.
 
 ## Clear
 
@@ -27,6 +21,7 @@ One accent, `#4576C4`. It paints the send button, the badges, the day checks and
 `#FFFFFF` sits on it. The day page is white. The night page is blue-charcoal, `#141B24`. Your bubble
 is `#D6E2F4` by day and the icon's tile, `#2A436B`, by night. An incoming bubble is white by day and
 `#1E2833` by night. Checks, online and an unread time at night use `#C5D4E8`.
+In dark mode, links and text actions use the button blue `#4576C4`.
 
 | Role | Light | Dark |
 |------|-------|------|

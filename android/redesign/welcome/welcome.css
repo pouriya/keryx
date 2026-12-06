@@ -1,0 +1,826 @@
+@font-face {
+  font-family: "Android Roboto";
+  src: url("fonts/Roboto-Regular.ttf") format("truetype");
+  font-weight: 100 900;
+}
+
+@font-face {
+  font-family: "Android Naskh";
+  src: url("fonts/NotoNaskhArabicUI-Regular.ttf") format("truetype");
+  font-weight: 400;
+}
+
+@font-face {
+  font-family: "Android Naskh";
+  src: url("fonts/NotoNaskhArabicUI-Bold.ttf") format("truetype");
+  font-weight: 600 700;
+}
+
+@font-face {
+  font-family: Vazir;
+  src: url("fonts/Vazir-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+:root { --preview-width: 384px; }
+:root.desktop-preview { --preview-width: 480px; }
+
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+  background: #e9edf3;
+  color: #141b24;
+}
+
+[data-theme="dark"] body {
+  background: #10161d;
+  color: #f4f6f8;
+  color-scheme: dark;
+}
+
+button, select { font: inherit; }
+button { cursor: pointer; }
+
+header.review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: calc(var(--preview-width) + 32px);
+  padding: 20px 16px 14px;
+  margin: auto;
+}
+
+.compare-installed header.review { max-width: calc(var(--preview-width) + 440px); }
+
+.review h1 { margin: 0; font-size: 22px; }
+.preview-heading {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+}
+.preview-heading h2 { margin: 0 auto 0 0; font-size: 15px; font-weight: 700; }
+.preview-heading a { color: inherit; font-size: 13px; text-underline-offset: 3px; }
+[data-theme="dark"] .preview-heading a { color: #4576c4; }
+.back { padding: 3px 8px; font-size: 13px; }
+.review-controls, .review-toggle { display: flex; align-items: center; }
+.review-controls { flex-wrap: wrap; gap: 8px 16px; }
+.review-toggle { gap: 4px; }
+.review-toggle button {
+  min-width: 44px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: 600 11.7px/1 "Android Roboto", sans-serif;
+}
+.review-toggle button[aria-pressed="true"] { background: #4576c4; color: #fff; }
+
+.comparison {
+  display: grid;
+  grid-template-columns: minmax(0, var(--preview-width));
+  justify-content: center;
+  align-items: start;
+  gap: 24px;
+  padding: 0 16px 24px;
+}
+
+.compare-installed .comparison { grid-template-columns: minmax(0, var(--preview-width)) minmax(0, 384px); }
+
+@media (max-width: 680px) {
+  .compare-installed .comparison { grid-template-columns: minmax(0, var(--preview-width)); }
+}
+
+/* Reference measurements use the Galaxy A54 at 450 dpi and 0.9 font scale. */
+.phone {
+  --page: #fff;
+  --text: #121212;
+  --muted: #5e6a78;
+  --accent: #4576c4;
+  --accent-text: var(--accent);
+  --tile: #2a436b;
+  --line: #e4e8f0;
+  --position-dot: #c5d4e8;
+  --status-inset: 28.4444px;
+  --nav-inset: 48px;
+  --gutter: 24.1778px;
+  --frame-height: 832px;
+  --pager-room: max(0px, calc(var(--frame-height) - var(--status-inset) - var(--nav-inset) - 164px));
+  --chrome: url("phone/en-light-chrome.png");
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  height: var(--frame-height);
+  padding-block: var(--status-inset) var(--nav-inset);
+  overflow: hidden;
+  background: var(--page);
+  color: var(--text);
+  font-family: "Android Roboto", sans-serif;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+[data-theme="dark"] .phone {
+  --page: #141b24;
+  --text: #f4f6f8;
+  --muted: #93a0b0;
+  --line: #243041;
+  --position-dot: #5e6a78;
+  --chrome: url("phone/en-dark-chrome.png");
+}
+
+.phone[lang="fa"] { --chrome: url("phone/fa-light-chrome.png"); }
+[data-theme="dark"] .phone[lang="fa"] { --chrome: url("phone/fa-dark-chrome.png"); }
+
+.phone-chrome {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  pointer-events: none;
+  background: var(--chrome) center / 100% 100% no-repeat;
+}
+
+.language {
+  flex: none;
+  display: flex;
+  justify-content: end;
+  gap: 4.2667px;
+  padding: 8.1778px calc(var(--gutter) + 2.1333px) 0;
+}
+
+.phone button {
+  border: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font-weight: 600;
+}
+
+.phone .language button {
+  width: 44.0889px;
+  height: 32px;
+  padding-block-start: 1.4222px;
+  border-radius: 8px;
+  font-size: 11.7px;
+  line-height: 1;
+}
+
+.phone button[aria-pressed="true"], .phone .connect {
+  background: var(--accent);
+  color: #fff;
+}
+
+.welcome-controls {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  padding: 8px 26px 0;
+  direction: ltr;
+  color: var(--accent-text);
+}
+
+.phone .welcome-controls button {
+  min-width: 44px;
+  height: 44px;
+  padding-inline: 8px;
+  font-family: "Android Roboto", sans-serif;
+  font-size: 11.7px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.phone[lang="fa"] .switch-theme {
+  font-family: Vazir, "Android Roboto", sans-serif;
+}
+
+.welcome {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  align-items: center;
+  overflow: auto;
+  padding-inline: var(--gutter);
+  text-align: center;
+}
+
+.welcome > * { flex: none; }
+
+.brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.brand-name {
+  margin: 0;
+  font-size: 29px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.mark {
+  flex: none;
+  width: 152px;
+  height: 152px;
+  border-radius: 38px;
+  overflow: hidden;
+  background: var(--tile);
+}
+
+.mark svg { display: block; width: 100%; height: 100%; }
+
+.phone[data-layout="opening"] { container-type: inline-size; }
+
+.phone[data-layout="opening"] .welcome {
+  padding: 0 16px 8px;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.page-content {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+}
+
+.phone[data-layout="opening"] .page-content {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  align-items: stretch;
+  height: 100%;
+}
+
+.phone:is([data-page="1"], [data-page="2"]) .page-content {
+  grid-template-rows: 66% minmax(0, 1fr);
+}
+
+.phone[data-page="1"] .page-content {
+  grid-template-rows: 79.2% minmax(0, 1fr);
+}
+
+.phone[data-page="3"] .page-content {
+  grid-template-rows: minmax(0, 1fr) min(35%, calc(clamp(14px, 4.8cqi, 17px) * 4.65));
+}
+
+.welcome-hero {
+  position: relative;
+  display: grid;
+  min-height: 0;
+  direction: ltr;
+  place-items: center;
+}
+
+.welcome-hero > :is(.opening-mark, .encryption-art) {
+  --art-size: max(0px, min(calc((var(--pager-room) - 8px) * .6), calc(100cqi - 32px)));
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: calc(var(--art-size) / var(--art-visible-height));
+  height: auto;
+  transform: translate(var(--art-center-x), var(--art-center-y));
+}
+
+.welcome-hero > .opening-mark {
+  --art-size: max(0px, min(calc((var(--pager-room) - 8px) * .68), calc((100cqi - 32px) / .86)));
+}
+
+/* Center the visible art itself. Each source file has different transparent margins. */
+.opening-mark {
+  --art-visible-height: .8310547;
+  --art-center-x: -49.4141%;
+  --art-center-y: -50.6348%;
+}
+
+[data-theme="dark"] .opening-mark {
+  --art-visible-height: .8466797;
+  --art-center-x: -49.6094%;
+  --art-center-y: -49.0723%;
+}
+
+.encryption-art {
+  --art-visible-height: .6798246;
+  --art-center-x: -49.3421%;
+  --art-center-y: -51.5351%;
+}
+
+.welcome-copy,
+.caption-content {
+  display: grid;
+  justify-items: center;
+}
+
+.phone[data-layout="opening"] .welcome-copy {
+  position: absolute;
+  inset: var(--copy-start, 0) 0 -8px;
+  align-items: center;
+}
+
+.phone[data-layout="opening"] .caption-content {
+  width: var(--copy-width, 100%);
+  zoom: var(--copy-zoom, 1);
+}
+
+.phone[data-layout="opening"] .description {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: clamp(14px, 4.8cqi, 17px);
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.phone[data-layout="opening"][lang="fa"] .description {
+  line-height: 1.55;
+}
+
+.phone[data-page="2"] .welcome {
+  padding-inline: 24px;
+}
+
+.encryption {
+  width: 100%;
+  max-width: 336px;
+}
+
+.encryption h3 {
+  margin: 0;
+  font-size: clamp(22px, 6.8cqi, 26px);
+  font-weight: 650;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.encryption p {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.encryption .open-source {
+  margin-top: 10px;
+  color: var(--text);
+  font-weight: 500;
+  text-wrap: balance;
+}
+
+.chat-intro {
+  max-width: 336px;
+  margin: 0;
+  color: var(--muted);
+  font-size: clamp(14px, 4.8cqi, 17px);
+  font-weight: 400;
+  line-height: 1.55;
+  text-wrap: balance;
+}
+
+.chat-intro strong { color: var(--accent-text); }
+
+.ai-chat {
+  --chat-in: #fff;
+  --chat-in-line: #c5d4e8;
+  --chat-day: #f1f3f6;
+  --chat-out: #d6e2f4;
+  --chat-canvas: #eeeff2;
+  --chat-field: #fff;
+  --chat-action: #315e9c;
+  --chat-link: var(--chat-action);
+  --chat-online: #2ead5b;
+  --chat-tick: #315e9c;
+  --sent-time: #315e9c;
+  display: flex;
+  flex-direction: column;
+  width: 384px;
+  height: 700px;
+  zoom: var(--chat-zoom, .63);
+  overflow: hidden;
+  border-radius: 12px;
+  outline: 1px solid var(--position-dot);
+  outline-offset: -1px;
+  text-align: start;
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+
+[data-theme="dark"] .ai-chat {
+  --chat-in: #1e2833;
+  --chat-in-line: transparent;
+  --chat-day: #1e2833;
+  --chat-out: #2a436b;
+  --chat-canvas: #10161d;
+  --chat-field: #1e2833;
+  --chat-action: #c5d4e8;
+  --chat-link: var(--accent);
+  --chat-tick: #6cb0ff;
+  --sent-time: rgb(255 255 255 / .66);
+}
+
+.chat-heading {
+  display: flex;
+  flex: none;
+  height: 58px;
+  align-items: center;
+  padding-inline: 4px 8px;
+  background: var(--page);
+}
+
+.phone .chat-back {
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+}
+
+[dir="rtl"] .chat-back svg { transform: scaleX(-1); }
+
+.agent-avatar {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  margin-inline: 2px 10px;
+}
+
+.agent-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--tile);
+}
+
+.agent-badge,
+.agent-presence-dot {
+  position: absolute;
+  inset-block-end: 0;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--page);
+  border-radius: 50%;
+}
+
+.agent-badge {
+  inset-inline-start: 0;
+  width: 13px;
+  height: 13px;
+  background: var(--tile);
+  color: #fff;
+}
+
+.agent-presence-dot {
+  inset-inline-end: 0;
+  width: 11px;
+  height: 11px;
+  background: var(--chat-online);
+}
+
+.agent-heading-text { min-width: 0; }
+
+.chat-heading h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.chat-heading p {
+  margin: 0;
+  color: var(--chat-online);
+  font-size: 13px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.chat-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  /* Sender sides are fixed. Each bubble has the language's reading direction. */
+  direction: ltr;
+  margin: 0;
+  padding: 7px 10px;
+  list-style: none;
+  background: var(--chat-canvas);
+}
+
+.chat-day {
+  align-self: center;
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: var(--chat-day);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-bubble {
+  display: flow-root;
+  max-width: min(299.52px, 88%);
+  padding: 6px 10px 5px;
+  border-radius: 16px;
+  background: var(--chat-in);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.chat-bubble:not(.sent) { box-shadow: inset 0 0 0 1px var(--chat-in-line); }
+
+[dir="rtl"] .chat-bubble { direction: rtl; }
+
+.chat-bubble.sent {
+  align-self: flex-end;
+  background: var(--chat-out);
+}
+
+.chat-meta {
+  display: flex;
+  float: inline-end;
+  align-items: center;
+  gap: 3px;
+  margin-block-start: 3px;
+  margin-inline-start: 7px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sent .chat-meta { color: var(--sent-time); }
+.chat-ticks { color: var(--chat-tick); }
+.chat-activity .chat-meta,
+.chart-message .chat-meta { margin-block-start: 2px; }
+
+.activity-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.activity-mark {
+  flex: none;
+  margin-block-start: 2px;
+  color: var(--chat-action);
+}
+
+.activity-count {
+  display: flex;
+  clear: both;
+  min-height: 30px;
+  width: calc(100% + 20px);
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline: 10px;
+  margin: 4px -10px -5px;
+  border-block-start: 1px solid var(--line);
+  border-radius: 0 0 16px 16px;
+  color: var(--chat-link);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.activity-chevron {
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.chart-message { width: 228px; }
+.chart-message figure { margin: 0 0 2px; }
+.chart-message figcaption {
+  margin-block-end: 6px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.sales-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 9px;
+}
+
+.chat-composer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 8px 5px;
+  background: var(--page);
+  color: var(--muted);
+}
+
+.chat-attach,
+.chat-mic {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+}
+
+.chat-field {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 48px;
+  padding-inline: 11px 2px;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: var(--chat-field);
+  font-size: 16px;
+}
+
+.chat-mic {
+  margin-inline-start: auto;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+}
+
+.page-position {
+  position: relative;
+  display: flex;
+  flex: none;
+  justify-content: center;
+  height: 32px;
+}
+
+@container (max-width: 320px) {
+  .phone:is([data-page="1"], [data-page="3"]) .welcome { padding-inline: 12px; }
+}
+
+.page-position .page-dot {
+  display: grid;
+  flex: none;
+  width: 28px;
+  height: 32px;
+  justify-items: center;
+  padding-top: 4px;
+}
+
+.page-position button::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 6px;
+  background: var(--position-dot);
+  content: "";
+}
+
+.page-position::after {
+  position: absolute;
+  inset-block-start: 4px;
+  inset-inline-start: calc(50% + var(--indicator-offset, -28px) - 9px);
+  width: 18px;
+  height: 6px;
+  border-radius: 6px;
+  background: var(--accent);
+  pointer-events: none;
+  transition: inset-inline-start 220ms ease-out;
+  content: "";
+}
+
+.page-position[data-dragging]::after { transition: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .page-position::after { transition: none; }
+}
+
+.phone[data-layout="baseline"] .mark {
+  width: 88.1778px;
+  height: 88.1778px;
+  border-radius: 22px;
+}
+
+.phone[data-layout="baseline"] .brand-name {
+  font-size: 30.6px;
+  font-weight: 600;
+  line-height: 35.9111px;
+  letter-spacing: -.45px;
+}
+
+.phone[data-layout="baseline"] .description {
+  width: 100%;
+  margin: 18.1333px 0 0;
+  color: var(--muted);
+  font-size: 14.4px;
+  line-height: 19.9px;
+  letter-spacing: .4px;
+}
+
+.phone .connect {
+  flex: none;
+  height: 51.9111px;
+  margin: 0 var(--gutter) 16px;
+  padding-block-start: 1.7778px;
+  border-radius: 14px;
+  font-size: 14.4px;
+  line-height: 1;
+  letter-spacing: .32px;
+}
+
+.phone[data-layout="opening"] .connect { margin-block-end: 28px; }
+
+.phone[lang="fa"] .welcome,
+.phone[lang="fa"] .connect {
+  font-family: Vazir, "Android Roboto", sans-serif;
+}
+
+.phone[lang="fa"][data-font="phone"] .welcome,
+.phone[lang="fa"][data-font="phone"] .connect {
+  font-family: "Android Roboto", "Android Naskh", sans-serif;
+}
+
+.phone[lang="fa"][data-layout="baseline"] .brand-name {
+  line-height: 52.2667px;
+  letter-spacing: 0;
+}
+
+.phone[lang="fa"][data-layout="baseline"] .description {
+  padding-block: 3.2px 1.0667px;
+  font-size: 14.24px;
+  letter-spacing: .32px;
+}
+
+.login-reference {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.capture .review { display: none; }
+.capture .preview-heading { display: none; }
+.capture .comparison { display: block; padding: 0; }
+.capture .phone { --frame-height: 100dvh; box-shadow: none; }
+
+.desktop-preview .phone[data-layout="opening"] {
+  max-width: 480px;
+  height: auto;
+  margin-inline: auto;
+  overflow: visible;
+  padding: 0;
+}
+
+.desktop-preview .phone[data-layout="opening"] .phone-chrome,
+.desktop-chat .welcome-controls,
+.desktop-chat .page-position,
+.desktop-chat .connect { display: none; }
+
+.desktop-preview .phone[data-page="3"] .welcome {
+  flex: none;
+  overflow: visible;
+  padding: 16px 0;
+}
+.desktop-preview .phone[data-layout="opening"] .page-content { display: flex; height: auto; }
+.desktop-preview .welcome-hero,
+.desktop-preview .phone[data-layout="opening"] .welcome-copy,
+.desktop-preview .phone[data-layout="opening"] .caption-content { width: 100%; }
+.desktop-preview .phone[data-layout="opening"] .welcome-copy {
+  position: static;
+  min-height: calc(17px * 4.65);
+  margin-block-start: 16px;
+}
+.desktop-preview .phone[data-layout="opening"] .caption-content { zoom: 1; }
+.desktop-preview .chat-intro {
+  width: calc(100% - 32px);
+  max-width: 420px;
+}
+.desktop-preview .ai-chat {
+  width: 100%;
+  height: 700px;
+  font-size: 15px;
+  zoom: 1;
+}
+.desktop-preview .chat-bubble { max-width: 78%; }
+.desktop-preview .chart-message { width: 270px; }

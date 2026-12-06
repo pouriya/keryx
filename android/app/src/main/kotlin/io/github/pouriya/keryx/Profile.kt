@@ -357,7 +357,7 @@ internal fun Avatar(
 }
 
 @Composable
-private fun AgentBadge(
+internal fun AgentBadge(
     modifier: Modifier,
     size: Dp,
     ring: Color,
@@ -1000,7 +1000,7 @@ private fun Actions(
     actions: ProfileActions,
     card: Color,
 ) {
-    val tone = accentInk()
+    val tone = actionLinkColor()
     val shown =
         buildList<Triple<List<String>, Int, () -> Unit>> {
             actions.onMessage?.let { add(Triple(Glyphs.chat, R.string.profile_message, it)) }
@@ -1025,10 +1025,6 @@ private fun Actions(
         }
     }
 }
-
-/** The accent for text and marks: the accent by day, its light shade at night. */
-@Composable
-private fun accentInk() = if (isDark()) Color(0xFFC5D4E8) else accent
 
 /** A card's small title. */
 @Composable
@@ -1085,7 +1081,7 @@ private fun Line(
     val strong =
         when (tone) {
             Tone.Plain -> ink.text
-            Tone.Add, Tone.Link -> accentInk()
+            Tone.Add, Tone.Link -> actionLinkColor()
             Tone.Danger -> ink.danger
         }
     Row(

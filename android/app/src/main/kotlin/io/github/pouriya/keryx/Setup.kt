@@ -79,8 +79,8 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val tile = Color(0xFF2A436B)
-private val accent = Color(0xFF4576C4)
+internal val buttonBlue = Color(0xFF4576C4)
+private val accent = buttonBlue
 private val onAccent = Color(0xFFFFFFFF)
 
 internal data class Ink(
@@ -99,6 +99,9 @@ internal val LocalDark = compositionLocalOf<Boolean?> { null }
 /** Dark or light: the open account's choice, or the phone's while it has none, chosen by the author. */
 @Composable
 internal fun isDark(): Boolean = LocalDark.current ?: isSystemInDarkTheme()
+
+@Composable
+internal fun actionLinkColor(light: Color = buttonBlue): Color = if (isDark()) buttonBlue else light
 
 @Composable
 internal fun ink(): Ink {
@@ -202,14 +205,11 @@ fun Setup(
                 .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.navigationBars).exclude(WindowInsets.ime))
                 .padding(horizontal = 24.dp),
         ) {
-            Box(
-                Modifier.padding(
-                    top = 8.dp,
-                ).size(56.dp).align(Alignment.CenterHorizontally).clip(RoundedCornerShape(14.dp)).background(tile),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(painterResource(R.drawable.logo_foreground), null, Modifier.fillMaxSize())
-            }
+            Image(
+                painterResource(if (dark) R.drawable.keryx_tile_navy else R.drawable.keryx_tile_white),
+                null,
+                Modifier.padding(top = 8.dp).size(56.dp).align(Alignment.CenterHorizontally),
+            )
             Text(
                 title,
                 Modifier.padding(top = 8.dp, bottom = 14.dp).fillMaxWidth(),

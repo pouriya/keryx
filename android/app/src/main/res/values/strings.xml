@@ -1,8 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="welcome_name">keryx</string>
-    <string name="welcome_line">An open-source, private and secure end-to-end encrypted messenger, with direct chats, groups, channels, calls and AI integration.</string>
+    <string name="welcome_line">Secure messaging with AI integration</string>
     <string name="welcome_connect">Connect to a server</string>
+    <string name="welcome_page">Introduction, page %1$d of %2$d</string>
+    <string name="welcome_encryption_title">End-to-end encryption for the quantum era</string>
+    <string name="welcome_encryption_body">Before sending a message, your device encrypts it in a way that only devices belonging to members of that chat can decrypt and read it.</string>
+    <string name="welcome_open_source">The Keryx server, agent, and clients are open source.</string>
+    <string name="welcome_chat_intro">Set up one or more Keryx agents and give them skills to help you in chats.</string>
+    <string name="welcome_chat_agent" translatable="false">Sales agent</string>
+    <string name="welcome_chat_request">Chart our daily sales this week.</string>
+    <string name="welcome_chat_activity">Fetching this week’s sales from the database</string>
+    <string name="welcome_chat_chart_title">Daily sales this week</string>
+    <string name="welcome_chat_chart_description">Sales from Saturday to Friday were 12, 16, 13, 19, 17, 24 and 21.</string>
+    <string name="welcome_chat_reminder_request">Remind me in three hours to review this chart again</string>
+    <string name="welcome_chat_reminder_confirm">Sure. I’ll remind you at 13:02.</string>
+    <string name="welcome_chat_reminder">Time to review this week’s sales chart.</string>
     <string name="server_address">Server address</string>
     <string name="username">Username</string>
     <string name="password">Password</string>

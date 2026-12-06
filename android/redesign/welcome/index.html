@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keryx Android Welcome review</title>
+  <link rel="stylesheet" href="welcome.css">
+  <script src="welcome.js" defer></script>
+</head>
+<body>
+  <header class="review">
+    <h1>Welcome</h1>
+    <div class="review-controls">
+      <div class="review-toggle" role="group" aria-label="Chat size" id="chat-size-control" hidden>
+        <button type="button" data-preview-size="mobile" aria-pressed="true">Mobile</button>
+        <button type="button" data-preview-size="desktop" aria-pressed="false">Desktop</button>
+      </div>
+    </div>
+  </header>
+  <main class="comparison">
+    <section class="preview" data-layout="opening" aria-labelledby="opening-label">
+      <div class="preview-heading">
+        <h2 id="opening-label">Opening page</h2>
+        <button type="button" class="back" hidden>Back to Welcome</button>
+      </div>
+    </section>
+    <section class="preview" data-layout="baseline" aria-labelledby="baseline-label">
+      <div class="preview-heading">
+        <h2 id="baseline-label">Current Welcome</h2>
+        <a id="phone-reference" href="phone/en-dark.png" target="_blank" rel="noopener">Phone capture</a>
+        <button type="button" class="back" hidden>Back to Welcome</button>
+      </div>
+    </section>
+  </main>
+  <template id="phone-template">
+    <div class="phone" lang="en" dir="ltr">
+      <div class="phone-chrome" aria-hidden="true"></div>
+      <div class="welcome-controls" hidden>
+        <button type="button" class="switch-theme"></button>
+        <button type="button" class="switch-language" lang="en"></button>
+      </div>
+      <nav class="language" aria-label="Language">
+        <button type="button" data-language="en" lang="en" aria-label="English" aria-pressed="true">EN</button>
+        <button type="button" data-language="fa" lang="en" aria-label="Persian" aria-pressed="false">FA</button>
+      </nav>
+      <div class="welcome">
+        <div class="page-content">
+          <div class="welcome-hero" hidden>
+            <img class="opening-mark" width="1024" height="1024" alt="" draggable="false">
+          </div>
+          <div class="welcome-copy">
+            <div class="caption-content">
+              <div class="opening-copy">
+                <div class="brand">
+                  <div class="mark" aria-hidden="true">
+                    <svg viewBox="0 0 512 512" aria-hidden="true">
+                      <g transform="translate(256 256) scale(.58) translate(-256 -256)" fill="#fff">
+                        <path d="M323.74 71.10 A192.39 192.39 0 0 0 116.41 387.89 L106.02 492.00 L209.96 436.73 A192.39 192.39 0 0 0 382.46 386.70 A211.33 211.33 0 0 1 203.11 399.70 L148.42 428.78 L154.01 372.79 A156.48 156.48 0 0 1 279.17 94.80Z"/>
+                        <path d="M229.29 140.69 L455.78 20.26 C416.45 99.28 392.54 111.81 257.03 182.81 L455.18 106.75 C406.51 180.39 383.09 187.22 250.39 225.97 L438.97 191.70 C377.48 255.02 356.65 255.80 238.62 260.22 L407.70 272.34 C332.39 318.38 316.02 314.01 223.30 289.25 L362.38 346.00 C276.49 366.36 265.96 358.34 206.31 312.86 L281.85 385.80 C228.48 377.06 222.81 372.11 190.67 344.07 L163.01 358.13 A139.38 139.38 0 0 1 117.85 295.97 C139.37 282.51 165.02 262.84 165.02 228.64 C165.02 190.16 187.25 166.22 229.29 140.69Z"/>
+                      </g>
+                    </svg>
+                  </div>
+                  <p class="brand-name" data-copy="name"></p>
+                </div>
+                <p class="description" data-copy="slogan"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <nav class="page-position" aria-label="Introduction">
+        <button type="button" class="page-dot" data-page-target="1"></button>
+        <button type="button" class="page-dot" data-page-target="2"></button>
+        <button type="button" class="page-dot" data-page-target="3"></button>
+      </nav>
+      <button type="button" class="connect" data-copy="connect"></button>
+      <img class="login-reference" hidden alt="">
+    </div>
+  </template>
+  <template id="encryption-template">
+    <img class="encryption-art" src="encryption-art/08a-front-facing.webp" width="456" height="456" draggable="false" alt="" hidden>
+    <div class="encryption" hidden>
+      <h3 data-copy="encryptionTitle"></h3>
+      <p data-copy="encryptionBody"></p>
+      <p class="open-source" data-copy="openSource"></p>
+    </div>
+  </template>
+  <template id="chat-template">
+    <section class="ai-chat" aria-labelledby="sample-agent" hidden>
+      <header class="chat-heading">
+        <button type="button" class="chat-back">
+          <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 5.5 5 12l6.5 6.5M5 12h14"/></svg>
+        </button>
+        <span class="agent-avatar" aria-hidden="true">
+          <img src="ai-chat/sales-agent.webp" width="44" height="44" alt="" draggable="false">
+          <span class="agent-badge">
+            <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round" stroke-linejoin="round"><path d="M6 6h12v12H6zM9 9h6v6H9zM9 3v3m6-3v3m6 3h-3m3 6h-3m-3 6v-3m-6 3v-3m-6-3h3m-3-6h3"/></svg>
+          </span>
+          <span class="agent-presence-dot"></span>
+        </span>
+        <div class="agent-heading-text">
+          <h3 id="sample-agent" data-copy="chatAgent" dir="auto"></h3>
+          <p data-copy="chatOnline"></p>
+        </div>
+      </header>
+      <ol class="chat-messages" role="list">
+        <li class="chat-day" data-copy="chatToday"></li>
+        <li class="chat-bubble sent">
+          <span class="sr-only" data-copy="chatYou"></span>
+          <span data-copy="chatRequest"></span>
+          <span class="chat-meta">
+            <time datetime="10:00" dir="ltr"></time>
+            <svg class="chat-ticks" aria-hidden="true" width="16" height="13" viewBox="0 0 27 24" fill="none"
+                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 12 5 5L18 6m-5 10 1.5 1.5 11-11"/></svg>
+          </span>
+        </li>
+        <li class="chat-bubble chat-activity">
+          <span class="sr-only" data-copy="chatAgent"></span>
+          <div class="activity-message">
+            <svg class="activity-mark" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7z"/></svg>
+            <span data-copy="chatFetchData"></span>
+          </div>
+          <span class="chat-meta"><time datetime="10:00" dir="ltr"></time></span>
+          <div class="activity-count">
+            <span data-copy="chatActivities"></span>
+            <span class="activity-chevron" aria-hidden="true"></span>
+          </div>
+        </li>
+        <li class="chat-bubble chart-message">
+          <span class="sr-only" data-copy="chatAgent"></span>
+          <figure>
+            <figcaption data-copy="chatChartTitle"></figcaption>
+            <img class="sales-chart" width="1440" height="960" draggable="false" alt="">
+          </figure>
+          <span class="chat-meta"><time datetime="10:01" dir="ltr"></time></span>
+        </li>
+        <li class="chat-bubble sent">
+          <span class="sr-only" data-copy="chatYou"></span>
+          <span data-copy="chatReminderRequest"></span>
+          <span class="chat-meta">
+            <time datetime="10:02" dir="ltr"></time>
+            <svg class="chat-ticks" aria-hidden="true" width="16" height="13" viewBox="0 0 27 24" fill="none"
+                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 12 5 5L18 6m-5 10 1.5 1.5 11-11"/></svg>
+          </span>
+        </li>
+        <li class="chat-bubble">
+          <span class="sr-only" data-copy="chatAgent"></span>
+          <span data-copy="chatReminderConfirm"></span>
+          <span class="chat-meta"><time datetime="10:02" dir="ltr"></time></span>
+        </li>
+        <li class="chat-bubble">
+          <span class="sr-only" data-copy="chatAgent"></span>
+          <span data-copy="chatReminder"></span>
+          <span class="chat-meta"><time datetime="13:02" dir="ltr"></time></span>
+        </li>
+      </ol>
+      <div class="chat-composer" aria-hidden="true">
+        <span class="chat-attach">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round"><path d="M8 13.5l6-6a2.2 2.2 0 0 1 3.1 3.1l-7.3 7.3a3.7 3.7 0 0 1-5.2-5.2l8.3-8.3a5 5 0 0 1 7.1 7.1l-8 8"/></svg>
+        </span>
+        <span class="chat-field">
+          <svg class="chat-smile" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/><path d="M8.5 14.5q3.5 4 7 0m-6.5-5h.1m5.9 0h.1"/>
+          </svg>
+          <span data-copy="chatMessage"></span>
+          <span class="chat-mic">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                stroke-linecap="round" stroke-linejoin="round"><path d="M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zm-3 5v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6"/></svg>
+          </span>
+        </span>
+      </div>
+    </section>
+    <p class="chat-intro" data-copy="chatIntro" hidden></p>
+  </template>
+</body>
+</html>

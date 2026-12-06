@@ -175,6 +175,10 @@ private val SEEN = Color(0xFF6CB0FF)
 
 internal fun sentMessageFill(dark: Boolean): Color = if (dark) tile else lightSentTile
 
+internal val lightIncomingMessageLine = Color(0xFFC5D4E8)
+
+internal fun incomingMessageFill(dark: Boolean): Color = if (dark) Color(0xFF1E2833) else Color.White
+
 internal fun sentMessageQuiet(dark: Boolean): Color = if (dark) Color.White.copy(alpha = 0.66f) else lightMessageAccent
 
 private val RED = Color(0xFFC93C3C)
@@ -1590,15 +1594,17 @@ private fun MessageRow(
     val fill =
         if (bubble.mine) {
             sentMessageFill(dark)
-        } else if (hasFiles && !dark && !mentioned) {
-            Color.White
         } else if (mentioned) {
             // A message mentioning you is a tinted bubble, chosen by the author.
             if (dark) Color(0xFF243B5E) else Color(0xFFDCE7F7)
-        } else if (dark) {
-            Color(0xFF1E2833)
         } else {
-            Color(0xFFF1F3F6)
+            incomingMessageFill(dark)
+        }
+    val shape =
+        if (hasFiles) {
+            RoundedCornerShape(14.dp, 14.dp, if (bubble.mine) 5.dp else 14.dp, if (bubble.mine) 14.dp else 5.dp)
+        } else {
+            RoundedCornerShape(16.dp)
         }
     val onFill = if (bubble.mine && dark) Color.White else ink.text
     val quiet =
@@ -1735,14 +1741,15 @@ private fun MessageRow(
                                 Modifier.widthIn(max = maxWidth)
                             },
                         )
-                        .clip(
-                            if (hasFiles) {
-                                RoundedCornerShape(14.dp, 14.dp, if (bubble.mine) 5.dp else 14.dp, if (bubble.mine) 14.dp else 5.dp)
+                        .clip(shape)
+                        .background(fill)
+                        .then(
+                            if (!dark && !bubble.mine && !mentioned && !hasFiles) {
+                                Modifier.border(1.dp, lightIncomingMessageLine, shape)
                             } else {
-                                RoundedCornerShape(16.dp)
+                                Modifier
                             },
                         )
-                        .background(fill)
                         .pointerInput(bubble.key, selecting, onCallDetail) {
                             // Only the row's empty part opens the options, chosen by the author; the bubble's
                             // own parts keep their taps, and one this device cannot open still says why.
@@ -1818,7 +1825,6 @@ private fun MessageRow(
                                 AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
                                 onFill,
                                 quiet,
-                                bubble.mine,
                                 selecting,
                                 attachments,
                                 onReadCaption,
@@ -1869,9 +1875,9 @@ private fun MessageRow(
     }
 }
 
-private const val TEXT_ID = "text"
-private const val TIME_ID = "time"
-private const val FOOT_ID = "foot"
+internal const val TEXT_ID = "text"
+internal const val TIME_ID = "time"
+internal const val FOOT_ID = "foot"
 
 private data class ActivityFooter(
     val count: Int,
@@ -1886,7 +1892,7 @@ private fun ActivityFoot(
     onFill: Color,
     enabled: Boolean,
 ) {
-    val tone = if (mine) onFill else kit().accent
+    val tone = actionLinkColor(if (mine) onFill else buttonBlue)
     val divider = if (isDark()) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
     val label = stringResource(if (footer.expanded) R.string.activity_collapse else R.string.activity_expand)
     Row(
@@ -1911,7 +1917,7 @@ private fun ActivityFoot(
 }
 
 /** The width of a bubble's last text line, set as its text is laid out, or null when the time cannot share it. */
-private class LastLine {
+internal class LastLine {
     var width: Int? = null
 }
 
@@ -1923,7 +1929,7 @@ private val LocalLastLine = staticCompositionLocalOf<LastLine?> { null }
  * `tmp/design/groups.html` draw it. The time always sits at the bubble's end, however wide a name over
  * the text makes the bubble.
  */
-private fun floatTime(
+internal fun floatTime(
     last: LastLine,
     sidePadding: Dp,
     bottomPadding: Dp,
@@ -2258,7 +2264,7 @@ private fun GraphContent(
             onFill,
             onReadCaption.takeUnless { selecting },
             Modifier.fillMaxWidth().padding(top = 6.dp),
-            link = if (bubble.mine || dark) Color(0xFFC5D4E8) else Color(0xFF315E9C),
+            link = actionLinkColor(if (bubble.mine) Color(0xFFC5D4E8) else lightMessageAccent),
         )
     }
 }
@@ -2474,7 +2480,7 @@ private fun CopyText(
     val uri = LocalUriHandler.current
     val last = LocalLastLine.current
     val layoutDirection = LocalLayoutDirection.current
-    val linkColor = if (isDark()) SEEN else lightMessageAccent
+    val linkColor = actionLinkColor(lightMessageAccent)
     val spans =
         remember(text, mentions, people) {
             copyables(text, mentions.mapNotNull { account -> people[account]?.let { it.username to account } }.toMap())
@@ -2486,7 +2492,7 @@ private fun CopyText(
                 var at = 0
                 for (span in spans) {
                     append(text.substring(at, span.start))
-                    // Links and mentions are the seen ticks' blue, chosen by the author; a number is only underlined.
+                    // The accent identifies links and mentions. A number is only underlined.
                     val blue = span.link || span.account != null
                     withStyle(SpanStyle(color = if (blue) linkColor else Color.Unspecified, textDecoration = TextDecoration.Underline)) {
                         append(text.substring(span.start, span.end))
@@ -4638,7 +4644,7 @@ private fun SheetButton(
 }
 
 @Composable
-private fun SmileMark(color: Color) {
+internal fun SmileMark(color: Color) {
     Canvas(Modifier.size(24.dp)) {
         val unit = size.width / 24f
         val stroke = stroke24(unit)

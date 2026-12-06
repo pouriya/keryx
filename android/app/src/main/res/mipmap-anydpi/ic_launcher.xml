@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- White wing on #2A436B. The monochrome layer is the wing alone, which the system tints. -->
+<!-- The system masks the approved rounded tile and tints the standalone wing for themed icons. -->
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background android:drawable="@color/icon_tile" />
-    <foreground android:drawable="@drawable/logo_foreground" />
-    <monochrome android:drawable="@drawable/logo_foreground" />
+    <foreground android:drawable="@drawable/keryx_launcher_tile" />
+    <monochrome android:drawable="@drawable/keryx_launcher_monochrome" />
 </adaptive-icon>
