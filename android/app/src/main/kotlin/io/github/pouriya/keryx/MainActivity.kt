@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
     private val welcomeDark = mutableStateOf<Boolean?>(null)
     private val server = mutableStateOf("http://127.0.0.1:5991")
     private val serverFine = mutableStateOf<Boolean?>(null)
-    private val address = mutableStateOf("http://127.0.0.1:5991")
+    private val address = mutableStateOf("")
     private val username = mutableStateOf("")
     private val password = mutableStateOf("")
     private val signingUp = mutableStateOf(false)
@@ -332,7 +332,6 @@ class MainActivity : ComponentActivity() {
         language.value = vault.note("lang")?.takeIf { it == "en" || it == "fa" } ?: "en"
         vault.note("server")?.let {
             server.value = it
-            address.value = it
         }
         platform = Platform(platform = 1, os = "android", os_version = Build.VERSION.RELEASE)
         selectEngine(newEngine())
@@ -517,13 +516,17 @@ class MainActivity : ComponentActivity() {
                             busy = busy.value,
                             onPrimary = ::onPrimary,
                             onQuiet = ::onQuiet,
-                            onLink = ::openLink,
                         )
                         if (savedAccounts.isNotEmpty()) {
                             TextButton(
                                 { choosingAccount.value = true },
                                 Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars),
-                            ) { Text(stringResource(R.string.queue_switch_account)) }
+                            ) {
+                                Text(
+                                    stringResource(R.string.queue_switch_account),
+                                    fontFamily = if (language.value == "fa" && !linkStage.value) keryxVazir else null,
+                                )
+                            }
                         }
                     }
                 Place.Words ->
@@ -1266,8 +1269,7 @@ class MainActivity : ComponentActivity() {
     private fun addAccount() {
         selectEngine(newEngine())
         leaveForLogin()
-        checkedAddress = null
-        reached.value = false
+        onAddress("")
     }
 
     /**
@@ -1725,6 +1727,7 @@ class MainActivity : ComponentActivity() {
         engine.send(Command.Captcha)
     }
 
+    // Kept with the setup-link form while its entry point is hidden.
     private fun openLink() {
         linkStage.value = true
         setupPaste.value = ""

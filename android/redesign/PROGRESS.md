@@ -1,6 +1,139 @@
 # Android redesign progress
 
-## Current review · Keryx logo
+## Completed review · Log in and Sign up
+
+**2026-12-19.** The author approved the setup changes for commit.
+
+**2026-12-19.** The author chose **ثبت نام در این سرور مجاز نیست** for the
+Persian registration-closed message in the [HTML](login/index.html) and Android.
+Chromium verified it in both themes. The updated QA build on the Galaxy A54
+showed it after tapping Sign up against the isolated closed server and was
+left on that screen for review. [Phone and HTML comparison](reference/setup-review/compare-registration-message-fa-light.png).
+
+**2026-12-19.** The author corrected the Persian server label to **لینک سرور**.
+The [HTML](login/index.html) and Android form use it in the field and the
+validation message. The English label is **Server link**.
+
+Installed the signed QA build on the Galaxy A54. Log in and Sign up with
+CAPTCHA passed in English and Persian in both themes. Refresh replaced the
+CAPTCHA image. The closed-registration server kept Log in visible and showed
+the message. Submitting the blank Persian form showed the corrected server
+label in the validation message. The outlined Sign up touch target ended
+45 physical pixels above the navigation bar, and the press highlight stayed
+inside the outline.
+Android Kotlin lint and Android lint passed for the QA build. The phone was
+left on blank Persian light Log in for review.
+
+Adjusted the HTML heading and fields to match the phone. The field edges
+are within one pixel at 25% scale and the two Log in button outlines align
+vertically. The comparisons show Android on the left and HTML on the right.
+[English light Log in](reference/setup-review/compare-placeholders-login-en-light.png) ·
+[Persian dark Log in](reference/setup-review/compare-placeholders-login-fa-dark.png) ·
+[Persian dark Sign up](reference/setup-review/compare-placeholders-signup-fa-dark.png).
+[Sign up idle and pressed](reference/setup-review/compare-outlined-signup-press-en-light.png).
+
+**2026-12-08.** The author approved the HTML layout for Android.
+
+The [setup preview](login/index.html)
+puts the visible field labels inside the inputs, including the CAPTCHA
+code, in English and Persian. Each field retains an accessible label.
+On Log in, the Sign up action matches the blue button's width, height,
+and rounded corners, with a blue outline and the screen color inside.
+Chromium verified the placeholders and outline in both languages and
+themes, including CAPTCHA and closed registration.
+
+**2026-12-08.** The author approved the setup design for Android and
+removed “I have a setup link” from these two states. The [updated HTML](login/index.html)
+and [Android form](../app/src/main/kotlin/io/github/pouriya/keryx/Setup.kt#L135)
+use a start-aligned title, no logo, and the bundled Vazir family for Persian.
+New setup starts with a blank server address. Reauthentication for an
+existing account still uses that account's server. The separate
+setup-link form is retained in Android. CAPTCHA and closed-registration
+messages follow the current server configuration.
+
+`make -C android all` passed, and the signed APK contains the bundled
+Vazir font and both native ABIs. Installed the updated Keryx Welcome QA
+build in place on the Galaxy A54. The four blank Log in variants opened
+with empty fields and the expected heading direction. The phone was left
+on English light Log in. Chromium passed Standard, CAPTCHA and closed
+registration in English and Persian in both themes.
+
+The phone and HTML captures below place Android on the left at 25% scale.
+Field tops differ by at most 3 physical pixels in English and 7 in Persian.
+The primary button top differs by 1 pixel in each theme and language.
+[English light](reference/setup-review/compare-installed-login-en-light.png) ·
+[Persian dark](reference/setup-review/compare-installed-login-fa-dark.png) ·
+[English dark phone](reference/setup-review/installed-login-en-dark.png) ·
+[Persian light phone](reference/setup-review/installed-login-fa-light.png).
+
+**Sign up press check, 2026-12-08.** On the Galaxy A54 in English light
+mode with three-button navigation, the gray press highlight on the
+secondary Sign up action ended 45 physical pixels (16 dp) above the
+navigation bar. The blue Sign up button's highlight ended 140 physical
+pixels above the navigation bar with the keyboard hidden and 140 above
+the keyboard with it visible. The navigation bar's pixels stayed the
+same in the held frames. The gray highlight covers the full width of
+the text action and has square corners. The phone was returned to blank
+Log in. Each comparison shows idle on the left and held on the right.
+[Secondary action](reference/setup-review/compare-signup-switch-press.png) ·
+[Blue button](reference/setup-review/compare-signup-primary-press.png) ·
+[Keyboard open](reference/setup-review/compare-signup-keyboard-press.png).
+
+**2026-12-08.** The author's [setup HTML proposal](login/index.html)
+removes the logo and starts with an empty server address on **Log in**
+and **Sign up**. Both titles align with the fields on the left in English
+and on the right in Persian. The author limited the preview to the two
+states of this screen.
+
+The Galaxy A54's isolated QA app confirmed the centered title, logo and
+prefilled address on the current form. The comparisons show current Android
+on the left and the HTML proposal on the right, both at 25% scale.
+[English light](reference/setup-review/login-en-light.png) ·
+[Persian dark](reference/setup-review/login-fa-dark.png) ·
+[Sign up proposal](reference/setup-review/signup-en-light.png).
+Sign up can be opened locally in the preview. On the phone, it depends on
+the server's registration settings. The **Server** selector above the
+preview lets the reviewer choose **Standard**, **CAPTCHA required**, or
+**Registration closed**. CAPTCHA adds the picture, refresh control and code
+field to the same form. In the closed state, tapping **Sign up** shows the
+existing message above **Log in** and keeps the login form open. Preview
+CAPTCHA refresh alternates two local challenge images from the dev server
+and clears the code field. The preview keeps the server field blank on
+initial load and runs offline.
+
+The Galaxy A54 used two isolated, loopback-only dev instances over USB.
+Port `5991` allowed registration and required CAPTCHA. Port `5992`
+disabled registration. On the phone, the challenge appeared on Log in
+and Sign up, Refresh drew a different image, and tapping Sign up on the
+closed server showed the message above Log in. Captured English light and
+Persian dark. Chromium verified all three server states in both languages
+and themes, along with refresh, blank-code feedback and narrow layout.
+[CAPTCHA comparison](reference/setup-review/compare-captcha-signup-en-light.png) ·
+[Closed-registration comparison](reference/setup-review/compare-registration-closed-fa-dark.png).
+
+### Login baseline
+
+**2026-12-06.** Welcome was committed as `4eb25c0`. The Galaxy A54 is
+open on the **Log in** screen in the isolated QA app.
+The first HTML baseline reproduced the current
+[Android form](../app/src/main/kotlin/io/github/pouriya/keryx/Setup.kt#L135).
+The Welcome preview's **Connect to a server** opens it and preserves the
+language and theme. The original preview included local login, open signup and
+setup-link form states, with a working password display switch and
+empty-field feedback.
+
+The [phone references](reference/login-qa) include the blank login and
+setup-link forms in both languages and both themes. In all eight Chromium
+captures, the field tops matched the phone at its native resolution and the
+primary button aligned within two pixels. The
+[English light](reference/login-qa/compare-login-en-light.png) and
+[Persian dark](reference/login-qa/compare-login-fa-dark.png) comparisons
+show the phone on the left and HTML on the right, each at 25% scale.
+Persian uses Vazir in the HTML, so glyphs differ from the stock Android
+baseline. Authentication and CAPTCHA are server-driven branches for later
+review.
+
+## Completed review · Keryx logo
 
 **2026-12-06.** The author approved the rounded renders shown in chat.
 The [logo review](welcome/brand/index.html) loads the four original

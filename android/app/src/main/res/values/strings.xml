@@ -16,7 +16,7 @@
     <string name="welcome_chat_reminder_request">Remind me in three hours to review this chart again</string>
     <string name="welcome_chat_reminder_confirm">Sure. I’ll remind you at 13:02.</string>
     <string name="welcome_chat_reminder">Time to review this week’s sales chart.</string>
-    <string name="server_address">Server address</string>
+    <string name="server_address">Server link</string>
     <string name="username">Username</string>
     <string name="password">Password</string>
     <string name="show_password">Show password</string>
@@ -25,7 +25,6 @@
     <string name="new_captcha">New CAPTCHA</string>
     <string name="sign_up">Sign up</string>
     <string name="log_in">Log in</string>
-    <string name="setup_link">I have a setup link</string>
     <string name="setup_link_field">Setup link</string>
     <string name="setup_title">Set your password</string>
     <string name="setup_missing">This address is missing the rest of the setup link. Open the full link you were given, or log in.</string>
@@ -33,7 +32,7 @@
     <string name="link_used">This setup link was already used. Log in.</string>
     <string name="link_expired">This setup link is older than 7 days. Ask for a new one.</string>
     <string name="set_password">Set password</string>
-    <string name="setup_need_address">This needs a server address, like https://chat.example.com.</string>
+    <string name="setup_need_address">This needs a server link, like https://chat.example.com.</string>
     <string name="setup_need_username">You should set a username.</string>
     <string name="setup_need_password">You should set a password.</string>
     <string name="setup_need_code">You should set the code.</string>

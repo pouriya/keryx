@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -66,13 +67,18 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -158,10 +164,10 @@ fun Setup(
     busy: Boolean,
     onPrimary: () -> Unit,
     onQuiet: () -> Unit,
-    onLink: () -> Unit,
 ) {
     val dark = isDark()
     val ink = ink()
+    val fontFamily = if (!link && LocalLayoutDirection.current == LayoutDirection.Rtl) keryxVazir else null
     val addressFocus = remember { FocusRequester() }
     val usernameFocus = remember { FocusRequester() }
     val passwordFocus = remember { FocusRequester() }
@@ -205,18 +211,21 @@ fun Setup(
                 .windowInsetsPadding(WindowInsets.safeDrawing.exclude(WindowInsets.navigationBars).exclude(WindowInsets.ime))
                 .padding(horizontal = 24.dp),
         ) {
-            Image(
-                painterResource(if (dark) R.drawable.keryx_tile_navy else R.drawable.keryx_tile_white),
-                null,
-                Modifier.padding(top = 8.dp).size(56.dp).align(Alignment.CenterHorizontally),
-            )
+            if (link) {
+                Image(
+                    painterResource(if (dark) R.drawable.keryx_tile_navy else R.drawable.keryx_tile_white),
+                    null,
+                    Modifier.padding(top = 8.dp).size(56.dp).align(Alignment.CenterHorizontally),
+                )
+            }
             Text(
                 title,
-                Modifier.padding(top = 8.dp, bottom = 14.dp).fillMaxWidth(),
+                Modifier.padding(top = if (link) 8.dp else 16.dp, bottom = 14.dp).fillMaxWidth(),
                 color = ink.text,
+                fontFamily = fontFamily,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.SemiBold,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                textAlign = if (link) TextAlign.Center else TextAlign.Start,
             )
             if (link) {
                 Field(
@@ -238,6 +247,8 @@ fun Setup(
                     ink,
                     addressError,
                     onAddressBlur,
+                    usePlaceholder = true,
+                    fontFamily = fontFamily,
                     ltr = true,
                     keyboard = KeyboardType.Uri,
                     checking = checking,
@@ -251,6 +262,8 @@ fun Setup(
                     ink,
                     if (gap == "username") stringResource(R.string.setup_need_username) else null,
                     {},
+                    usePlaceholder = true,
+                    fontFamily = fontFamily,
                     ltr = true,
                     keyboard = KeyboardType.Ascii,
                     focus = usernameFocus,
@@ -263,6 +276,8 @@ fun Setup(
                 ink,
                 if (gap == "password") stringResource(R.string.setup_need_password) else null,
                 {},
+                usePlaceholder = !link,
+                fontFamily = fontFamily,
                 password = true,
                 keyboard = KeyboardType.Password,
                 done = !showCaptcha,
@@ -278,6 +293,8 @@ fun Setup(
                     ink,
                     if (gap == "captcha") stringResource(R.string.setup_need_code) else null,
                     {},
+                    usePlaceholder = !link,
+                    fontFamily = fontFamily,
                     ltr = true,
                     keyboard = KeyboardType.Ascii,
                     done = true,
@@ -285,41 +302,51 @@ fun Setup(
                     focus = captchaFocus,
                 )
             }
-            if (!link) {
-                Text(
-                    stringResource(R.string.setup_link),
-                    Modifier.clickable(role = Role.Button, onClick = onLink).padding(bottom = 12.dp),
-                    color = accent,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
         }
         Column(
             Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
         ) {
             if (formError != null) {
-                Text(formError, Modifier.padding(bottom = 12.dp), color = ink.danger, fontSize = 14.sp)
+                Text(formError, Modifier.padding(bottom = 12.dp), color = ink.danger, fontSize = 14.sp, fontFamily = fontFamily)
             }
+            val buttonShape = RoundedCornerShape(14.dp)
+            val button = Modifier.fillMaxWidth().height(52.dp).clip(buttonShape)
             Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                button
                     .background(accent)
                     .clickable(enabled = !busy, role = Role.Button, onClick = onPrimary),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(primary, color = onAccent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text(primary, color = onAccent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, fontFamily = fontFamily)
             }
-            Text(
-                quiet,
-                Modifier.fillMaxWidth().clickable(enabled = !busy, role = Role.Button, onClick = onQuiet).padding(top = 12.dp),
-                color = accent,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            )
+            if (!link && !signingUp) {
+                Box(
+                    Modifier
+                        .padding(top = 12.dp)
+                        .then(button)
+                        .border(1.dp, accent, buttonShape)
+                        .clickable(
+                            interactionSource = null,
+                            indication = ripple(color = accent),
+                            enabled = !busy,
+                            role = Role.Button,
+                            onClick = onQuiet,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(quiet, color = accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, fontFamily = fontFamily)
+                }
+            } else {
+                Text(
+                    quiet,
+                    Modifier.fillMaxWidth().clickable(enabled = !busy, role = Role.Button, onClick = onQuiet).padding(top = 12.dp),
+                    color = accent,
+                    fontFamily = fontFamily,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
     }
 }
@@ -378,6 +405,8 @@ private fun Field(
     ink: Ink,
     error: String?,
     onBlur: () -> Unit,
+    usePlaceholder: Boolean = false,
+    fontFamily: FontFamily? = null,
     password: Boolean = false,
     ltr: Boolean = false,
     keyboard: KeyboardType = KeyboardType.Text,
@@ -403,6 +432,8 @@ private fun Field(
         intoView.bringIntoView()
     }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val showPlaceholder = usePlaceholder && value.isEmpty()
+    val labelSemantics = if (usePlaceholder) Modifier.semantics { contentDescription = label } else Modifier
     val border =
         when {
             error != null && !checking -> ink.danger
@@ -411,10 +442,10 @@ private fun Field(
             else -> ink.line
         }
     Column(Modifier.fillMaxWidth().bringIntoViewRequester(intoView).padding(bottom = 12.dp)) {
-        Text(label, color = ink.muted, fontSize = 13.sp)
+        if (!usePlaceholder) Text(label, color = ink.muted, fontSize = 13.sp, fontFamily = fontFamily)
         Box(
             Modifier
-                .padding(top = 6.dp)
+                .padding(top = if (usePlaceholder) 0.dp else 6.dp)
                 .fillMaxWidth()
                 .height(48.dp)
                 .border(1.dp, border, RoundedCornerShape(12.dp))
@@ -429,6 +460,7 @@ private fun Field(
                     modifier =
                         Modifier
                             .fillMaxWidth()
+                            .then(labelSemantics)
                             .then(if (focus != null) Modifier.focusRequester(focus) else Modifier)
                             .padding(
                                 start = if (checking && rtl) 26.dp else 0.dp,
@@ -440,7 +472,7 @@ private fun Field(
                                     onBlur()
                                 }
                             },
-                    textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
+                    textStyle = TextStyle(color = ink.text, fontSize = 16.sp, fontFamily = fontFamily),
                     singleLine = true,
                     visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
                     keyboardOptions =
@@ -454,7 +486,20 @@ private fun Field(
                     cursorBrush = SolidColor(accent),
                     interactionSource = interaction,
                     decorationBox = { inner ->
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { inner() }
+                        val alignment = if (showPlaceholder && rtl && ltr) Alignment.CenterEnd else Alignment.CenterStart
+                        Box(Modifier.fillMaxWidth(), contentAlignment = alignment) {
+                            if (showPlaceholder) {
+                                Text(
+                                    label,
+                                    Modifier.clearAndSetSemantics {},
+                                    color = ink.muted,
+                                    fontSize = 16.sp,
+                                    fontFamily = fontFamily,
+                                    maxLines = 1,
+                                )
+                            }
+                            inner()
+                        }
                     },
                 )
             }
@@ -494,7 +539,7 @@ private fun Field(
             }
         }
         if (error != null && !checking) {
-            Text(error, Modifier.padding(top = 6.dp), color = ink.danger, fontSize = 14.sp)
+            Text(error, Modifier.padding(top = 6.dp), color = ink.danger, fontSize = 14.sp, fontFamily = fontFamily)
         }
     }
 }

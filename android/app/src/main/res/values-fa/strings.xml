@@ -15,7 +15,7 @@
     <string name="welcome_chat_reminder_request">سه ساعت دیگه یادم بنداز دوباره این نمودار رو بررسی کنم.</string>
     <string name="welcome_chat_reminder_confirm">حتماً. ساعت ۱۳:۰۲ بهت یادآوری می‌کنم.</string>
     <string name="welcome_chat_reminder">وقتشه نمودار فروش این هفته رو بررسی کنی.</string>
-    <string name="server_address">آدرس سرور</string>
+    <string name="server_address">لینک سرور</string>
     <string name="username">نام کاربری</string>
     <string name="password">رمز عبور</string>
     <string name="show_password">نمایش رمز عبور</string>
@@ -24,7 +24,6 @@
     <string name="new_captcha">کپچای تازه</string>
     <string name="sign_up">ثبت‌نام</string>
     <string name="log_in">ورود</string>
-    <string name="setup_link">لینک راه‌اندازی دارم</string>
     <string name="setup_link_field">لینک راه‌اندازی</string>
     <string name="setup_title">رمز عبورت را انتخاب کن</string>
     <string name="setup_missing">این آدرس بقیه‌ی لینک راه‌اندازی را ندارد. لینک کاملی را که به تو داده شده باز کن، یا وارد شو.</string>
@@ -32,14 +31,14 @@
     <string name="link_used">از این لینک راه‌اندازی قبلاً استفاده شده. وارد شو.</string>
     <string name="link_expired">این لینک راه‌اندازی بیشتر از ۷ روز است. یک لینک تازه بگیر.</string>
     <string name="set_password">ثبت رمز عبور</string>
-    <string name="setup_need_address">این یک آدرس سرور می‌خواهد، مثل https://chat.example.com.</string>
+    <string name="setup_need_address">این یک لینک سرور می‌خواهد، مثل https://chat.example.com.</string>
     <string name="setup_need_username">باید یک نام کاربری بگذاری.</string>
     <string name="setup_need_password">باید یک رمز عبور بگذاری.</string>
     <string name="setup_need_code">باید کد را بگذاری.</string>
     <string name="setup_need_link">باید لینک راه‌اندازی را بگذاری.</string>
     <string name="setup_unreachable">به این سرور نمی‌شود رسید.</string>
     <string name="setup_not_keryx">این سرور، سرور کریکس نیست.</string>
-    <string name="setup_registration_closed">این سرور ثبت‌نام را اجازه نمی‌دهد.</string>
+    <string name="setup_registration_closed">ثبت نام در این سرور مجاز نیست</string>
     <string name="words_title">کلمات تو</string>
     <string name="words_keep">این‌ها را یادداشت کن. اگر گم‌شان کنی، ممکن است این حساب را هم از دست بدهی، و هیچ‌کس نمی‌تواند پیام‌های قبلی‌ات را باز کند.</string>
     <plurals name="words_count">

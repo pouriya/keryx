@@ -93,7 +93,7 @@ import kotlin.math.roundToInt
 private val onAccent = Color.White
 
 @OptIn(ExperimentalTextApi::class)
-private val welcomeVazir =
+internal val keryxVazir =
     FontFamily(
         listOf(400, 500, 550, 600, 650, 700).map { weight ->
             Font(
@@ -136,7 +136,7 @@ internal fun Welcome(
     CompositionLocalProvider(
         LocalTextStyle provides
             TextStyle(
-                fontFamily = if (persian) welcomeVazir else FontFamily.SansSerif,
+                fontFamily = if (persian) keryxVazir else FontFamily.SansSerif,
                 letterSpacing = 0.sp,
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
             ),
@@ -155,7 +155,7 @@ internal fun Welcome(
                     WelcomeToggle(
                         stringResource(if (dark) R.string.theme_light else R.string.theme_dark),
                         linkColor,
-                        fontFamily = if (persian) welcomeVazir else FontFamily.SansSerif,
+                        fontFamily = if (persian) keryxVazir else FontFamily.SansSerif,
                     ) { onTheme(!dark) }
                     WelcomeToggle(if (persian) "EN" else "FA", linkColor) { onLanguage(if (persian) "en" else "fa") }
                 }

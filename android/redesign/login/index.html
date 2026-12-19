@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keryx setup review</title>
+  <link rel="stylesheet" href="login.css">
+  <script src="login.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="review">
+      <h1>Android setup</h1>
+      <div class="review-controls">
+        <label for="server-state">Server</label>
+        <select id="server-state">
+          <option value="standard">Standard</option>
+          <option value="captcha">CAPTCHA required</option>
+          <option value="closed">Registration closed</option>
+        </select>
+        <button id="theme" type="button">Dark</button>
+        <button id="language" type="button" lang="en">FA</button>
+      </div>
+    </header>
+    <div class="phone" lang="en" dir="ltr">
+      <div class="phone-chrome" aria-hidden="true"></div>
+      <form class="setup" autocomplete="off" novalidate>
+        <div class="setup-body">
+          <h2 class="setup-title">Log in</h2>
+          <div class="field" data-field="address">
+            <label for="address" data-copy="address">Server link</label>
+            <div class="field-box">
+              <input id="address" dir="ltr" type="url" inputmode="url" spellcheck="false" placeholder="Server link">
+            </div>
+            <p class="field-error" id="address-error" hidden></p>
+          </div>
+          <div class="field" data-field="username">
+            <label for="username" data-copy="username">Username</label>
+            <div class="field-box">
+              <input id="username" dir="ltr" type="text" spellcheck="false" autocapitalize="none" placeholder="Username">
+            </div>
+            <p class="field-error" id="username-error" hidden></p>
+          </div>
+          <div class="field" data-field="password">
+            <label for="password" data-copy="password">Password</label>
+            <div class="field-box password-box">
+              <input id="password" type="password" placeholder="Password">
+              <button class="password-toggle" type="button" aria-label="Show password" aria-controls="password" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2,12c2.2,-4 5.6,-6.5 10,-6.5s7.8,2.5 10,6.5c-2.2,4 -5.6,6.5 -10,6.5s-7.8,-2.5 -10,-6.5z"/>
+                  <path d="M12,12m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0"/>
+                  <path class="eye-slash" d="M4,4L20,20" hidden/>
+                </svg>
+              </button>
+            </div>
+            <p class="field-error" id="password-error" hidden></p>
+          </div>
+          <div class="captcha-row" hidden>
+            <div class="captcha-picture"><img alt="CAPTCHA"></div>
+            <button class="captcha-refresh" type="button" aria-label="New CAPTCHA">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20,12a8,8 0,1 1,-2.3 -5.7M20,4v5h-5"/>
+              </svg>
+            </button>
+          </div>
+          <div class="field" data-field="captcha" hidden>
+            <label for="captcha" data-copy="captchaCode">Code in the picture</label>
+            <div class="field-box">
+              <input id="captcha" dir="ltr" type="text" spellcheck="false" autocapitalize="none" placeholder="Code in the picture">
+            </div>
+            <p class="field-error" id="captcha-error" hidden></p>
+          </div>
+        </div>
+        <footer class="setup-actions">
+          <p class="form-error" role="status" hidden></p>
+          <button class="primary" type="submit">Log in</button>
+          <button class="quiet outlined" type="button">Sign up</button>
+        </footer>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

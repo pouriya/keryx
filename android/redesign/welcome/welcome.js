@@ -232,7 +232,14 @@ const previews = Array.from(document.querySelectorAll(".preview"), (section) => 
     (show ? back : connect).focus();
   }
 
-  connect.addEventListener("click", () => showLogin(true));
+  connect.addEventListener("click", () => {
+    if (layout === "baseline") {
+      showLogin(true);
+    } else {
+      const loginQuery = new URLSearchParams({ lang: language, theme });
+      location.assign(`../login/index.html?${loginQuery}`);
+    }
+  });
   back.addEventListener("click", () => showLogin(false));
   const chat = welcome.querySelector(".ai-chat");
   return {
