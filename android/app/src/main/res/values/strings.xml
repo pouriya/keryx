@@ -73,6 +73,15 @@
     <string name="updating">Updating…</string>
     <string name="saved_messages">Saved messages</string>
     <string name="no_messages">No messages yet</string>
+    <string name="conversations_chats">Chats</string>
+    <string name="conversations_people">People</string>
+    <string name="conversations_calls">Calls</string>
+    <string name="conversations_no_people">No people</string>
+    <string name="conversations_no_calls">No calls</string>
+    <string name="conversations_group">Group</string>
+    <string name="conversations_channel">Channel</string>
+    <string name="conversations_unread_before">Unread folders before this view</string>
+    <string name="conversations_unread_after">Unread folders after this view</string>
     <string name="no_chats">No chats</string>
     <string name="chats_pin">Pin</string>
     <string name="chats_unpin">Unpin</string>

@@ -72,6 +72,15 @@
     <string name="updating">در حال به‌روزرسانی…</string>
     <string name="saved_messages">پیام‌های ذخیره‌شده</string>
     <string name="no_messages">هنوز پیامی نیست</string>
+    <string name="conversations_chats">گفتگوها</string>
+    <string name="conversations_people">افراد</string>
+    <string name="conversations_calls">تماس‌ها</string>
+    <string name="conversations_no_people">کسی نیست</string>
+    <string name="conversations_no_calls">تماسی نیست</string>
+    <string name="conversations_group">گروه</string>
+    <string name="conversations_channel">کانال</string>
+    <string name="conversations_unread_before">پوشه‌های خوانده‌نشده پیش از این بخش</string>
+    <string name="conversations_unread_after">پوشه‌های خوانده‌نشده پس از این بخش</string>
     <string name="no_chats">گفتگویی نیست</string>
     <string name="chats_pin">سنجاق کردن</string>
     <string name="chats_unpin">برداشتن سنجاق</string>

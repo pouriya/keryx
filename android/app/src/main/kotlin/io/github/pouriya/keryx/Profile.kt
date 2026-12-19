@@ -119,6 +119,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -331,6 +332,8 @@ internal fun Avatar(
     username: String? = null,
     badgeRing: Color = ink().page,
     badgeSize: Dp = 14.dp,
+    showAgentBadge: Boolean = true,
+    initialFontSize: TextUnit = (size.value * 0.38f).sp,
 ) {
     val profiles = LocalProfiles.current
     val photo = account?.let { profiles?.shown?.get(it)?.photo }
@@ -345,12 +348,12 @@ internal fun Avatar(
                     Text(
                         name.firstOrNull()?.uppercaseChar()?.toString() ?: "",
                         color = Color.White,
-                        fontSize = (size.value * 0.38f).sp,
+                        fontSize = initialFontSize,
                         fontWeight = FontWeight.SemiBold,
                     )
             }
         }
-        if (account != null && (profiles?.isAgent(account, username) == true || username.isAgentUsername())) {
+        if (showAgentBadge && account != null && (profiles?.isAgent(account, username) == true || username.isAgentUsername())) {
             AgentBadge(Modifier.align(Alignment.BottomStart), badgeSize, badgeRing)
         }
     }
@@ -412,18 +415,10 @@ internal fun ProfileScreen(
     mine: Boolean,
     brief: AccountBrief?,
     onBack: () -> Unit,
-    onDevices: () -> Unit,
-    onAgents: () -> Unit,
     onOwner: (String) -> Unit,
-    onLogOut: () -> Unit,
-    onAccounts: () -> Unit,
-    onQueue: () -> Unit,
-    theme: String,
-    onTheme: (String) -> Unit,
-    language: String,
-    onLanguage: (String) -> Unit,
-    server: String,
     actions: ProfileActions,
+    dockClearance: Dp,
+    dock: @Composable () -> Unit,
 ) {
     val profiles = LocalProfiles.current ?: return
     val dark = isDark()
@@ -498,20 +493,15 @@ internal fun ProfileScreen(
                     name,
                     username,
                     ink,
-                    server,
                     actions,
                     onBack,
                     { editing = it },
                     { sheet = true },
                     { viewing = it },
-                    onDevices,
-                    onAgents,
                     onOwner,
-                    onLogOut,
-                    onAccounts,
-                    onQueue,
-                    Looks(theme, onTheme, language, onLanguage),
+                    dockClearance,
                 )
+                dock()
             }
         }
         if (sheet) {
@@ -549,22 +539,15 @@ private fun Page(
     name: String,
     username: String,
     ink: Ink,
-    server: String,
     actions: ProfileActions,
     onBack: () -> Unit,
     onEdit: (Editing) -> Unit,
     onPhoto: () -> Unit,
     onFull: (String) -> Unit,
-    onDevices: () -> Unit,
-    onAgents: () -> Unit,
     onOwner: (String) -> Unit,
-    onLogOut: () -> Unit,
-    onAccounts: () -> Unit,
-    onQueue: () -> Unit,
-    looks: Looks,
+    dockClearance: Dp,
 ) {
     val clipboard = LocalClipboardManager.current
-    var choosing by remember { mutableStateOf<String?>(null) }
     val uri = LocalUriHandler.current
     val copied = stringResource(R.string.chat_copied)
     var toast by remember { mutableStateOf<String?>(null) }
@@ -637,60 +620,6 @@ private fun Page(
                         }
                     },
                 )
-                Section(stringResource(R.string.profile_settings), ink)
-                Card(
-                    card,
-                    ink,
-                    listOf<@Composable () -> Unit>(
-                        {
-                            Line(
-                                Glyphs.globe,
-                                stringResource(R.string.profile_language),
-                                null,
-                                ink,
-                                end = languageName(looks.language),
-                                chevron = true,
-                            ) {
-                                choosing = "lang"
-                            }
-                        },
-                        {
-                            Line(
-                                Glyphs.moon,
-                                stringResource(R.string.profile_theme),
-                                null,
-                                ink,
-                                end = themeName(looks.theme),
-                                chevron = true,
-                            ) {
-                                choosing = "theme"
-                            }
-                        },
-                        { Line(Glyphs.devices, stringResource(R.string.devices), null, ink, chevron = true, onClick = onDevices) },
-                        { Line(Glyphs.cpu, stringResource(R.string.agents_title), null, ink, chevron = true, onClick = onAgents) },
-                        {
-                            Line(Glyphs.person, stringResource(R.string.queue_accounts), null, ink, chevron = true, onClick = onAccounts)
-                        },
-                        {
-                            Line(Glyphs.info, stringResource(R.string.queue_actions), null, ink, chevron = true, onClick = onQueue)
-                        },
-                    ),
-                )
-                Spacer(Modifier.height(12.dp))
-                Card(
-                    card,
-                    ink,
-                    listOf<@Composable () -> Unit>({
-                        Line(Glyphs.out, stringResource(R.string.log_out), null, ink, tone = Tone.Danger, onClick = onLogOut)
-                    }),
-                )
-                Text(
-                    server,
-                    Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
-                    color = ink.muted,
-                    fontSize = 12.5.sp,
-                    textAlign = TextAlign.Center,
-                )
             } else {
                 Spacer(Modifier.height(14.dp))
                 Actions(actions, card)
@@ -746,33 +675,9 @@ private fun Page(
                     },
                 )
             }
-            Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 12.dp))
+            Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(bottom = 12.dp + dockClearance))
         }
         ProfileBar(name, ink, scroll, onBack, onPhoto.takeIf { mine })
-        when (choosing) {
-            "lang" ->
-                Choices(
-                    stringResource(R.string.profile_language),
-                    listOf("en" to languageName("en"), "fa" to languageName("fa")),
-                    looks.language,
-                    ink,
-                    { choosing = null },
-                ) {
-                    choosing = null
-                    looks.onLanguage(it)
-                }
-            "theme" ->
-                Choices(
-                    stringResource(R.string.profile_theme),
-                    listOf("system", "light", "dark").map { it to themeName(it) },
-                    looks.theme,
-                    ink,
-                    { choosing = null },
-                ) {
-                    choosing = null
-                    looks.onTheme(it)
-                }
-        }
         toast?.let {
             Text(
                 it,
@@ -786,6 +691,123 @@ private fun Page(
                 color = Color.White,
                 fontSize = 14.sp,
             )
+        }
+    }
+}
+
+@Composable
+internal fun ProfileSettings(
+    looks: Looks,
+    server: String,
+    onBack: () -> Unit,
+    dockClearance: Dp,
+    dock: @Composable () -> Unit,
+    onDevices: () -> Unit,
+    onAgents: () -> Unit,
+    onAccounts: () -> Unit,
+    onQueue: () -> Unit,
+    onLogOut: () -> Unit,
+) {
+    val ink = ink()
+    val dark = isDark()
+    val ground = if (dark) Color(0xFF0F151D) else Color(0xFFF2F4F8)
+    val card = if (dark) Color(0xFF1A2330) else Color.White
+    var choosing by remember { mutableStateOf<String?>(null) }
+    BackHandler { if (choosing != null) choosing = null else onBack() }
+    Bars(ground, dark)
+    androidx.compose.material3.ProvideTextStyle(conversationTextStyle()) {
+        Box(Modifier.fillMaxSize().background(ground)) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
+                PageBar(stringResource(R.string.profile_settings), ink, onBack)
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars)) {
+                    Card(
+                        card,
+                        ink,
+                        listOf<@Composable () -> Unit>(
+                            {
+                                Line(
+                                    Glyphs.globe,
+                                    stringResource(R.string.profile_language),
+                                    null,
+                                    ink,
+                                    end = languageName(looks.language),
+                                    chevron = true,
+                                ) {
+                                    choosing = "lang"
+                                }
+                            },
+                            {
+                                Line(
+                                    Glyphs.moon,
+                                    stringResource(R.string.profile_theme),
+                                    null,
+                                    ink,
+                                    end = themeName(looks.theme),
+                                    chevron = true,
+                                ) {
+                                    choosing = "theme"
+                                }
+                            },
+                            { Line(Glyphs.devices, stringResource(R.string.devices), null, ink, chevron = true, onClick = onDevices) },
+                            { Line(Glyphs.cpu, stringResource(R.string.agents_title), null, ink, chevron = true, onClick = onAgents) },
+                            {
+                                Line(
+                                    Glyphs.person,
+                                    stringResource(R.string.queue_accounts),
+                                    null,
+                                    ink,
+                                    chevron = true,
+                                    onClick = onAccounts,
+                                )
+                            },
+                            {
+                                Line(Glyphs.info, stringResource(R.string.queue_actions), null, ink, chevron = true, onClick = onQueue)
+                            },
+                        ),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Card(
+                        card,
+                        ink,
+                        listOf<@Composable () -> Unit>({
+                            Line(Glyphs.out, stringResource(R.string.log_out), null, ink, tone = Tone.Danger, onClick = onLogOut)
+                        }),
+                    )
+                    Text(
+                        server,
+                        Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
+                        color = ink.muted,
+                        fontSize = 12.5.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(dockClearance))
+                }
+            }
+            dock()
+            when (choosing) {
+                "lang" ->
+                    Choices(
+                        stringResource(R.string.profile_language),
+                        listOf("en" to languageName("en"), "fa" to languageName("fa")),
+                        looks.language,
+                        ink,
+                        { choosing = null },
+                    ) {
+                        choosing = null
+                        looks.onLanguage(it)
+                    }
+                "theme" ->
+                    Choices(
+                        stringResource(R.string.profile_theme),
+                        listOf("system", "light", "dark").map { it to themeName(it) },
+                        looks.theme,
+                        ink,
+                        { choosing = null },
+                    ) {
+                        choosing = null
+                        looks.onTheme(it)
+                    }
+            }
         }
     }
 }

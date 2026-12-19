@@ -47,6 +47,59 @@ Log in. They chose “Server link” and «لینک سرور» for the server fi
 approved applying this design to Android. The author chose
 «ثبت نام در این سرور مجاز نیست» for the Persian registration-closed message.
 
+For Conversations, the author chose the server name and Search at the top,
+with the folder tabs immediately below. The server header scrolls out of
+view while the folder tabs stay visible. The bottom destinations are Chats,
+People, Calls, Profile and Settings. The bar uses icons without visible labels,
+and Profile shows the account photo at the far right in English and Persian.
+The plus beside Search
+opens New group and New channel in a centered dialog about 80% of the screen width. Profile
+shows identity. Settings contains
+preferences, devices, accounts, agents and Log out. All keeps Saved messages
+on a fresh account, and empty folders show the empty state. Channels use a
+rounded loudspeaker. Agents have a chip icon beside the conversation name,
+in the same position as the group and channel icons. A group or
+channel without a photo uses initials from its name. Use a fresh
+isolated QA server for the empty and populated accounts and keep the earlier
+setup QA server available.
+
+For the HTML review, the author asked for a floating bottom bar and for the
+bottom bar and folder strip to be rounded at both ends. Center the empty
+message between the folder strip and bottom bar.
+Each folder shows the number of unread chats, with an `@` in the same badge
+when an unread chat has a mention. Keep the blue hint on the side where an
+unread folder has scrolled out of view, and keep All fixed at the start.
+Give the blue hint its own space. Show an unread badge only when the whole
+badge fits in the scroll area, and scroll a selected folder fully into view.
+
+The author approved implementing the Conversations HTML on 2026-12-19 and
+asked to check English, Persian, light and dark on the attached Galaxy A54.
+[Chats.kt](app/src/main/kotlin/io/github/pouriya/keryx/Chats.kt) implements
+the approved layout. The dock uses the approved preview's order, with
+Profile at the physical right in both languages and the other items
+mirrored in Persian. The settings controls formerly under Profile now
+live under Settings. Existing chat and pin ordering carries over.
+
+After a 25% reduction from 39.5 dp, the author raised the folder strip
+and dock by 20% to 35.55 dp. The author then raised the dock, its icons
+and its profile photo by another 20%. The dock is 42.66 dp tall and spans
+60% of the screen width. It is centered horizontally and centered in the
+ninth of ten equal screen bands, at 85% of the full screen height. The
+centered plus dialog has the two creation actions, and a tap elsewhere
+dismisses it.
+
+The author chose to keep the dock visible at the same position while
+switching among all five primary destinations. The current destination
+is highlighted, and its content scrolls above and behind the dock.
+
+The author chose the rounded address-book icon for the People tab so it
+is distinct from the group glyph. People opens the existing search layout
+with the Accounts filter selected. With an empty query, it shows a
+scrollable list of direct-chat partners by latest message, newest first.
+Typing searches accounts on the server, and clearing the field restores
+the recent list. Keryx uses the existing chat list and account directory
+for this view, with no separate contacts store.
+
 For Welcome, the author wants the full existing message and its controls.
 The redesign is about how that content is presented. Research mobile
 onboarding and visual hierarchy before proposing the next draft.

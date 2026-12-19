@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -49,6 +48,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -82,6 +82,8 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.dialog
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -807,6 +809,7 @@ internal fun GroupAvatar(
     size: Dp,
     modifier: Modifier = Modifier,
     blurhash: String? = null,
+    conversation: Boolean = false,
 ) {
     val photo = groups.profiles[chat]?.photo
     Box(modifier.size(size).clip(CircleShape).background(tile), contentAlignment = Alignment.Center) {
@@ -815,16 +818,32 @@ internal fun GroupAvatar(
         when {
             image != null -> Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             blur != null -> Image(blur, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            conversation && name.isBlank() -> {
+                val glyph = if (groups.info(chat)?.type == TYPE_CHANNEL) roundedHornGlyph else conversationPeopleGlyph
+                Glyph(glyph, Color.White, 22.dp, width = 1.8f)
+            }
             else ->
                 Text(
-                    name.firstOrNull()?.uppercaseChar()?.toString() ?: "",
+                    if (conversation) groupInitials(name) else name.firstOrNull()?.uppercaseChar()?.toString().orEmpty(),
                     color = Color.White,
-                    fontSize = (size.value * 0.38f).sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = if (conversation) 19.sp else (size.value * 0.38f).sp,
+                    fontWeight = if (conversation) FontWeight(620) else FontWeight.SemiBold,
+                    maxLines = 1,
                 )
         }
     }
 }
+
+private fun groupInitials(name: String): String =
+    name.splitToSequence(Regex("[\\s\\p{Z}]+")).filter { it.isNotEmpty() }.take(2)
+        .joinToString("") { word ->
+            val end =
+                android.icu.text.BreakIterator.getCharacterInstance().run {
+                    setText(word)
+                    next()
+                }
+            word.substring(0, end).uppercase(java.util.Locale.ROOT)
+        }
 
 @Composable
 private fun groupPhoto(
@@ -858,7 +877,7 @@ internal fun blurImage(hash: String): ImageBitmap? =
         }
     }
 
-/** The + menu: New group and New channel, centred in the screen's height on the + side, chosen by the author. */
+/** The Conversations creation menu, centered over the whole screen. */
 @Composable
 internal fun NewMenu(
     onClose: () -> Unit,
@@ -866,32 +885,48 @@ internal fun NewMenu(
 ) {
     val dark = isDark()
     val ink = ink()
+    val label = stringResource(R.string.group_new_menu)
     BackHandler(onBack = onClose)
     val scrim = remember { MutableInteractionSource() }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color(0x6B0A0F16))
-            .clickable(scrim, null, onClick = onClose),
-        // Centred both ways, as the design's menu is, chosen by the author.
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            Modifier
-                .width(IntrinsicSize.Max)
-                .widthIn(min = 200.dp)
-                .shadow(14.dp, RoundedCornerShape(16.dp))
-                .clip(RoundedCornerShape(16.dp))
-                .background(if (dark) Color(0xFF1A2330) else Color.White)
-                .clickable(remember { MutableInteractionSource() }, null) {}
-                .padding(vertical = 6.dp),
+    val shape = RoundedCornerShape(22.dp)
+    ProvideTextStyle(conversationTextStyle()) {
+        Box(
+            Modifier.fillMaxSize().background(Color(0x660A101A)).clickable(scrim, null, onClick = onClose),
+            contentAlignment = Alignment.Center,
         ) {
-            val tone = if (dark) Color(0xFFC5D4E8) else accent
-            MenuLine(peopleGlyph, stringResource(R.string.group_new), ink, tone) { onPick(TYPE_GROUP) }
-            MenuLine(hornGlyph, stringResource(R.string.channel_new), ink, tone) { onPick(TYPE_CHANNEL) }
+            Column(
+                Modifier.fillMaxWidth(0.8f).shadow(16.dp, shape).clip(shape).background(ink.page).border(1.dp, ink.line, shape)
+                    .semantics {
+                        dialog()
+                        paneTitle = label
+                    }.padding(13.dp),
+            ) {
+                val tone = if (dark) Color(0xFFC5D4E8) else Color(0xFF345F9F)
+                MenuLine(conversationPeopleGlyph, stringResource(R.string.group_new), ink, tone) { onPick(TYPE_GROUP) }
+                MenuLine(roundedHornGlyph, stringResource(R.string.channel_new), ink, tone) { onPick(TYPE_CHANNEL) }
+            }
         }
     }
 }
+
+internal val conversationPeopleGlyph =
+    listOf(
+        "M6 8a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+        "M3 19v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1m2-14a3 3 0 0 1 0 6m1 3a5 5 0 0 1 3 5",
+    )
+
+internal val conversationAgentGlyph =
+    listOf(
+        "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z",
+        "M10 9.5h4a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-.5.5h-4a.5.5 0 0 1-.5-.5v-4a.5.5 0 0 1 .5-.5Z",
+        "M2 9h4m-4 6h4m12-6h4m-4 6h4m-13-13v4m6-4v4M9 18v4m6-4v4",
+    )
+
+internal val roundedHornGlyph =
+    listOf(
+        "M4.8 9h4l7.2-3.6a1.5 1.5 0 0 1 2.2 1.3v10.6a1.5 1.5 0 0 1-2.2 1.3L8.8 15h-4A1.8 1.8 0 0 1 3 13.2v-2.4A1.8 1.8 0 0 1 4.8 9Z",
+        "m6.4 15 1.7 4.3a1.2 1.2 0 0 0 1.1.7h1.3l-1.6-4.9m11.6-5.8a3.7 3.7 0 0 1 0 5.4",
+    )
 
 internal val peopleGlyph =
     listOf(
@@ -960,12 +995,13 @@ private fun MenuLine(
     onClick: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(horizontal = 18.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(9.dp))
+            .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
     ) {
-        Glyph(icon, tone)
-        Text(label, color = ink.text, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+        Glyph(icon, tone, 18.dp, width = 1.8f)
+        Text(label, color = ink.text, fontSize = 15.sp)
     }
 }
 

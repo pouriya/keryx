@@ -1,5 +1,278 @@
 # Android redesign progress
 
+## Current review · Conversations
+
+**2026-12-19.** The author wants the server name and folder tabs at the top,
+with a bottom navigation bar in place of the hamburger. The phone review
+needs an empty list and a scrollable list with direct chats, groups, channels
+and agent conversations.
+
+The current [Conversations screen](../app/src/main/kotlin/io/github/pouriya/keryx/Chats.kt)
+keeps the title and folders above the scrolling list. The hamburger opens
+Profile. Search and New sit beside the server name. All stays at the start
+of the folder row while named folders scroll. Search, folder selection and
+the pending invitations use the same screen.
+
+Telegram's Android redesign uses its bottom bar for quick access to primary
+destinations. Android's guidance puts related content in tabs under the app
+bar and recommends a bottom bar for three to five primary destinations.
+[Telegram's Android redesign](https://telegram.org/blog/crafting-android-design-and-more) ·
+[Android tabs](https://developer.android.com/develop/ui/compose/components/tabs) ·
+[Android navigation bar](https://developer.android.com/develop/ui/compose/components/navigation-bar).
+
+The author chose **Chats, People, Calls, Profile and Settings** for the
+bottom bar. The server name and Search move out with the list while the
+folder tabs stay visible. The plus beside Search opens **New group** and
+**New channel** in a centered dialog at 80% of the screen width. Profile
+shows identity. Settings holds
+preferences, devices, accounts, agents and Log out. All keeps Saved messages
+on a fresh account, and empty folders show the empty state. The Conversations
+accounts use a fresh isolated QA server, leaving the earlier setup server available.
+
+### Conversations redesign to do
+
+- Restore group and channel names on the list after sign-in on a new device.
+  The Galaxy A54 showed both agent names and all direct account names, but
+  all six groups and four channels from the QA seed had blank names. Opening
+  a blank channel left its name blank. Verify the names after first sync and
+  after an offline restart.
+- Restore group and channel avatars. The affected rows showed blank circles.
+  Verify a chat with an uploaded photo, a chat without one and a row whose
+  metadata is still loading. Android currently derives initials from the same
+  missing name. The author chose initials when there is no uploaded photo.
+
+**Sorting check.** The current order follows the existing rule of pinned chats
+first and newest activity next. In the populated fixture, all four channels
+had newer activity than the nine unread direct chats. The unread count does
+not affect position. Keep the existing order in the preview.
+
+**QA and HTML review.** The QA app on the Galaxy A54 can switch between
+`qa_empty` and `qa_chats` through Profile → Accounts. Both are on the
+loopback server at `http://127.0.0.1:5993` over USB. The fresh account shows
+Saved messages. The populated account holds 16 direct chats, six groups,
+four channels and two provisioned agent chats, plus Saved messages. Its
+Empty folder showed “No chats.” Switching between both accounts passed on the
+phone, which was left on the populated list for review.
+[Fresh account](reference/conversations-qa/fresh-en-dark.png) ·
+[Populated list](reference/conversations-qa/populated-en-dark.png) ·
+[Scrolled list](reference/conversations-qa/scrolled-en-dark.png) ·
+[Empty folder](reference/conversations-qa/empty-folder-en-dark.png).
+
+The [HTML review](conversations/index.html) includes the observed Android
+layout and the redesign. Use the List selector for the fresh account, an
+empty folder or the populated list. Chromium checked both layouts in
+English and Persian and both themes, including search, the plus menu and
+the header and folder positions while scrolling. At 320 CSS pixels wide,
+the Persian destination labels and plus menu fit. The proposal shows the
+expected group and channel names and initials for review.
+[English light](reference/conversations-qa/preview-en-light.png) ·
+[Persian dark](reference/conversations-qa/preview-fa-dark.png).
+
+**2026-12-19.** The author asked for both navigation bars to curve at both
+ends and for “No chats” to be centered. The HTML now uses an inset, rounded
+folder strip and a floating, rounded bottom bar. The latter follows the
+floating placement of [Telegram for Android's bottom bar](https://9to5google.com/2026/02/07/telegram-for-android-redesign-goes-all-in-on-liquid-glass-rolling-out-now/)
+and uses the five approved Keryx destinations. The empty message is centered
+between the folder strip and the bottom bar. Chromium verified centering,
+scrolling and the plus menu in English and Persian in both themes.
+[English empty](reference/conversations-qa/preview-empty-en-light.png) ·
+[Persian empty](reference/conversations-qa/preview-empty-fa-dark.png).
+
+**2026-12-19.** The author moved the plus back beside Search and requested a
+centered, wider window. Chromium verified that the dialog is 80% of the phone
+width and centered in both languages and both themes. The close button,
+outside tap and Escape dismiss it and return focus to the plus.
+[English dialog](reference/conversations-qa/preview-create-en-light.png) ·
+[Persian dialog](reference/conversations-qa/preview-create-fa-dark.png).
+
+**2026-12-19.** The author chose icons only for the bottom bar, with the
+account photo for Profile. The HTML retains localized screen-reader names
+for all five controls. Chromium verified both languages and both themes,
+including 44 CSS pixel touch targets at a width of 320 CSS pixels.
+
+The preview's [sample photo](conversations/profile-photo.webp) was made with
+the built-in image generator using this prompt.
+
+> Square sample profile photo for the Keryx Conversations preview. Natural,
+> close-up headshot of a fictional adult against a plain warm sand-colored
+> wall, with soft daylight and a relaxed expression. Center the face and keep
+> it large enough to read in a 30-pixel circular crop. No text, logo, or border.
+
+**2026-12-19.** The author fixed the profile photo at the far right in both
+languages. Chromium verified that position in both themes. The preview
+still follows each language's reading direction for the other four icons.
+Suggested order, left to right in both languages: Chats, People, Calls,
+Settings, Profile. This keeps People next to Chats and Settings next to
+Profile. An alternative is to mirror just the three communication icons
+in Persian while keeping Settings and Profile on the right. The author
+will choose the order for the other icons.
+
+**2026-12-19.** The author asked to include unread numbers, mentions, and the
+edge hint on the rounded folder strip. The HTML adds sample unread and mention
+states. The count is the number of unread chats in the folder, with `@` in
+the same badge when there is a mention. The blue dot indicates an unread folder
+outside the visible strip; the start and end follow English and Persian layout.
+Chromium verified both scrolling directions, the fixed All tab, and the empty
+state in both themes.
+[Scrolled English folders](reference/conversations-qa/preview-folders-scrolled-en-light.png) ·
+[Persian folders](reference/conversations-qa/preview-fa-dark.png).
+
+**2026-12-19.** The folder strip gives each edge hint its own space. It hides
+an unread badge if any part is clipped while leaving the folder name visible
+where it fits. Selecting a folder brings the entire tab into view. Chromium
+verified those behaviors in English and Persian in both themes.
+
+**2026-12-19.** The HTML uses a rounded loudspeaker beside channel names and
+in the New channel action. The agent chip now sits beside the name, so the
+agent avatar has no overlaid badge. Chromium checked placement and the
+loudspeaker in English and Persian in both themes.
+[English light](reference/conversations-qa/preview-en-light.png) ·
+[Persian dark](reference/conversations-qa/preview-fa-dark.png).
+
+### Native Conversations implementation
+
+**2026-12-19.** The author approved applying the HTML on Android. Compose
+now draws the sticky rounded folder strip, floating icon dock, centered
+empty state and 80% creation dialog. Profile shows identity, while Settings
+opens the existing preferences, devices, accounts, agents, pending actions
+and logout. People shows known conversation contacts. Calls currently shows
+chats whose current preview is a call. Profile stays at the right in both
+layouts and the remaining icons follow the reviewed order. Conversation
+sorting and pins are unchanged. Channel rows and the creation dialog use the
+rounded loudspeaker. Agent rows draw the chip beside the name. Group and
+channel rows use the uploaded photo or up to two initials when the name is
+available. While profile metadata is unavailable they show a localized type
+and its glyph.
+
+The Android APK build, Kotlin style check, and Android lint passed. The
+isolated APK installed over `io.github.pouriya.keryx.welcomeqa` on the
+Galaxy A54. The live test used the restored populated account and empty
+folder on port 5993 and the fresh account on the same server. Account
+switching and the Settings split passed. The registration-closed setup
+server on port 5992 was retained with its existing data.
+
+At 1080 × 2340, the Chromium comparison used the phone's 2.8125 pixel ratio
+and system-bar insets. The first run exposed a centered-dialog offset.
+After the correction, the English light dialog's interior edges were
+within one physical pixel of the HTML on each measured side, and the folder
+rail's background edges and dock border were within two pixels vertically.
+The final build passed on the phone in English light, English dark, Persian
+light and Persian dark. Checks covered the Profile position, agent icon,
+centered empty folder, creation dialog, sticky tabs and fixed dock. The
+screenshots still differ in live fixture content, native text rasterization,
+shadows and system chrome. Each pair shows Chromium on the left and the
+phone on the right.
+[English light](reference/conversations-qa/compare-list-en-light.png) ·
+[English dark](reference/conversations-qa/compare-list-en-dark.png) ·
+[Persian light](reference/conversations-qa/compare-list-fa-light.png) ·
+[Persian dark](reference/conversations-qa/compare-list-fa-dark.png) ·
+[Empty folder](reference/conversations-qa/native-empty-fa-dark.png) ·
+[Create dialog](reference/conversations-qa/native-create-en-light.png).
+
+The previous room metadata issue also reproduced in the older restored
+Android fixture. An independent QA client received all ten room profiles
+after a full sync. The Android list shows the type fallback where the
+restored phone has yet to receive a usable profile. Keep the offline
+restart and uploaded room-photo checks open for this fixture.
+
+The phone also showed one-character and 64-character room names created
+on the device, with ellipsis for the long name in both languages and both
+names retained across restart. The 320 dp test passed and the phone's
+display size was restored.
+[Short and long names in English](reference/conversations-qa/native-names-en-dark.png) ·
+[Short and long names in Persian](reference/conversations-qa/native-names-fa-dark.png).
+
+### Compact Conversations controls
+
+**2026-12-19.** The author removed the heading and close button from the
+centered plus dialog. It shows New group and New channel, and tapping
+anywhere else dismisses it. After reducing both rails by 25% from 39.5 dp, the author increased
+both by 20%, to 35.55 dp in Android and the same number of CSS pixels in
+the preview. The author then chose a half-width dock, centered horizontally
+and centered at 85% of the screen height, in the ninth of ten equal bands.
+Empty-state centering and scroll clearance follow the dock position.
+
+The author approved the half-width placement and asked for a further 20%
+increase to the dock and its icons. The dock is now 42.66 dp tall, the
+glyphs are 21.6 dp and the profile photo is 26.4 dp. The folder strip is
+35.55 dp tall. The author then widened the dock to 60% of the screen.
+
+The final APK passed Android lint and Kotlin style checks. Chromium passed
+at 320 and 384 CSS pixels in both languages and themes. On the Galaxy A54,
+the final layout passed in all four combinations, including outside-tap
+dismissal and the centered empty folder. The dock measured 648 × 120
+physical pixels in both Chromium and Android, centered at (540, 1989)
+on the 1080 × 2340 screen. The resized pairs show the HTML on the left
+and the native QA build on the right.
+[English light](reference/conversations-qa/compact-compare-en-light.png) ·
+[English dark](reference/conversations-qa/compact-compare-en-dark.png) ·
+[Persian light](reference/conversations-qa/compact-compare-fa-light.png) ·
+[Persian dark](reference/conversations-qa/compact-compare-fa-dark.png) ·
+[Options-only menu](reference/conversations-qa/compact-create-fa-dark.png).
+
+### Persistent Conversations dock
+
+**2026-12-19.** The author asked to keep the dock visible while switching
+among all five destinations. Profile and Settings now use the same dock
+as Chats, People and Calls, with the active icon highlighted at every
+destination. The dock holds its position and returning to Chats restores
+the list's scroll position. The preview now lets the reviewer switch
+destinations too. Chromium verified direct switches, dock bounds and
+selection in both languages and themes at 320 and 384 CSS pixels.
+
+After the laptop restarted, the Android build, Kotlin style check and
+Android lint passed again. The Galaxy A54 passed direct switching among
+all five destinations in English and Persian, light and dark, with matching
+dock bounds and the correct selected tab. The populated cached account
+also kept its scroll position across the switch. The dock exposes one
+accessible Profile tab whether the avatar uses a photo or initials. The
+separate loopback fixture on port 5994 handled the language and theme
+checks after the earlier temporary server stopped.
+[Populated account, English dark](reference/conversations-qa/persistent-dock-en-dark.png) ·
+[Fresh account, Persian dark](reference/conversations-qa/persistent-dock-fa-dark.png).
+
+### People search and address-book icon
+
+**2026-12-19.** The author asked to see a People icon distinct from the group
+glyph, then chose the rounded address book with two binding tabs and one
+person for Android. The [HTML preview](conversations/index.html) uses the
+same icon. The group glyph stays on group conversations and group creation.
+
+People opens account search. An empty query shows a scrollable list of
+direct-chat partners, including agents, sorted by the latest message.
+Typing searches the existing account directory, and clearing the query
+restores the recent list. This view uses the chat list and the existing
+account search endpoint. The server has no separate contacts store or API.
+
+The Android list uses the same message previews as Chats. Some messages
+in the populated QA account could not be opened on the phone. A live row
+previously showed its delivery checkmark beside a blank preview in that case.
+It now shows the existing localized “Can’t open message” preview when
+the message has a reported problem and no preview text.
+
+The five affected messages were sent from the QA account's desktop
+device during the first key period of five newly created direct chats.
+In each chat, the Galaxy A54 joined in the next key period after the
+message was already saved. The phone already had a registered device
+on the account. Its local archive recorded `missing_key` for the earlier
+messages. The server's QA records contain wrapped history entries for
+the account for those messages. A new send from the phone in an affected
+chat displayed normally and reached the server as an encrypted row. A
+new encrypted message from another QA account opened on the phone and
+showed its text in People. History access on the already enrolled phone
+still needs investigation.
+
+Chromium verified recency, scrolling, query clearing and the fresh
+account state in English and Persian, light and dark, at 320 and 384 CSS
+pixels. On the Galaxy A54, the People tab showed the 12 seeded
+direct-chat partners in order, scrolled to the oldest partner, filtered
+existing partners, found an account with no chat and restored the list
+on clear in both languages and themes. The unreadable preview appeared
+in Persian after restarting the QA app. Existing cached labels kept
+their previous language during a live switch.
+[Android People, English light](reference/conversations-qa/people-recent-en-light.png) ·
+[Android People, Persian dark](reference/conversations-qa/people-recent-fa-dark.png).
+
 ## Completed review · Log in and Sign up
 
 **2026-12-19.** The author approved the setup changes for commit.

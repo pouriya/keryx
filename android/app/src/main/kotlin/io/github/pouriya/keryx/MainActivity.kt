@@ -46,6 +46,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -71,6 +72,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.emoji2.bundled.BundledEmojiCompatConfig
@@ -151,7 +153,7 @@ class MainActivity : ComponentActivity() {
     private val unreadCounts = mutableStateMapOf<String, Int>()
     private val found = mutableStateListOf<AccountBrief>()
     private val foundFor = mutableStateOf("")
-    private var searches = 0
+    private var directoryRequest: String? = null
     private var latestSearch = ""
 
     /** New-device notices seen so far, by chat and seq, shown again once their device's name is known. */
@@ -559,40 +561,48 @@ class MainActivity : ComponentActivity() {
                         if (talk.chat != null) {
                             OpenedChat()
                         } else {
-                            Chats(
-                                link = linkState.value,
-                                serverName = serverName.value,
-                                host = hostOf(server.value),
-                                people = people,
-                                me = me.value,
-                                unread = unreadCounts,
-                                rows = list.rows,
-                                found = found,
-                                foundFor = foundFor.value,
-                                folders = folders,
-                                search = messageSearch,
-                                onSearch = ::searchPeople,
-                                onOlder = {
-                                    messageSearch.older()
-                                    engine.send(Command.SearchOlder)
-                                },
-                                onHit = { hit ->
-                                    openChat(hit.chat)
-                                    talk.seeking = hit.seq
-                                },
-                                onPerson = { account -> engine.send(Command.StartChat(account.id)) },
-                                onOpen = { row -> openChat(row.id) },
-                                onProfile = { profileOf.value = it },
-                                onNew = { newMenu.value = true },
-                                newOpen = newMenu.value,
-                                onRequests = { chat -> groupOpen.value = chat to GroupSub.Requests },
-                                onInvitation = { invitationOpen.value = it },
-                                onAsked = { chat ->
-                                    val asked = groups.asked[chat]
-                                    foundOpen.value = FoundChat(chat, TYPE_GROUP, asked?.name.orEmpty(), null, 0)
-                                },
-                                onFound = { foundOpen.value = it },
-                            )
+                            Box(
+                                if (newMenu.value) Modifier.clearAndSetSemantics {} else Modifier,
+                            ) {
+                                ProvideTextStyle(conversationTextStyle()) {
+                                    Chats(
+                                        link = linkState.value,
+                                        serverName = serverName.value,
+                                        host = hostOf(server.value),
+                                        people = people,
+                                        me = me.value,
+                                        unread = unreadCounts,
+                                        rows = list.rows,
+                                        found = found,
+                                        foundFor = foundFor.value,
+                                        folders = folders,
+                                        search = messageSearch,
+                                        onSearch = ::searchPeople,
+                                        onAccountSearch = ::searchDirectory,
+                                        onOlder = {
+                                            messageSearch.older()
+                                            engine.send(Command.SearchOlder)
+                                        },
+                                        onHit = { hit ->
+                                            openChat(hit.chat)
+                                            talk.seeking = hit.seq
+                                        },
+                                        onPerson = { account -> engine.send(Command.StartChat(account.id)) },
+                                        onOpen = { row -> openChat(row.id) },
+                                        onProfile = { profileOf.value = it },
+                                        onNew = { newMenu.value = true },
+                                        profile = { account, clearance, back, dock -> PersonProfile(account, clearance, dock, back) },
+                                        settings = { clearance, back, dock -> AccountSettings(clearance, dock, back) },
+                                        onRequests = { chat -> groupOpen.value = chat to GroupSub.Requests },
+                                        onInvitation = { invitationOpen.value = it },
+                                        onAsked = { chat ->
+                                            val asked = groups.asked[chat]
+                                            foundOpen.value = FoundChat(chat, TYPE_GROUP, asked?.name.orEmpty(), null, 0)
+                                        },
+                                        onFound = { foundOpen.value = it },
+                                    )
+                                }
+                            }
                         }
                         GroupLayers()
                         profileOf.value?.let { account ->
@@ -842,6 +852,8 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun PersonProfile(
         account: String,
+        dockClearance: Dp = 0.dp,
+        dock: @Composable () -> Unit = {},
         onBack: () -> Unit,
     ) {
         ProfileScreen(
@@ -849,21 +861,39 @@ class MainActivity : ComponentActivity() {
             mine = account == me.value,
             brief = people[account],
             onBack = onBack,
+            onOwner = { if (it != account) ownerProfileOf.value = it },
+            actions = actionsOf(account),
+            dockClearance = dockClearance,
+            dock = dock,
+        )
+    }
+
+    @Composable
+    private fun AccountSettings(
+        dockClearance: Dp,
+        dock: @Composable () -> Unit,
+        onBack: () -> Unit,
+    ) {
+        ProfileSettings(
+            looks =
+                Looks(
+                    theme = (settings["theme"] as? JsonPrimitive)?.contentOrNull ?: "system",
+                    onTheme = { setSetting("theme", JsonPrimitive(it)) },
+                    language = language.value,
+                    onLanguage = { setSetting("lang", JsonPrimitive(it)) },
+                ),
+            server = listOfNotNull(serverName.value?.takeIf { it.isNotBlank() }, hostOf(server.value)).joinToString(" · "),
+            onBack = onBack,
+            dockClearance = dockClearance,
+            dock = dock,
             onDevices = {
                 devicesOpen.value = true
                 engine.send(Command.Devices)
             },
             onAgents = { agentsOpen.value = true },
-            onOwner = { if (it != account) ownerProfileOf.value = it },
             onLogOut = ::logOut,
             onAccounts = { choosingAccount.value = true },
             onQueue = { queueOpen.value = engine },
-            theme = (settings["theme"] as? JsonPrimitive)?.contentOrNull ?: "system",
-            onTheme = { setSetting("theme", JsonPrimitive(it)) },
-            language = language.value,
-            onLanguage = { setSetting("lang", JsonPrimitive(it)) },
-            server = listOfNotNull(serverName.value?.takeIf { it.isNotBlank() }, hostOf(server.value)).joinToString(" · "),
-            actions = actionsOf(account),
         )
     }
 
@@ -1018,29 +1048,40 @@ class MainActivity : ComponentActivity() {
         talk.notice(event, text)
     }
 
-    /** The directory, for a name that is not already a chat. An empty query drops the last answer. */
     private fun searchPeople(text: String) {
-        latestSearch = text
-        // Messages are looked for in this phone's archive at the same time, chosen by the author.
+        // The general search also looks through the phone's archive, chosen by the author.
         messageSearch.start(text)
         engine.send(Command.SearchMessages(text))
+        searchDirectory(text)
+    }
+
+    private fun searchDirectory(text: String) {
+        latestSearch = text
         if (text.isEmpty()) {
-            searches = 0
             found.clear()
             foundFor.value = ""
-            return
+        } else if (directoryRequest == null) {
+            requestDirectory(text)
         }
-        searches++
+    }
+
+    private fun requestDirectory(text: String) {
+        directoryRequest = text
         engine.send(Command.Search(text))
     }
 
     private fun searchAnswered(accounts: List<AccountBrief>) {
-        searches = (searches - 1).coerceAtLeast(0)
-        if (searches > 0) return
+        val requested = directoryRequest ?: return
+        directoryRequest = null
+        // Directory replies carry no query. Complete one request at a time and skip obsolete text.
+        if (requested != latestSearch) {
+            if (latestSearch.isNotEmpty()) requestDirectory(latestSearch)
+            return
+        }
         found.clear()
         found.addAll(accounts)
         for (account in accounts) people[account.id] = account
-        foundFor.value = latestSearch
+        foundFor.value = requested
     }
 
     /**
@@ -1169,6 +1210,10 @@ class MainActivity : ComponentActivity() {
             startingLocal = null
             outgoingCall = null
             messageSearch.start("")
+            directoryRequest = null
+            latestSearch = ""
+            found.clear()
+            foundFor.value = ""
             talk.reset()
             me.value = null
             settings.clear()
@@ -1479,6 +1524,7 @@ class MainActivity : ComponentActivity() {
 
     private fun listPreview(message: Shown): String {
         val preview = previewOf(message)
+        if (preview.isBlank() && message.problem != null) return getString(R.string.preview_unreadable)
         if (message.content_kind == CONTENT_GRAPH) return preview
         return groupPreview(
             message.chat,
@@ -2139,7 +2185,7 @@ class MainActivity : ComponentActivity() {
                 notices.values.forEach(::showNotice)
             }
             is Event.SearchResults -> {
-                if (place.value == Place.Chats) searchAnswered(event.account_list)
+                searchAnswered(event.account_list)
                 event.account_list.firstOrNull { it.username == lookingFor }?.let {
                     engine.send(Command.StartChat(it.id))
                 }
@@ -2171,7 +2217,7 @@ class MainActivity : ComponentActivity() {
                     if (it.asking) timesAnswer.value = it.copy(more = false, asking = false)
                 }
                 busy.value = false
-                if (place.value == Place.Chats && searches > 0) searchAnswered(emptyList())
+                if (place.value == Place.Chats && directoryRequest != null) searchAnswered(emptyList())
                 val storage = engine.storageError.value.takeIf { event.code == "save_failed" }
                 val shown = storage?.let { getString(storageLabel(it)) } ?: accountMessage(event.code, event.message)
                 if (place.value == Place.Words) wordsError.value = shown
@@ -2556,10 +2602,12 @@ class MainActivity : ComponentActivity() {
                             detectVerticalDragGestures(
                                 onDragEnd = {
                                     val pull = pullState.value
-                                    when {
-                                        pull > far && !fullState.value -> threadOpen.value = null
-                                        pull > far / 2 && fullState.value -> fullState.value = false
-                                        pull < -far / 2 -> fullState.value = true
+                                    if (pull > far && !fullState.value) {
+                                        threadOpen.value = null
+                                    } else if (pull > far / 2 && fullState.value) {
+                                        fullState.value = false
+                                    } else if (pull < -far / 2) {
+                                        fullState.value = true
                                     }
                                     pullState.value = 0f
                                 },

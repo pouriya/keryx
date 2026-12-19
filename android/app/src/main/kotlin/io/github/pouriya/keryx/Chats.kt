@@ -12,9 +12,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -41,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -56,7 +61,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -73,22 +80,30 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
@@ -96,10 +111,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
+import java.text.NumberFormat
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.DecimalStyle
 import java.time.format.FormatStyle
 import java.time.temporal.ChronoUnit
 import kotlin.math.roundToInt
@@ -638,6 +655,7 @@ private val star = Color(0xFFE0A526)
 private val accent = Color(0xFF4576C4)
 private val onAccent = Color(0xFFFFFFFF)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun Chats(
     link: Link,
@@ -652,13 +670,15 @@ internal fun Chats(
     folders: FolderState,
     search: MessageSearch,
     onSearch: (String) -> Unit,
+    onAccountSearch: (String) -> Unit,
     onOlder: () -> Unit,
     onHit: (Hit) -> Unit,
     onPerson: (AccountBrief) -> Unit,
     onOpen: (ChatRow) -> Unit,
     onProfile: (String) -> Unit,
-    onNew: () -> Unit = {},
-    newOpen: Boolean = false,
+    onNew: () -> Unit,
+    profile: @Composable (String, Dp, () -> Unit, @Composable () -> Unit) -> Unit,
+    settings: @Composable (Dp, () -> Unit, @Composable () -> Unit) -> Unit,
     onRequests: (String) -> Unit = {},
     onInvitation: (String) -> Unit = {},
     onAsked: (String) -> Unit = {},
@@ -666,27 +686,35 @@ internal fun Chats(
 ) {
     val dark = isDark()
     val ink = ink()
-    val accentText = if (dark) Color(0xFFC5D4E8) else accent
+    val accentText = if (dark) Color(0xFFC5D4E8) else Color(0xFF345F9F)
+    val wash = if (dark) Color(0xFF22354E) else Color(0xFFE9EFF9)
     val groups = LocalGroups.current?.state
     // A chat just made here stays tinted until it is opened or the list is left, chosen by the author.
     DisposableEffect(groups) { onDispose { groups?.fresh = null } }
+    val profiles = LocalProfiles.current
+    LaunchedEffect(me, profiles) { me?.let { profiles?.open(it) } }
+    var destination by remember { mutableStateOf(ConversationTab.Chats) }
+    val peopleTab = destination == ConversationTab.People
     var open by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    val searchTerm = if (peopleTab) query.trim() else query
     var applied by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var part by remember { mutableStateOf(SearchPart.All) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(query, open) {
-        if (!open || query.isEmpty()) {
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(searchTerm, open, peopleTab) {
+        val send = if (peopleTab) onAccountSearch else onSearch
+        if ((!open && !peopleTab) || searchTerm.isEmpty()) {
             busy = false
             applied = ""
-            onSearch("")
+            send("")
             return@LaunchedEffect
         }
         busy = true
         delay(FILTER_AFTER)
-        applied = query
-        onSearch(query)
+        applied = searchTerm
+        send(searchTerm)
     }
     LaunchedEffect(foundFor, applied) {
         if (applied.isNotEmpty() && foundFor == applied) busy = false
@@ -707,7 +735,15 @@ internal fun Chats(
         applied = ""
         busy = false
         part = SearchPart.All
+        focusManager.clearFocus()
     }
+
+    fun pickDestination(tab: ConversationTab) {
+        if (tab == destination || (tab == ConversationTab.Profile && me == null)) return
+        if (peopleTab) closeSearch()
+        destination = tab
+    }
+    BackHandler(enabled = destination != ConversationTab.Chats && !open) { pickDestination(ConversationTab.Chats) }
     BackHandler(enabled = open) { closeSearch() }
     // A long press on a row, not its photo, starts selecting, as messages do, chosen by the author.
     // Selecting is an edit session: everything shows at once and goes out only on the check.
@@ -736,7 +772,16 @@ internal fun Chats(
     var dragBy by remember { mutableFloatStateOf(0f) }
     var rowHeight by remember { mutableIntStateOf(0) }
     val listState = rememberLazyListState()
-    Bars(ink.page, dark)
+    val searchListState = rememberLazyListState()
+    val peopleListState = rememberLazyListState()
+    LaunchedEffect(searchTerm, open, peopleTab) {
+        if (peopleTab) {
+            peopleListState.requestScrollToItem(0)
+        } else if (open) {
+            searchListState.requestScrollToItem(0)
+        }
+    }
+    val callsListState = rememberLazyListState()
     val connected = link == Link.Connected
     val saved = stringResource(R.string.saved_messages)
     val title = if (connected) serverName?.takeIf { it.isNotBlank() } ?: host else statusText(link)
@@ -757,6 +802,8 @@ internal fun Chats(
             } else {
                 matched
             }
+        } else if (destination == ConversationTab.Calls) {
+            rows.filter { it.lastIsCall }
         } else {
             ordered
         }
@@ -825,42 +872,116 @@ internal fun Chats(
     val known = rows.flatMap { row -> row.marks.map { it.account } }.toSet()
     val strangers = if (filtering) found.filter { it.id != me && it.id !in known } else emptyList()
     val names = chosen.mapNotNull { id -> rows.firstOrNull { it.id == id } }.map { label(it, people, saved) }
-    Box(Modifier.fillMaxSize().background(ink.page).windowInsetsPadding(WindowInsets.statusBars)) {
-        Column(Modifier.fillMaxSize()) {
+    val mentions = groups?.unread?.mentions.orEmpty()
+    val listed = rows.map { it.id }.toSet()
+    val invites = if (!selecting && inAll) groups?.invitations?.keys.orEmpty().filterNot { it in listed } else emptyList()
+    val requests = if (!selecting && inAll) groups?.asked?.keys.orEmpty().filterNot { it in listed } else emptyList()
+    val chatTab = destination == ConversationTab.Chats
+    val hasRows = shown.isNotEmpty() || (chatTab && (invites.isNotEmpty() || requests.isNotEmpty()))
+    val normal = !selecting && !open
+    val density = LocalDensity.current
+    LaunchedEffect(here?.id) {
+        val titleHeight = with(density) { 56.dp.roundToPx() }
+        val offset = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset else titleHeight
+        listState.requestScrollToItem(0, offset.coerceAtMost(titleHeight))
+    }
+    val header: @Composable () -> Unit = {
+        val label = if (chatTab) title else stringResource(destination.label)
+        TitleRow(label, connected || !chatTab, ink, onNew.takeIf { chatTab }) { open = true }
+    }
+    val tabs: @Composable () -> Unit = {
+        if (arrangement != null) {
+            Tabs(
+                arrangement, here?.id, rows, unread, mentions, ink, accentText, wash, dark,
+                longPress = !selecting,
+                onTab = { folders.tab = it },
+                onLong = { folders.openSheet() },
+            )
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(ink.page)) {
+        val dockInsets = if (peopleTab) WindowInsets.navigationBars.union(WindowInsets.ime) else WindowInsets.navigationBars
+        val bottom = dockInsets.asPaddingValues().calculateBottomPadding()
+        val dockOffset = (maxHeight * 0.15f - bottom - conversationDockHeight / 2).coerceAtLeast(6.dp)
+        val dockClearance = dockOffset + conversationDockHeight
+        val dockModifier =
+            Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(dockInsets)
+                .padding(bottom = dockOffset)
+        val dock: @Composable () -> Unit = {
+            ConversationDock(destination, me, me?.let { people[it] }, ink, accentText, wash, dark, dockModifier, ::pickDestination)
+        }
+        val onBack = { destination = ConversationTab.Chats }
+        if (destination == ConversationTab.Profile && me != null) {
+            profile(me, dockClearance, onBack, dock)
+            return@BoxWithConstraints
+        }
+        if (destination == ConversationTab.Settings) {
+            settings(dockClearance, onBack, dock)
+            return@BoxWithConstraints
+        }
+        Bars(ink.page, dark)
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)) {
             if (selecting) {
                 EditBar(selected.size, folders.editChanged, ink, onClose = ::discard) {
                     selected.clear()
                     folders.saveEdit()
                 }
+                tabs()
+            } else if (peopleTab) {
+                SearchRow(query, false, null, ink, focus, { query = it }, onClear = { query = "" }) {
+                    pickDestination(ConversationTab.Chats)
+                }
+                SearchHead(stringResource(R.string.search_accounts), ink, accentText, null)
             } else if (open) {
                 val ring = if (applied.isNotEmpty() && search.text == applied && !search.done) search.percent else null
-                SearchRow(query, busy, ring, ink, focus, { query = it }, ::closeSearch)
-            } else {
-                TitleRow(title, connected, newOpen, ink, { me?.let(onProfile) }, onNew) { open = true }
+                SearchRow(query, busy, ring, ink, focus, { query = it }, onClose = ::closeSearch)
             }
-            // The tabs sit at the top, under the title row, chosen by the author.
-            if (arrangement != null && !open) {
-                Tabs(
-                    arrangement,
-                    here?.id,
-                    rows,
-                    unread,
-                    ink,
-                    accentText,
-                    dark,
-                    longPress = !selecting,
-                    onTab = { folders.tab = it },
-                    onLong = { folders.openSheet() },
-                )
-            }
-            val listInsets = if (selecting) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars)
-            if (open) {
+            val listInsets = if (selecting) Modifier else Modifier.windowInsetsPadding(dockInsets)
+            if (open || peopleTab) {
+                val term = if (peopleTab) searchTerm else applied
+                val recent =
+                    if (peopleTab && me != null) {
+                        rows.asSequence()
+                            .filter { it.type == DIRECT && other(it, me) != null }
+                            .sortedByDescending { it.lastAt }
+                            .distinctBy { other(it, me)?.account }
+                            .toList()
+                    } else {
+                        emptyList()
+                    }
+                val partners = recent.mapNotNull { other(it, me)?.account }.toSet()
+                val matches =
+                    if (peopleTab) {
+                        recent.filter { row ->
+                            val account = people[other(row, me)?.account]
+                            term.isEmpty() || account?.let {
+                                it.username.contains(term, ignoreCase = true) ||
+                                    it.display_name.orEmpty().contains(term, ignoreCase = true)
+                            } == true
+                        }
+                    } else if (filtering) {
+                        shown
+                    } else {
+                        emptyList()
+                    }
+                val results =
+                    if (peopleTab) {
+                        if (term.isNotEmpty() && foundFor == term) {
+                            found.filter { it.id != me && it.id !in partners }
+                        } else {
+                            emptyList()
+                        }
+                    } else {
+                        strangers
+                    }
                 SearchBody(
-                    applied,
-                    part,
-                    if (filtering) shown else emptyList(),
-                    strangers,
-                    asking = busy || (applied.isNotEmpty() && foundFor != applied),
+                    term,
+                    if (peopleTab) SearchPart.Accounts else part,
+                    matches,
+                    results,
+                    asking = term.isNotEmpty() && (foundFor != term || (!peopleTab && busy)),
                     search,
                     rows,
                     people,
@@ -868,7 +989,10 @@ internal fun Chats(
                     unread,
                     ink,
                     accentText,
-                    Modifier.weight(1f),
+                    Modifier.weight(1f).then(if (peopleTab) listInsets else Modifier),
+                    peopleOnly = peopleTab,
+                    state = if (peopleTab) peopleListState else searchListState,
+                    dockClearance = if (peopleTab) dockClearance else 0.dp,
                     onPart = { part = it },
                     onRow = { row ->
                         arrangement?.holding(row.id)?.let { folders.tab = it }
@@ -893,12 +1017,29 @@ internal fun Chats(
                         onFound(chat)
                     },
                 )
+            } else if (!hasRows) {
+                if (normal) {
+                    header()
+                    if (chatTab) tabs()
+                }
+                EmptyConversations(
+                    if (chatTab) R.string.no_chats else R.string.conversations_no_calls,
+                    ink,
+                    Modifier.weight(1f).then(listInsets),
+                    clearance = if (normal) dockClearance else 0.dp,
+                )
             } else {
-                LazyColumn(Modifier.weight(1f).then(listInsets), state = listState) {
-                    // Invitations and join requests waiting are rows of their own, in All, chosen by the author.
-                    if (groups != null && !selecting && !filtering && inAll) {
-                        val listed = rows.map { it.id }.toSet()
-                        items(groups.invitations.keys.filter { it !in listed }.toList(), key = { "invite-$it" }) { chat ->
+                LazyColumn(
+                    Modifier.weight(1f).then(listInsets),
+                    state = if (chatTab) listState else callsListState,
+                    contentPadding = PaddingValues(bottom = if (normal) dockClearance + 8.dp else 0.dp),
+                ) {
+                    if (normal) {
+                        item(key = "server") { header() }
+                        if (chatTab) stickyHeader(key = "folders") { tabs() }
+                    }
+                    if (chatTab && groups != null) {
+                        items(invites, key = { "invite-$it" }) { chat ->
                             val invitation = groups.invitations[chat]
                             WaitingRow(
                                 chat,
@@ -909,7 +1050,7 @@ internal fun Chats(
                                 ink,
                             ) { onInvitation(chat) }
                         }
-                        items(groups.asked.keys.filter { it !in listed }.toList(), key = { "asked-$it" }) { chat ->
+                        items(requests, key = { "asked-$it" }) { chat ->
                             val asked = groups.asked[chat]
                             WaitingRow(
                                 chat,
@@ -921,17 +1062,6 @@ internal fun Chats(
                                 asked?.at,
                                 ink,
                             ) { onAsked(chat) }
-                        }
-                    }
-                    val waiting = groups != null && (groups.invitations.isNotEmpty() || groups.asked.isNotEmpty())
-                    if (shown.isEmpty() && strangers.isEmpty() && !waiting) {
-                        item {
-                            Text(
-                                stringResource(R.string.no_chats),
-                                Modifier.padding(horizontal = 16.dp, vertical = 28.dp),
-                                color = ink.muted,
-                                fontSize = 14.sp,
-                            )
                         }
                     }
                     items(shown, key = { it.id }) { row ->
@@ -980,8 +1110,10 @@ internal fun Chats(
                             onProfile,
                             fresh = groups?.fresh == row.id,
                             onLongClick = {
-                                folders.startEdit()
-                                if (folders.edit != null && row.id !in selected) selected.add(row.id)
+                                if (chatTab) {
+                                    folders.startEdit()
+                                    if (folders.edit != null && row.id !in selected) selected.add(row.id)
+                                }
                             },
                         ) {
                             if (selecting) {
@@ -1023,6 +1155,7 @@ internal fun Chats(
                 )
             }
         }
+        if (normal) dock()
         val edit = folders.edit
         if (moving && edit != null && here != null) {
             MoveSheet(
@@ -1135,31 +1268,140 @@ internal fun statusText(link: Link): String {
 }
 
 @Composable
+internal fun conversationTextStyle() =
+    TextStyle(
+        fontFamily = if (LocalLayoutDirection.current == LayoutDirection.Rtl) keryxVazir else null,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        letterSpacing = 0.sp,
+    )
+
+private enum class ConversationTab(val label: Int, val glyph: List<String>) {
+    Chats(
+        R.string.conversations_chats,
+        listOf(
+            "M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2 1.6-5.3A7.5 7.5 0 0 1 4 12V9.5A5.5 5.5 0 0 1 9.5 4h5A5.5 5.5 0 0 1 20 9.5z",
+            "M8.5 11h7",
+        ),
+    ),
+    People(
+        R.string.conversations_people,
+        listOf(
+            "M8 3h9.5A2.5 2.5 0 0 1 20 5.5v13a2.5 2.5 0 0 1-2.5 2.5H8a2.5 2.5 0 0 1-2.5-2.5v-13A2.5 2.5 0 0 1 8 3z",
+            "M3 8h4M3 16h4M9.4 16.5a3.6 3.6 0 0 1 7.2 0",
+            "M10.9 9.4a2.1 2.1 0 1 0 4.2 0 2.1 2.1 0 1 0-4.2 0",
+        ),
+    ),
+    Calls(
+        R.string.conversations_calls,
+        listOf("M6 4 9 3l2 5-2 2c1 2.4 2.6 4 5 5l2-2 5 2-1 3c-.4 1.4-1.6 2.2-3 2C10 19 5 14 4 7c-.2-1.4.6-2.6 2-3Z"),
+    ),
+    Settings(
+        R.string.profile_settings,
+        listOf(
+            "m10 3-.8 2.6-2 .9-2.5-.8L3 8.6l1.9 1.8v2.3L3 14.5l1.7 2.9 2.5-.8 2 .9.8 2.5" +
+                "h3.4l.8-2.5 2-.9 2.5.8 1.7-2.9-1.9-1.8v-2.3l1.9-1.8-1.7-2.9-2.5.8-2-.9-.8-2.6Z",
+            "M8.7 11.5a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+        ),
+    ),
+    Profile(R.string.profile_title, emptyList()),
+}
+
+private val conversationFolderHeight = 35.55.dp
+private val conversationDockHeight = 42.66.dp
+
+@Composable
+private fun ConversationDock(
+    current: ConversationTab,
+    me: String?,
+    brief: AccountBrief?,
+    ink: Ink,
+    accentText: Color,
+    wash: Color,
+    dark: Boolean,
+    modifier: Modifier,
+    onPick: (ConversationTab) -> Unit,
+) {
+    val profileName = brief?.display_name.orEmpty().ifBlank { brief?.username.orEmpty() }
+    val tabs = ConversationTab.entries.dropLast(1)
+    val direction = LocalLayoutDirection.current
+    val ordered = if (direction == LayoutDirection.Rtl) tabs.asReversed() else tabs
+    val fill = if (dark) Color(0xF21D2835) else Color(0xF0F9FBFF)
+    val line = if (dark) Color(0xFF354359) else Color(0xFFDCE5F1)
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            modifier.fillMaxWidth(0.6f)
+                .height(conversationDockHeight).shadow(8.dp, CircleShape, ambientColor = Color(0xFF101520), spotColor = Color(0xFF101520))
+                .clip(CircleShape).background(fill).border(1.dp, line, CircleShape).padding(3.dp),
+        ) {
+            for (tab in ordered + ConversationTab.Profile) {
+                val active = tab == current
+                val label = stringResource(tab.label)
+                Box(
+                    Modifier.weight(1f).fillMaxSize().clip(CircleShape)
+                        .background(if (active) wash else Color.Transparent)
+                        .clickable(role = Role.Tab) { onPick(tab) }
+                        .clearAndSetSemantics {
+                            contentDescription = label
+                            selected = active
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (tab == ConversationTab.Profile) {
+                        Avatar(me, profileName, 26.4.dp)
+                    } else {
+                        Glyph(tab.glyph, if (active) accentText else ink.muted, 21.6.dp, width = 1.8f)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyConversations(
+    label: Int,
+    ink: Ink,
+    modifier: Modifier,
+    clearance: Dp,
+) {
+    Box(
+        modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + clearance),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(stringResource(label), color = ink.muted, fontSize = 14.sp, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
 private fun TitleRow(
     title: String,
     connected: Boolean,
-    newOpen: Boolean,
     ink: Ink,
-    onMenu: () -> Unit,
-    onNew: () -> Unit,
+    onNew: (() -> Unit)?,
     onSearch: () -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 4.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(stringResource(R.string.profile_title), onMenu) { MenuMark(ink.text) }
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).background(ink.page).padding(start = 12.dp, end = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             title,
-            Modifier.weight(1f).padding(horizontal = 4.dp),
+            Modifier.weight(1f),
             color = if (connected) ink.text else ink.muted,
-            fontSize = if (connected) 20.sp else 16.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = 20.sp,
+            fontWeight = FontWeight(650),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        // While its menu is open, the + sits on a tinted circle, as drawn in `tmp/design/groups.html`.
-        Box(Modifier.clip(CircleShape).background(if (newOpen) kit().tint else Color.Transparent)) {
-            IconButton(stringResource(R.string.group_new_menu), onNew) { Glyph(Glyphs.plus, ink.text) }
+        if (onNew != null) {
+            IconButton(stringResource(R.string.group_new_menu), onNew, 44.dp) {
+                Glyph(listOf("M12 5v14M5 12h14"), ink.text, width = 1.8f)
+            }
         }
-        IconButton(stringResource(R.string.search), onSearch) { Glass(ink.text) }
+        IconButton(stringResource(R.string.search), onSearch, 44.dp) {
+            Glyph(listOf("M5 10.5a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0", "m15 15 4 4"), ink.text, width = 1.8f)
+        }
     }
 }
 
@@ -1171,6 +1413,7 @@ private fun SearchRow(
     ink: Ink,
     focus: FocusRequester,
     onQuery: (String) -> Unit,
+    onClear: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -1209,7 +1452,7 @@ private fun SearchRow(
                     strokeCap = StrokeCap.Round,
                 )
             } else if (query.isNotEmpty()) {
-                IconButton(stringResource(R.string.clear_search), onClose) { Cross(ink.muted) }
+                IconButton(stringResource(R.string.clear_search), onClear ?: onClose) { Cross(ink.muted) }
             }
         }
     }
@@ -1287,6 +1530,12 @@ private fun Conversation(
 ) {
     val timeColor = if (unread > 0) accentText else ink.muted
     val tint = kit().tint
+    val fallbackName =
+        when (row.type) {
+            GROUP -> stringResource(R.string.conversations_group)
+            CHANNEL -> stringResource(R.string.conversations_channel)
+            else -> ""
+        }
     // A direct chat's photo opens that person's profile, not the chat, as root AGENTS.md chose, and
     // Saved messages shows your own photo, which opens your profile.
     val person =
@@ -1312,7 +1561,7 @@ private fun Conversation(
         Box {
             val host = LocalGroups.current
             if ((row.type == GROUP || row.type == CHANNEL) && host != null) {
-                GroupAvatar(row.id, host.state, host.engine, name, 54.dp)
+                GroupAvatar(row.id, host.state, host.engine, name, 54.dp, conversation = true)
             } else {
                 Avatar(
                     person,
@@ -1323,6 +1572,8 @@ private fun Conversation(
                     } else {
                         Modifier
                     },
+                    showAgentBadge = false,
+                    initialFontSize = 19.sp,
                 )
             }
             if (row.type == DIRECT && person != null && !(selecting && selected)) {
@@ -1341,25 +1592,51 @@ private fun Conversation(
             }
         }
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                // A group's or channel's row says which it is before its name, as groups.html draws it.
-                if (row.type == GROUP || row.type == CHANNEL) {
-                    Box(Modifier.padding(end = 4.dp)) { Glyph(if (row.type == GROUP) peopleGlyph else hornGlyph, ink.muted, 16.dp) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                val agent = row.type == DIRECT && person != null && LocalProfiles.current?.isAgent(person, null) == true
+                val type =
+                    when {
+                        row.type == GROUP -> conversationPeopleGlyph to R.string.conversations_group
+                        row.type == CHANNEL -> roundedHornGlyph to R.string.conversations_channel
+                        agent -> conversationAgentGlyph to R.string.agent_badge
+                        else -> null
+                    }
+                type?.let { (icon, label) ->
+                    val description = stringResource(label)
+                    Box(Modifier.semantics { contentDescription = description }) {
+                        Glyph(icon, ink.muted, 15.dp, width = 1.8f)
+                    }
                 }
                 Text(
-                    name,
+                    name.ifBlank { fallbackName },
                     Modifier.weight(1f),
                     color = ink.text,
                     fontSize = 17.sp,
                     fontWeight = if (unread > 0) FontWeight.Bold else FontWeight.SemiBold,
+                    lineHeight = 21.59.sp,
+                    textAlign = TextAlign.Start,
+                    style = conversationTextStyle().copy(textDirection = TextDirection.Content),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (row.lastAt != null) {
-                    Text(chatWhen(row.lastAt), color = timeColor, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        chatWhen(row.lastAt, conversation = true),
+                        color = timeColor,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        style = conversationTextStyle().copy(fontFeatureSettings = "tnum"),
+                    )
                 }
             }
-            Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.padding(top = 2.dp).heightIn(min = 22.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Tick(row, me, if (seen(row, me)) accentText else ink.muted)
                 if (row.suggests && row.preview.isNotEmpty()) {
                     Box(Modifier.padding(end = 4.dp)) { Glyph(Glyphs.folder, ink.muted, 16.dp) }
@@ -1378,16 +1655,18 @@ private fun Conversation(
                     Modifier.weight(1f),
                     color = ink.muted,
                     fontSize = 15.sp,
+                    textAlign = TextAlign.Start,
+                    style = conversationTextStyle().copy(textDirection = TextDirection.Content),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 // While join requests wait, those who may let people in see the icon before the count.
                 if (requests && !selecting) RequestsMark(onRequests, 18.dp)
                 if (unread > 0) {
-                    CountPill(unread, mentioned, modifier = Modifier.padding(start = 8.dp))
+                    ConversationBadge(unread, mentioned)
                 } else if (pinned) {
                     val pinned = stringResource(R.string.chats_pinned)
-                    Box(Modifier.padding(start = 8.dp).semantics { contentDescription = pinned }) {
+                    Box(Modifier.semantics { contentDescription = pinned }) {
                         Glyph(Glyphs.pin, ink.muted, 16.dp)
                     }
                 }
@@ -1503,11 +1782,13 @@ private fun StripButton(
 @Composable
 private fun Tabs(
     arrangement: FolderSet,
-    on: String?,
+    current: String?,
     rows: List<ChatRow>,
     unread: Map<String, Int>,
+    mentions: Map<String, Int>,
     ink: Ink,
     accentText: Color,
+    wash: Color,
     dark: Boolean,
     longPress: Boolean,
     onTab: (String) -> Unit,
@@ -1515,89 +1796,161 @@ private fun Tabs(
 ) {
     val allName = stringResource(R.string.folders_all)
     val scroll = rememberScrollState()
-    var shownWidth by remember { mutableIntStateOf(0) }
-    // Where each tab sits in the row, so the open one can be scrolled into sight.
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    var viewport by remember { mutableStateOf(0..0) }
     val placed = remember { mutableStateMapOf<String, IntRange>() }
-    val margin = with(LocalDensity.current) { 8.dp.roundToPx() }
-    val openAt = on?.let { placed[it] }
-    // The open tab always shows, chosen by the author, also when Back from search opened one out of sight.
-    LaunchedEffect(on, openAt, shownWidth) {
-        val at = openAt ?: return@LaunchedEffect
-        if (shownWidth == 0) return@LaunchedEffect
-        val left = at.first
-        val right = at.last + 2 * margin
-        when {
-            left < scroll.value -> scroll.animateScrollTo(left)
-            right > scroll.value + shownWidth -> scroll.animateScrollTo(right - shownWidth)
-        }
+    val badges = remember { mutableStateMapOf<String, IntRange>() }
+    val tabBounds = current?.let { placed[it] }
+    val viewportWidth = viewport.last - viewport.first
+    LaunchedEffect(current, tabBounds, viewportWidth, rtl) {
+        val tab = tabBounds ?: return@LaunchedEffect
+        if (viewportWidth <= 0) return@LaunchedEffect
+        val target =
+            when {
+                tab.first < scroll.value -> tab.first
+                tab.last > scroll.value + viewportWidth -> tab.last - viewportWidth
+                else -> scroll.value
+            }
+        scroll.scrollTo(target.coerceIn(0, scroll.maxValue))
     }
+    val unreadIds = unread.filterValues { it > 0 }.keys.intersect(rows.map { it.id }.toSet())
+    val unreadByFolder =
+        arrangement.folders.associate { folder ->
+            folder.id to (folder.chat_list?.filter { it in unreadIds } ?: unreadIds)
+        }
 
     @Composable
-    fun FolderTab(folder: Folder) {
-        val chats = folder.chat_list?.toSet()
-        val count = rows.count { (chats == null || it.id in chats) && (unread[it.id] ?: 0) > 0 }
-        val chosen = folder.id == on
+    fun FolderTab(
+        folder: Folder,
+        modifier: Modifier = Modifier,
+    ) {
+        val chats = unreadByFolder[folder.id].orEmpty()
+        val chosen = folder.id == current
+        val badge = badges[folder.id]
+        val clipped = folder.name != null && badge?.let { it.first < viewport.first || it.last > viewport.last } != false
         Row(
-            Modifier
-                // A short name like All still makes a tab big enough for a thumb, chosen by the author.
-                .widthIn(min = 64.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (chosen) accent.copy(alpha = if (dark) 0.28f else 0.14f) else Color.Transparent)
-                .combinedClickable(
-                    role = Role.Tab,
-                    onLongClick = if (longPress) onLong else null,
-                ) { onTab(folder.id) }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier.widthIn(min = 64.dp, max = 176.dp).clip(CircleShape)
+                .background(if (chosen) wash else Color.Transparent)
+                .combinedClickable(role = Role.Tab, onLongClick = if (longPress) onLong else null) { onTab(folder.id) }
+                .semantics { selected = chosen }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .heightIn(min = 19.5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
             Text(
                 folder.name ?: allName,
-                Modifier.widthIn(max = 160.dp),
+                Modifier.weight(1f, fill = false),
                 color = if (chosen) accentText else ink.muted,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight(650),
+                lineHeight = 19.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            CountPill(count, false, small = true)
+            ConversationBadge(
+                chats.size,
+                chats.any { (mentions[it] ?: 0) > 0 },
+                small = true,
+                modifier =
+                    if (folder.name == null) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .onGloballyPositioned {
+                                val left = it.positionInRoot().x.roundToInt()
+                                badges[folder.id] = left..(left + it.size.width)
+                            }.alpha(if (clipped) 0f else 1f)
+                    },
+            )
         }
     }
 
-    fun unreadIn(folder: Folder): Boolean {
-        val chats = folder.chat_list?.toSet() ?: return false
-        return rows.any { it.id in chats && (unread[it.id] ?: 0) > 0 }
-    }
     val rest = arrangement.folders.filter { it.name != null }
-    // A tab with unread chats out of sight puts a small blue dot at that edge, chosen by the author.
-    val hiddenStart = rest.any { f -> unreadIn(f) && placed[f.id]?.let { it.last < scroll.value } == true }
-    val hiddenEnd = rest.any { f -> unreadIn(f) && placed[f.id]?.let { it.first > scroll.value + shownWidth } == true }
-    Column(Modifier.fillMaxWidth().background(ink.page)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            arrangement.all?.let { FolderTab(it) }
-            Box(Modifier.weight(1f).padding(start = 4.dp)) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .onSizeChanged { shownWidth = it.width }
-                        .horizontalScroll(scroll),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    for (folder in rest) {
-                        Box(
-                            Modifier.onPlaced { place ->
-                                val x = place.positionInParent().x.toInt()
-                                val span = x..(x + place.size.width)
-                                if (placed[folder.id] != span) placed[folder.id] = span
+    val hiddenStart = rest.any { unreadByFolder[it.id].orEmpty().isNotEmpty() && (placed[it.id]?.last ?: Int.MAX_VALUE) <= scroll.value }
+    val hiddenEnd =
+        rest.any {
+            unreadByFolder[it.id].orEmpty().isNotEmpty() && (placed[it.id]?.first ?: -1) >= scroll.value + viewportWidth
+        }
+    Box(Modifier.fillMaxWidth().background(ink.page).padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = conversationFolderHeight).clip(CircleShape)
+                .background(if (dark) ink.field else Color(0xFFF3F5F8))
+                .border(1.dp, ink.line, CircleShape).padding(horizontal = 4.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            arrangement.all?.let {
+                FolderTab(it)
+                Box(Modifier.width(4.dp))
+            }
+            Box(Modifier.width(18.dp), contentAlignment = Alignment.Center) {
+                if (hiddenStart) FolderHint(R.string.conversations_unread_before)
+            }
+            Row(
+                Modifier.weight(1f)
+                    .onGloballyPositioned {
+                        val left = it.positionInRoot().x.roundToInt()
+                        viewport = left..(left + it.size.width)
+                    }
+                    .horizontalScroll(scroll),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (folder in rest) {
+                    key(folder.id) {
+                        FolderTab(
+                            folder,
+                            Modifier.onPlaced {
+                                val x = it.positionInParent().x.roundToInt()
+                                val start = if (rtl) (it.parentLayoutCoordinates?.size?.width ?: 0) - x - it.size.width else x
+                                placed[folder.id] = start..(start + it.size.width)
                             },
-                        ) { FolderTab(folder) }
+                        )
                     }
                 }
-                if (hiddenStart) EdgeDot(Modifier.align(Alignment.CenterStart))
-                if (hiddenEnd) EdgeDot(Modifier.align(Alignment.CenterEnd))
+            }
+            Box(Modifier.width(18.dp), contentAlignment = Alignment.Center) {
+                if (hiddenEnd && viewportWidth > 0) FolderHint(R.string.conversations_unread_after)
             }
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(ink.line))
+    }
+}
+
+@Composable
+private fun FolderHint(label: Int) {
+    val description = stringResource(label)
+    Box(Modifier.size(7.dp).background(accent, CircleShape).semantics { contentDescription = description })
+}
+
+@Composable
+private fun ConversationBadge(
+    count: Int,
+    mentioned: Boolean,
+    modifier: Modifier = Modifier,
+    small: Boolean = false,
+) {
+    if (count <= 0) return
+    val height = if (small) 18.dp else 22.dp
+    val font = if (small) 11.sp else 13.sp
+    val locales = androidx.compose.ui.platform.LocalConfiguration.current.locales
+    val digits = remember(locales, count) { NumberFormat.getIntegerInstance(locales[0]).format(count.coerceAtMost(99)) }
+    val text =
+        buildAnnotatedString {
+            if (mentioned) withStyle(SpanStyle(baselineShift = BaselineShift(0.1f), letterSpacing = 1.5.sp)) { append('@') }
+            if (count > 99) append('+')
+            append(digits)
+        }
+    Box(
+        modifier.height(height).widthIn(min = height).background(accent, CircleShape).padding(horizontal = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = onAccent,
+            fontSize = font,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            style = conversationTextStyle().copy(textDirection = TextDirection.Ltr),
+        )
     }
 }
 
@@ -2265,16 +2618,6 @@ internal fun Clock(color: Color) {
 }
 
 @Composable
-private fun MenuMark(color: Color) {
-    Canvas(Modifier.size(22.dp)) {
-        val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
-        listOf(0.28f, 0.5f, 0.72f).forEach { y ->
-            drawLine(color, Offset(size.width * 0.16f, size.height * y), Offset(size.width * 0.84f, size.height * y), stroke.width)
-        }
-    }
-}
-
-@Composable
 private fun Glass(color: Color) {
     Canvas(Modifier.size(18.dp)) {
         val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
@@ -2316,12 +2659,19 @@ internal fun Cross(color: Color) {
 }
 
 @Composable
-internal fun chatWhen(at: Long): String {
+internal fun chatWhen(
+    at: Long,
+    conversation: Boolean = false,
+): String {
     val zone = ZoneId.systemDefault()
     val then = Instant.ofEpochMilli(at).atZone(zone)
     val today = LocalDate.now(zone)
     val days = ChronoUnit.DAYS.between(then.toLocalDate(), today)
     return when {
+        days <= 0L && conversation -> {
+            val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
+            DateTimeFormatter.ofPattern("HH:mm", locale).withDecimalStyle(DecimalStyle.of(locale)).format(then)
+        }
         days <= 0L -> DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(then)
         days == 1L -> stringResource(R.string.yesterday)
         days < 7L -> DateTimeFormatter.ofPattern("EEE").format(then)
@@ -2503,6 +2853,9 @@ private fun SearchBody(
     ink: Ink,
     accentText: Color,
     modifier: Modifier,
+    peopleOnly: Boolean,
+    state: LazyListState,
+    dockClearance: Dp,
     onPart: (SearchPart) -> Unit,
     onRow: (ChatRow) -> Unit,
     onPerson: (AccountBrief) -> Unit,
@@ -2514,10 +2867,15 @@ private fun SearchBody(
     val saved = stringResource(R.string.saved_messages)
     val newTag = stringResource(R.string.search_new)
     // Findable groups and channels the directory found, beside its people, chosen by the author.
-    val foundChats = LocalGroups.current?.state?.found?.filter { found -> rows.none { it.id == found.chat } }.orEmpty()
+    val foundChats =
+        if (peopleOnly) emptyList() else LocalGroups.current?.state?.found?.filter { found -> rows.none { it.id == found.chat } }.orEmpty()
     val hits = if (search.text == text) search.hits.toList() else emptyList()
     val scanning = search.text == text && !search.done
-    if (text.isEmpty()) {
+    if (text.isEmpty() && peopleOnly && chats.isEmpty()) {
+        EmptyConversations(R.string.conversations_no_people, ink, modifier, dockClearance)
+        return
+    }
+    if (text.isEmpty() && !peopleOnly) {
         Column(modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 60.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(stringResource(R.string.search), color = ink.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             Text(
@@ -2542,17 +2900,23 @@ private fun SearchBody(
     if (empty) {
         Column(modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 60.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(stringResource(R.string.search_nothing), color = ink.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                stringResource(R.string.search_no_match, text),
-                Modifier.padding(top = 4.dp),
-                color = ink.muted,
-                fontSize = 14.5.sp,
-                textAlign = TextAlign.Center,
-            )
+            if (!peopleOnly) {
+                Text(
+                    stringResource(R.string.search_no_match, text),
+                    Modifier.padding(top = 4.dp),
+                    color = ink.muted,
+                    fontSize = 14.5.sp,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
         return
     }
-    LazyColumn(modifier.fillMaxWidth()) {
+    LazyColumn(
+        modifier.fillMaxWidth(),
+        state = state,
+        contentPadding = PaddingValues(bottom = if (peopleOnly) dockClearance + 8.dp else 0.dp),
+    ) {
         if (accountsShown) {
             val all = part == SearchPart.All
             val count = chats.size + strangers.size
@@ -2568,7 +2932,7 @@ private fun SearchBody(
             }
             val firstChats = if (all) chats.take(ALL_SHOWS) else chats
             val firstStrangers = if (all) strangers.take((ALL_SHOWS - firstChats.size).coerceAtLeast(0)) else strangers
-            if (!all && firstChats.isNotEmpty()) {
+            if (!all && firstChats.isNotEmpty() && text.isNotEmpty()) {
                 item(key = "head-chats") { SearchHead(stringResource(R.string.search_in_chats), ink, accentText, null) }
             }
             items(firstChats, key = { "chat-${it.id}" }) { row ->
