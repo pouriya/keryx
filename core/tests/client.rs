@@ -1423,6 +1423,8 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
         ClientFrame::Send(send) if send.kind == Kind::Commit => "commit",
         ClientFrame::Send(_) => "send",
         ClientFrame::WelcomeReceived { .. } => "welcome_received",
+        ClientFrame::ScriptClaim { .. } => "script_claim",
+        ClientFrame::ScriptClaimStatus { .. } => "script_claim_status",
         ClientFrame::Seen { .. } => "seen",
         ClientFrame::Received { .. } => "received",
         ClientFrame::Typing { .. } => "typing",
@@ -1468,6 +1470,8 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
         | ClientFrame::Received { reference, .. }
         | ClientFrame::Sync { reference, .. }
         | ClientFrame::MessageRange { reference, .. }
+        | ClientFrame::ScriptClaim { reference, .. }
+        | ClientFrame::ScriptClaimStatus { reference, .. }
         | ClientFrame::Times { reference, .. }
         | ClientFrame::Draft { reference, .. }
         | ClientFrame::FolderId { reference }
@@ -3538,8 +3542,10 @@ impl World {
                 });
                 Some(ServerFrame::Done { reference })
             }
-            // Other group and channel operations are driven by the server's tests.
-            ClientFrame::ChatRemove { .. }
+            // These operations are driven by the server's tests.
+            ClientFrame::ScriptClaim { .. }
+            | ClientFrame::ScriptClaimStatus { .. }
+            | ClientFrame::ChatRemove { .. }
             | ClientFrame::Leave { .. }
             | ClientFrame::ChatRole { .. }
             | ClientFrame::JoinRequest { .. }
@@ -9460,4 +9466,687 @@ fn a_joined_call_gets_the_new_key_when_the_chat_moves_on_and_there_is_one_call_a
     world.offline(mina);
     world.command(mina, Command::DeclineCall { chat, call_seq });
     assert_eq!(error_count(&world, mina, "offline"), 1);
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn client_scripts_resume_from_saved_actions_and_keep_one_durable_send() {
+    use keryx_core::client::{ScriptRequest, ScriptResult};
+    use keryx_core::script::{Arguments, Decision, Operation, Policy, Progress, RunKey, Runner};
+
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let request = 40;
+    let key = RunKey {
+        device: world.device_of(omid),
+        chat,
+        request,
+    };
+    world.input(
+        omid,
+        Input::Frame {
+            text: serde_json::to_string(&ServerFrame::ScriptClaimState {
+                reference: None,
+                chat,
+                seq: request,
+                claim: Some(keryx_core::protocol::ScriptClaim {
+                    device: key.device,
+                    action: keryx_core::protocol::ScriptClaimAction::Run,
+                    at: world.now,
+                }),
+            })
+            .unwrap(),
+        },
+    );
+    let source = format!(
+        r#"
+sent, err = keryx.send("{chat}", "invoice reminder", "Remind Mina")
+hits, err = keryx.search_messages("invoice", "Find the reminder that was sent")
+if hits["hit_list"]:
+    opened, err = keryx.open_message("{chat}", sent["seq"], "Open the saved reminder")
+    print("Navigation", err["code"])
+print("Matches", len(hits["hit_list"]))
+"#
+    );
+    let mut runner = Runner::new(
+        key,
+        ScriptRequest {
+            api_version: 1,
+            title: Secret("Find the invoice".to_string()),
+            preview: Secret("Share the result of the reminder".to_string()),
+            source: Secret(source),
+            previous_request: None,
+        },
+    );
+    let mut policy = Policy {
+        available: [
+            Operation::SendText,
+            Operation::SearchMessages,
+            Operation::OpenMessage,
+        ]
+        .into_iter()
+        .collect(),
+        ..Policy::default()
+    };
+    let save = |world: &mut World, phone, runner: &mut Runner, policy: &Policy| {
+        let Progress::Save { revision, journal } = runner.progress(policy) else {
+            panic!("expected a save");
+        };
+        let persisted = serde_json::to_string(&journal).unwrap();
+        let acknowledged = |event: &Event| {
+            matches!(
+                event,
+                Event::ScriptRunSaved { chat: got, request: seq, revision: saved }
+                    if *got == chat && *seq == request && *saved == revision
+            )
+        };
+        world.input(
+            phone,
+            Input::SaveScriptRun {
+                journal: Secret(persisted.clone()),
+            },
+        );
+        assert!(!world.phones[phone].events.iter().any(acknowledged));
+        world.settle();
+        assert!(world.phones[phone].events.iter().any(acknowledged));
+        assert!(!runner.saved(revision + 1));
+        assert!(runner.saved(revision));
+        persisted
+    };
+    let restore = |world: &mut World, phone, expected: &str| {
+        world.input(phone, Input::ReadScriptRuns);
+        let Some(Event::ScriptRuns { journal_list, .. }) = world.phones[phone]
+            .events
+            .iter()
+            .rev()
+            .find(|event| matches!(event, Event::ScriptRuns { .. }))
+        else {
+            panic!("expected a saved script run");
+        };
+        assert_eq!(journal_list.len(), 1);
+        assert_eq!(journal_list[0].0, expected);
+        Runner::restored(serde_json::from_str(&journal_list[0].0).unwrap())
+    };
+
+    save(&mut world, omid, &mut runner, &policy);
+    save(&mut world, omid, &mut runner, &policy);
+    let Progress::Approve(action) = runner.progress(&policy) else {
+        panic!("expected send approval");
+    };
+    assert_eq!(action.reason.0, "Remind Mina");
+    assert_eq!(action.arguments.description(), "Send a text message");
+    assert!(runner.decide(&mut policy, Decision::Always));
+    let executing = save(&mut world, omid, &mut runner, &policy);
+    let Progress::Run { id: send, action } = runner.progress(&policy) else {
+        panic!("expected send");
+    };
+    world.submit(omid, send, action.arguments.command().unwrap(), Vec::new());
+    world.settle();
+    assert_eq!(world.texts(mina, chat), ["invoice reminder"]);
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::Message { message } if message.ai_generated
+            && message.text.as_ref().is_some_and(|text| text.0 == "invoice reminder")
+    )));
+
+    // The operation has been saved by the server, but its outcome has yet to reach the journal.
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let mut runner = restore(&mut world, omid, &executing);
+    let Progress::Run { id, action } = runner.progress(&policy) else {
+        panic!("expected recovery");
+    };
+    assert_eq!(id, send);
+    world.submit(omid, id, action.arguments.command().unwrap(), Vec::new());
+    world.settle();
+    let Some(OutboxStatus::Succeeded { seq: Some(seq) }) = world.outbox_status(omid, id) else {
+        panic!("expected saved outbox receipt");
+    };
+    assert!(runner.completed(id, Ok(json!({"seq": seq}))));
+    save(&mut world, omid, &mut runner, &policy);
+    let waiting = save(&mut world, omid, &mut runner, &policy);
+    let Progress::Approve(action) = runner.progress(&policy) else {
+        panic!("expected search approval");
+    };
+    assert_eq!(action.arguments.operation(), Operation::SearchMessages);
+
+    let mut runner = restore(&mut world, omid, &waiting);
+    assert!(runner.decide(&mut policy, Decision::Yes));
+    save(&mut world, omid, &mut runner, &policy);
+    let Progress::Run { id, action } = runner.progress(&policy) else {
+        panic!("expected search");
+    };
+    world.command(omid, action.arguments.command().unwrap());
+    world.settle();
+    let results = world.phones[omid]
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::MessageHits {
+                hit_list,
+                done: true,
+                more,
+                ..
+            } => Some(json!({
+                "hit_list": hit_list, "more": more,
+            })),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(results["hit_list"].as_array().unwrap().len(), 1);
+    assert!(runner.completed(id, Ok(results)));
+    save(&mut world, omid, &mut runner, &policy);
+    save(&mut world, omid, &mut runner, &policy);
+    let Progress::Approve(action) = runner.progress(&policy) else {
+        panic!("expected navigation approval");
+    };
+    assert!(
+        matches!(action.arguments, Arguments::OpenMessage { chat: target, .. } if target == chat)
+    );
+    assert!(runner.decide(&mut policy, Decision::No));
+    save(&mut world, omid, &mut runner, &policy);
+    save(&mut world, omid, &mut runner, &policy);
+    let Progress::Approve(action) = runner.progress(&policy) else {
+        panic!("expected output approval");
+    };
+    assert_eq!(action.reason.0, "Share the result of the reminder");
+    assert!(
+        matches!(&action.arguments, Arguments::ShareResult { text } if text.0 == "Navigation denied\nMatches 1\n")
+    );
+    assert!(runner.decide(&mut policy, Decision::Yes));
+    let done = save(&mut world, omid, &mut runner, &policy);
+    let mut runner = restore(&mut world, omid, &done);
+    let Progress::Finish { id, result } = runner.progress(&policy) else {
+        panic!("expected a result");
+    };
+    assert_eq!(result.status, "done");
+    assert_eq!(result.action_list.len(), 3);
+    let send_result = |result: ScriptResult| Command::SendScriptResult {
+        chat,
+        result: Box::new(result),
+    };
+    world.submit(omid, id, send_result(result.clone()), Vec::new());
+    world.settle();
+    world.submit(omid, id, send_result(result.clone()), Vec::new());
+    world.settle();
+    let [first, second] = world.phones[omid].slots.clone();
+    for stored in [
+        Device::import(first.as_deref(), None).unwrap(),
+        Device::import(None, second.as_deref()).unwrap(),
+    ] {
+        let shelf: Value = serde_json::from_slice(stored.device.shelf()).unwrap();
+        assert!(shelf.get("script_runs").is_none());
+        assert_eq!(shelf["script_completions"][0]["request"], request);
+    }
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.input(omid, Input::ReadScriptRuns);
+    assert!(world.phones[omid].events.iter().any(|event| matches!(
+        event, Event::ScriptRuns { journal_list, completion_list, .. }
+            if journal_list.is_empty() && completion_list.len() == 1
+                && completion_list[0].request == request && completion_list[0].status == "done"
+    )));
+    assert_eq!(world.texts(mina, chat), ["invoice reminder"]);
+    assert_eq!(world.phones[mina].events.iter().filter(|event| matches!(
+        event, Event::Message { message } if message.script_result.as_deref() == Some(&result)
+    )).count(), 1);
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn script_discovery_reports_local_policy_and_deduplicates_a_reply_after_reconnect() {
+    use keryx_core::client::{ScriptCapability, ScriptCapabilityStatus, ScriptFunctionState};
+    use keryx_core::script::{Grant, Mode, Operation, Policy};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let agent = world.account(omid);
+    let policy = Policy {
+        mode: Mode::ReadOnly,
+        grants: [
+            (Operation::SearchMessages, Grant::Always),
+            (Operation::SendText, Grant::Always),
+        ]
+        .into_iter()
+        .collect(),
+        available: [
+            Operation::SearchMessages,
+            Operation::SendText,
+            Operation::OpenChat,
+        ]
+        .into_iter()
+        .collect(),
+    };
+    world.input(
+        mina,
+        Input::SetScriptPolicy {
+            agent,
+            policy: Some(Box::new(policy)),
+        },
+    );
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    let response = world.phones[omid]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Message { message } => match message.script_capability.as_deref() {
+                Some(ScriptCapability::Response {
+                    api_version: 1,
+                    status: ScriptCapabilityStatus::Supported,
+                    function_list,
+                    ..
+                }) => Some((message.device, function_list)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(response.0, Some(world.device_of(mina)));
+    assert_eq!(
+        response
+            .1
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.state))
+            .collect::<Vec<_>>(),
+        [
+            ("keryx.search_messages", ScriptFunctionState::Allowed),
+            ("keryx.send", ScriptFunctionState::Denied),
+            ("keryx.open_chat", ScriptFunctionState::Asks),
+        ]
+    );
+    assert!(response.1.iter().all(|entry| !entry.docs.is_empty()));
+
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.command(mina, Command::OpenChat { chat });
+    world.settle();
+    assert_eq!(
+        world.phones[omid]
+            .events
+            .iter()
+            .filter(|event| matches!(
+                event, Event::Message { message } if matches!(
+                    message.script_capability.as_deref(), Some(ScriptCapability::Response { .. })
+                )
+            ))
+            .count(),
+        1
+    );
+
+    // A redelivery did not send a second response. A fresh request sees the saved policy.
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    assert_eq!(world.phones[omid].events.iter().filter(|event| matches!(
+        event, Event::Message { message } if matches!(
+            message.script_capability.as_deref(),
+            Some(ScriptCapability::Response { api_version: 1, status: ScriptCapabilityStatus::Supported, function_list, .. })
+                if function_list.iter().any(|entry| entry.name == "keryx.search_messages" && entry.state == ScriptFunctionState::Allowed)
+        )
+    )).count(), 2);
+}
+
+#[cfg(feature = "script")]
+fn script_test_runner(chat: Ulid, request: u64, device: Ulid) -> keryx_core::script::Runner {
+    use keryx_core::client::ScriptRequest;
+    use keryx_core::script::{RunKey, Runner};
+
+    Runner::new(
+        RunKey {
+            chat,
+            request,
+            device,
+        },
+        ScriptRequest {
+            api_version: 1,
+            title: Secret("Find the invoice".to_string()),
+            preview: Secret("Report the result".to_string()),
+            source: Secret("print(1)".to_string()),
+            previous_request: None,
+        },
+    )
+}
+
+#[cfg(feature = "script")]
+fn show_script_claim(
+    world: &mut World,
+    phone: usize,
+    chat: Ulid,
+    seq: u64,
+    device: Ulid,
+    action: keryx_core::protocol::ScriptClaimAction,
+) {
+    world.input(
+        phone,
+        Input::Frame {
+            text: serde_json::to_string(&ServerFrame::ScriptClaimState {
+                reference: None,
+                chat,
+                seq,
+                claim: Some(keryx_core::protocol::ScriptClaim {
+                    device,
+                    action,
+                    at: world.now,
+                }),
+            })
+            .unwrap(),
+        },
+    );
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn a_script_checkpoint_requires_this_devices_run_claim_and_an_exact_revision() {
+    use keryx_core::protocol::ScriptClaimAction;
+    use keryx_core::script::{Policy, Progress};
+
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let request = 23;
+    let device = world.device_of(omid);
+    let other = world.device_of(mina);
+    let mut runner = script_test_runner(chat, request, device);
+    let Progress::Save {
+        revision: 1,
+        journal,
+    } = runner.progress(&Policy::default())
+    else {
+        panic!("expected the first checkpoint");
+    };
+    let submit = |world: &mut World, journal: String| {
+        world.input(
+            omid,
+            Input::SaveScriptRun {
+                journal: Secret(journal),
+            },
+        );
+        world.settle();
+    };
+    let checkpoint = serde_json::to_string(&journal).unwrap();
+    submit(&mut world, checkpoint.clone());
+    show_script_claim(
+        &mut world,
+        omid,
+        chat,
+        request,
+        other,
+        ScriptClaimAction::Run,
+    );
+    submit(&mut world, checkpoint.clone());
+    show_script_claim(
+        &mut world,
+        omid,
+        chat,
+        request,
+        device,
+        ScriptClaimAction::Deny,
+    );
+    submit(&mut world, checkpoint.clone());
+    assert_eq!(error_count(&world, omid, "bad_script_journal"), 3);
+    assert!(
+        !world.phones[omid]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ScriptRunSaved { .. }))
+    );
+
+    show_script_claim(
+        &mut world,
+        omid,
+        chat,
+        request,
+        device,
+        ScriptClaimAction::Run,
+    );
+    let mut incorrect_device = serde_json::to_value(&journal).unwrap();
+    incorrect_device["key"]["device"] = json!(other);
+    submit(&mut world, incorrect_device.to_string());
+    let mut skipped_revision = serde_json::to_value(&journal).unwrap();
+    skipped_revision["revision"] = json!(2);
+    submit(&mut world, skipped_revision.to_string());
+
+    submit(&mut world, checkpoint.clone());
+    let mut same_revision_different_content = serde_json::to_value(&journal).unwrap();
+    same_revision_different_content["request"]["source"] = json!("print(2)");
+    submit(&mut world, same_revision_different_content.to_string());
+    submit(&mut world, checkpoint.clone());
+    assert_eq!(error_count(&world, omid, "bad_script_journal"), 6);
+    assert_eq!(world.phones[omid].events.iter().filter(|event| matches!(
+        event, Event::ScriptRunSaved { chat: got, request: seq, revision: 1 } if *got == chat && *seq == request
+    )).count(), 2);
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.input(omid, Input::ReadScriptRuns);
+    assert!(world.phones[omid].events.iter().any(|event| matches!(
+        event, Event::ScriptRuns { journal_list, .. } if journal_list.len() == 1 && journal_list[0].0 == checkpoint
+    )));
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn a_full_disk_delays_the_script_checkpoint_acknowledgement_until_retry() {
+    use keryx_core::protocol::ScriptClaimAction;
+    use keryx_core::script::{Policy, Progress};
+
+    let (mut world, owner, _, chat) = pair();
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    let device = world.device_of(owner);
+    let request = 13;
+    show_script_claim(
+        &mut world,
+        owner,
+        chat,
+        request,
+        device,
+        ScriptClaimAction::Run,
+    );
+    let mut runner = script_test_runner(chat, request, device);
+    let Progress::Save {
+        revision: 1,
+        journal,
+    } = runner.progress(&Policy::default())
+    else {
+        panic!("expected a checkpoint");
+    };
+    let checkpoint = serde_json::to_string(&journal).unwrap();
+    world.phones[owner].stall_event_store = true;
+    world.input(
+        owner,
+        Input::SaveScriptRun {
+            journal: Secret(checkpoint.clone()),
+        },
+    );
+    let (failed, transaction) = world.take_event_commit(owner);
+    let error = StorageError::Full;
+    world.input(
+        owner,
+        storage_reply(failed, EventStoreResult::Failed { error }),
+    );
+    assert!(
+        world.phones[owner]
+            .events
+            .contains(&Event::StorageFailed { error })
+    );
+    world.input(owner, Input::ReadScriptRuns);
+    assert!(world.phones[owner].events.iter().any(|event| matches!(
+        event, Event::ScriptRuns { journal_list, .. } if journal_list.is_empty()
+    )));
+    assert!(
+        !world.phones[owner]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ScriptRunSaved { .. }))
+    );
+
+    world.input(owner, Input::RetryStorage);
+    let (retry, again) = world.take_event_commit(owner);
+    assert_ne!(retry, failed);
+    assert_eq!(
+        serde_json::to_value(again.clone()).unwrap(),
+        serde_json::to_value(transaction).unwrap()
+    );
+    world.input(owner, storage_reply(failed, EventStoreResult::Committed));
+    assert!(
+        !world.phones[owner]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ScriptRunSaved { .. }))
+    );
+    let stored = world.phones[owner].commit_events(again);
+    world.input(owner, storage_reply(retry, stored));
+    assert!(world.phones[owner].events.iter().any(|event| matches!(
+        event, Event::ScriptRunSaved { chat: got, request: seq, revision: 1 } if *got == chat && *seq == request
+    )));
+    assert!(runner.saved(1));
+
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    world.input(owner, Input::ReadScriptRuns);
+    assert!(world.phones[owner].events.iter().any(|event| matches!(
+        event, Event::ScriptRuns { journal_list, .. } if journal_list.len() == 1 && journal_list[0].0 == checkpoint
+    )));
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn offline_script_discovery_gets_one_reply_after_sync_and_no_reply_loop() {
+    use keryx_core::client::{ScriptCapability, ScriptCapabilityStatus};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let device = world.device_of(mina);
+    world.offline(mina);
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    let request = world.phones[omid]
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Sent { chat: got, seq, .. } if *got == chat => Some(*seq),
+            _ => None,
+        })
+        .unwrap();
+    let responses = |world: &World| {
+        world.phones[omid].events.iter().filter(|event| matches!(
+            event, Event::Message { message } if message.device == Some(device) && matches!(
+                message.script_capability.as_deref(),
+                Some(ScriptCapability::Response { api_version: 1, request: prior, status: ScriptCapabilityStatus::Unsupported, function_list })
+                    if *prior == request && function_list.is_empty()
+            )
+        )).count()
+    };
+    assert_eq!(responses(&world), 0);
+    world.online(mina);
+    world.settle();
+    assert_eq!(responses(&world), 1);
+
+    world.offline(mina);
+    world.online(mina);
+    world.command(mina, Command::OpenChat { chat });
+    world.settle();
+    assert_eq!(responses(&world), 1);
+    assert_eq!(world.sent_frames(omid, "send"), 1);
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn the_device_rejects_an_auto_policy_for_an_agent_the_account_does_not_own() {
+    use keryx_core::client::{ScriptCapability, ScriptCapabilityStatus};
+    use keryx_core::script::{Mode, Operation, Policy};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let agent = world.account(omid);
+    world.input(
+        mina,
+        Input::SetScriptPolicy {
+            agent,
+            policy: Some(Box::new(Policy {
+                mode: Mode::Auto,
+                available: [Operation::SendText].into_iter().collect(),
+                ..Policy::default()
+            })),
+        },
+    );
+    world.settle();
+    assert_eq!(error_count(&world, mina, "no_permission"), 1);
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    assert!(world.phones[omid].events.iter().any(|event| matches!(
+        event, Event::Message { message } if matches!(
+            message.script_capability.as_deref(),
+            Some(ScriptCapability::Response { status: ScriptCapabilityStatus::Unsupported, .. })
+        )
+    )));
+}
+
+#[test]
+fn malformed_encrypted_capabilities_are_archived_as_errors_without_an_automatic_reply() {
+    use keryx_core::protocol::Header;
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let device = world.phones[omid].client.device().unwrap();
+    let header = Header {
+        chat,
+        device: device.record().device,
+        kind: Kind::Content,
+        content_kind: Some(ContentKind::ScriptCapability),
+        encrypted: true,
+        epoch: Some(device.epoch(chat).unwrap()),
+        pointer_seq: None,
+        call_seq: None,
+        topic: None,
+        thread_seq: None,
+        client_sent_at: world.now,
+    };
+    let encoded = [
+        br#"{"type":"request","api_version":0}"#.as_slice(),
+        br#"{"type":"request"}"#.as_slice(),
+        br#"{"type":"response","api_version":1,"request":0,"status":"unsupported","function_list":[]}"#.as_slice(),
+    ]
+    .into_iter()
+    .map(|body| device.seal(&header, body).unwrap())
+    .collect::<Vec<_>>();
+    let mut seq_list = Vec::new();
+    for (body, signature) in encoded {
+        seq_list.push(world.append(MessageFrame {
+            chat,
+            seq: 0,
+            hidden: false,
+            device: Some(header.device),
+            kind: Some(header.kind),
+            content_kind: header.content_kind,
+            encrypted: Some(true),
+            epoch: header.epoch,
+            pointer_seq: None,
+            topic: None,
+            thread_seq: None,
+            client_sent_at: Some(header.client_sent_at),
+            server_saved_at: Some(world.now),
+            body: Some(Bytes(body)),
+            signature: Some(Bytes(signature.to_vec())),
+        }));
+    }
+    world.settle();
+    assert_eq!(world.sent_frames(mina, "send"), 0);
+    for seq in seq_list {
+        assert_eq!(
+            world.phones[mina].archive_problems[&(chat, seq)],
+            Problem::Malformed
+        );
+        assert!(world.phones[mina].events.iter().any(|event| matches!(
+            event, Event::Message { message } if message.seq == seq && message.chat == chat
+                && message.problem == Some(Problem::Malformed) && message.script_capability.is_none()
+        )));
+    }
 }

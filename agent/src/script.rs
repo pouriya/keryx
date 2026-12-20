@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keryx_core::client::{
-    Attachment, AttachmentSource, Command, Event, FileSpec, PhotoInput, Pointer, Problem, Secret,
-    Shown, Thumbnail, fold_name,
+    Attachment, AttachmentSource, Command, Event, FileSpec, PhotoInput, Pointer, Problem,
+    ScriptRequest, Secret, Shown, Thumbnail, fold_name,
 };
 use keryx_core::graph::Graph;
 use keryx_core::protocol::{
@@ -371,6 +371,14 @@ const BUILTIN_LIST: &[Builtin] = &[
     write(
         "keryx.send_graph(chat, graph, caption=None, topic=None, thread=None, reply=None)",
         "{seq} or {queued}; graph is {kind, csv, title?}; xy also takes show, x_label? and y_label?",
+    ),
+    write(
+        "keryx.request_script_capabilities(chat)",
+        "{seq} or {queued}; ask before writing a client script. Each device replies in message.script_capability with its own function docs and approval states or says it cannot run scripts. Cache by chat and device, and refresh after settings or device changes",
+    ),
+    write(
+        "keryx.send_script(chat, source, title=None, preview=None, previous_request=None, reply=None)",
+        "{seq} or {queued}; title and preview are required. Send client Starlark in a direct chat. Use the device's discovered functions with a reason and read each (value, error) pair. Use print() to build the result text. Link a follow-up with previous_request after the earlier result arrives",
     ),
     write(
         "keryx.sticker(chat, sticker, topic=None, thread=None, reply=None)",
@@ -1122,6 +1130,8 @@ module!(
         send,
         send_files,
         send_graph,
+        request_script_capabilities,
+        send_script,
         sticker,
         react,
         unreact,
@@ -2024,6 +2034,31 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
                 thread: args.opt_u64("thread")?,
             };
             seq(context.write("keryx.send_graph", args, Some(chat), command, Vec::new())?)
+        }
+        "request_script_capabilities" => {
+            let chat = args.ulid("chat")?;
+            seq(context.write(
+                "keryx.request_script_capabilities",
+                args,
+                Some(chat),
+                Command::RequestScriptCapabilities { chat },
+                Vec::new(),
+            )?)
+        }
+        "send_script" => {
+            let chat = args.ulid("chat")?;
+            let command = Command::SendScriptRequest {
+                chat,
+                request: Box::new(ScriptRequest {
+                    api_version: 1,
+                    title: Secret(args.string("title")?),
+                    preview: Secret(args.string("preview")?),
+                    source: Secret(args.string("source")?),
+                    previous_request: args.opt_u64("previous_request")?,
+                }),
+                reply: args.opt_u64("reply")?.map(Pointer::Seq),
+            };
+            seq(context.write("keryx.send_script", args, Some(chat), command, Vec::new())?)
         }
         "sticker" => {
             let chat = args.ulid("chat")?;

@@ -106,11 +106,15 @@ unicode-script = { version = "0.5.9", default-features = false }
 # makes the values cross through serde-wasm-bindgen, so bytes arrive as a Uint8Array.
 tsify = { version = "0.5.8", default-features = false, features = ["js"], optional = true }
 
+# The optional client interpreter, pinned to the same Starlark release as keryx-agent.
+starlark = { version = "=0.14.2", optional = true }
+
 # The custom TypeScript for types with their own serde form: ULIDs, base64 and numbered kinds. Pinned
 # to the wasm-bindgen CLI on the author's machine, as in `web/wasm/`.
 wasm-bindgen = { version = "=0.2.129", optional = true }
 
 [features]
+script = ["dep:starlark"]
 # The browser's glue: TypeScript types for what crosses into JavaScript. Off for native builds and the
 # tests, so the server and the coverage see no change.
 wasm = ["dep:tsify", "dep:wasm-bindgen"]

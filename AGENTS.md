@@ -307,7 +307,7 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   is a recorded note, chosen by the author.** It is numbered 4, right after image, and every kind
   from video on moved up one, so the numbers are text 0, voice 1, reaction 2, image 3, music 4,
   video 5, doc 6, file 7, call 8, media_bundle 9, question 10, answer 11, sticker 12, suggestion 13 and
-  ack 14, activity 15 and graph 16.
+  ack 14, activity 15, graph 16, script_request 17, script_result 18 and script_capability 19.
 - **A reaction is content.** It does not affect the unread count, but it brings the chat up in
   the sorted list and shows as the preview, like "Sara reacted 👍", until the next message.
 - **After a call, clients show the recording if it exists, and either person can remove it.** How the
@@ -3000,6 +3000,60 @@ store their words. How `keryx-agent` itself works is in [agent/AGENTS.md](agent/
   <username> -- <words>`, `agent profile <username> [bio] [-- photo.jpg]` and `agent disable <username> --
   <words>`, the words after `--` since renew, revoke and disable sign with them. Android's
   Agents page waits until the agent proves itself, and is drawn first when it comes.
+
+### Client Starlark scripts
+
+- **An agent can send a script in its direct chat with a person, chosen by the author.** Its
+  result is one ordinary incoming message of its own kind, so the existing agent wake rules and
+  observation loop see it as a new message. Run-level Deny sends a declined result. Stop reports
+  the actions already completed.
+  `script_request` (17) and `script_result` (18) are encrypted, immutable and deletable, each with
+  its own direct-chat send permission and a configurable 64 KiB sealed body limit. A request
+  carries the API version, title, preview, source, optional previous request sequence and the
+  ordinary optional reply. A result carries its request sequence, status, approved output and
+  action receipts.
+- **The agent can ask what a device supports, chosen by the author.**
+  `script_capability` (19) is one encrypted, immutable, deletable kind in an agent's direct chat
+  with a person. It has its own send permission and a configurable 64 KiB sealed body limit.
+  Every current device answers once per request, including after reconnect. A device without
+  the runner or with it turned off answers `unsupported`. A supported device reports each
+  function's usage docs and its effective state for this agent and the current chat mode:
+  allowed, asks, denied or unavailable. The reply never includes chat data or OS permission
+  details. It enters the agent's ordinary observation loop as a message from that device.
+  The encrypted request has `api_version`. Its response has `api_version`, the `request`
+  sequence, `status` and `function_list` with a name, signature, docs and state per function.
+  The signed message envelope identifies the replying device.
+- **The mode belongs to the direct chat on this device.** Restricted is the default. Anyone
+  can choose Restricted or Read-only. Only the agent's owner can choose Auto. The Android mode
+  control is beside the composer controls. The request has a preview, Run and Deny, and opens a
+  syntax-highlighted read view in the chat's light or dark theme.
+- **The first request always needs Run.** A follow-up carries a separate encrypted pointer to
+  the earlier script request and may also carry an ordinary reply. It uses the device that
+  ran the earlier request. Only Auto starts a valid linked follow-up without another Run tap.
+  A link to a request with no result is treated as independent.
+- **A server claim chooses exactly one device.** On the existing `keryx.v1` WebSocket, the
+  recipient sends `script_claim {ref, chat, seq, action}` with `run` or `deny`. The server
+  checks the still-available encrypted agent request and the authenticated recipient device,
+  then inserts one claim for `(chat, seq)` and returns the winning row from the same SQLite
+  transaction. The row contains the recipient account, winning device, action and server
+  timestamp. The `script_claim_state {ref?, chat, seq, claim}` reply gives that row after
+  commit. Other online devices of the recipient get the frame without `ref`. The
+  `script_claim_status {ref, chat, seq}` query returns the same state, with a null claim when
+  there is no winner. The claim outlives completion and restarts, until the request is removed.
+  Moving to another device takes a fresh request, so a partially run script cannot run twice.
+  The winning client saves the claim before acting.
+- **A pending action can wait across app restarts.** Run ordinary Starlark and save the outcomes
+  of completed operations so the client can reconstruct the script's state without repeating
+  completed work. The user can keep chatting and return to the original request card later.
+- **Each action shows the agent's reason and the app's account of what will happen.** Yes and No
+  decide the current action. Always and Never remember the decision for that operation and that
+  agent on this device. No returns a denial to the script so it can handle it. Auto still asks
+  about an undecided operation. The result uses the same mode and approval rules. Platform
+  permissions also apply. Read-only allows reads, chat and message navigation, and approved
+  results. Messages sent on the user's behalf by a script show an AI badge.
+- **The script can reach the signed-in account's operations through core.** Security screens
+  can be opened through user-facing actions, with passwords, recovery words, tokens and raw keys
+  kept inside Keryx. Platform-specific functions initially open chats and individual messages.
 
 ### MCP has four roles
 

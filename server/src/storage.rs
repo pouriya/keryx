@@ -8,8 +8,8 @@ use keryx_core::protocol::{
     ChatEvent, ChatFolders, ChatItem, ChatOptions, ChatProfileItem, ChatRole, ChatType,
     ContentKind, DeviceItem, DraftItem, FindableItem, FoundChat, InvitationItem, KeyPackageItem,
     Kind, KvChange, KvReply, MarkItem, MessageFrame, ProfileKeyItem, ProfileReply, RequestItem,
-    SessionItem, StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicWrite,
-    WrapEntry,
+    ScriptClaim, ScriptClaimAction, SessionItem, StickerItem, StickerPack, SyncPosition, TimesItem,
+    TopicItem, TopicWrite, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 
@@ -240,6 +240,12 @@ pub struct ChatAccess {
 pub struct TimesShown {
     pub received: bool,
     pub seen: bool,
+}
+
+/// One eligible request's state. Only a new claim is pushed to the other devices.
+pub struct ScriptClaimLookup {
+    pub claim: Option<ScriptClaim>,
+    pub inserted: bool,
 }
 
 /// A stored message, when deciding about an edit or delete pointing at it, or a thread under it.
@@ -1098,6 +1104,15 @@ pub trait Storage: Send + Sync + 'static {
         chat: Ulid,
         seq: u64,
     ) -> impl Future<Output = Result<Option<MessageBrief>>> + Send;
+    /// Reads an eligible request's claim, or atomically chooses the winning device and decision.
+    fn script_claim(
+        &self,
+        chat: Ulid,
+        seq: u64,
+        session: Session,
+        action: Option<ScriptClaimAction>,
+        now: i64,
+    ) -> impl Future<Output = Result<Option<ScriptClaimLookup>>> + Send;
     /// The next sequence id and everything that comes with this kind, in one transaction: a delete
     /// wipes its target and the target's edits and walks the preview back, and a commit stores its
     /// wraps and welcomes and moves the epoch on.

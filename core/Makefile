@@ -13,7 +13,7 @@ version:
 
 
 clippy:
-	cargo clippy --all-targets --no-deps -- -D warnings
+	cargo clippy --features script --all-targets --no-deps -- -D warnings
 
 
 check-style:
@@ -28,7 +28,7 @@ lint: clippy check-style
 
 
 test:
-	cargo test --target ${TARGET}
+	cargo test --features script --target ${TARGET}
 
 
 # The browser build, with the `wasm` feature the web client uses. Compiling is the check: it is what
@@ -46,7 +46,7 @@ wasm:
 # measured, so the table lists what the tool reports and nothing else.
 coverage:
 	@ cargo llvm-cov clean --workspace
-	@ cargo llvm-cov --summary-only --target ${TARGET} > target-coverage.txt || { cat target-coverage.txt; rm -f target-coverage.txt; exit 1; }
+	@ cargo llvm-cov --features script --summary-only --target ${TARGET} > target-coverage.txt || { cat target-coverage.txt; rm -f target-coverage.txt; exit 1; }
 	@ awk 'BEGIN { print "<!-- coverage:start -->"; print "| File | Lines | Covered | Coverage |"; print "|------|------:|--------:|---------:|" } \
 		/^[a-z_\/]+\.rs / { lines=$$8; covered=$$8-$$9; name=$$1; sub(/^src\//, "", name); percent=(lines ? covered*100/lines : 100); printf "| `src/%s` | %d | %d | %.2f%% |\n", name, lines, covered, percent } \
 		/^TOTAL / { lines=$$8; covered=$$8-$$9; percent=(lines ? covered*100/lines : 100); total=sprintf("| **Total** | **%d** | **%d** | **%.2f%%** |", lines, covered, percent) } \

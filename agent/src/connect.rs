@@ -399,6 +399,9 @@ pub fn content_kind_name(kind: ContentKind) -> &'static str {
         ContentKind::Ack => "ack",
         ContentKind::Activity => "activity",
         ContentKind::Graph => "graph",
+        ContentKind::ScriptRequest => "script_request",
+        ContentKind::ScriptResult => "script_result",
+        ContentKind::ScriptCapability => "script_capability",
     }
 }
 
@@ -484,6 +487,16 @@ pub fn message_value(view: &View, shown: &Shown) -> Value {
         }
         if let Some(ack) = &shown.ack {
             object.insert("ack".to_string(), json!(ack));
+        }
+        if let Some(result) = &shown.script_result {
+            object.insert("script_result".to_string(), json!(result));
+        }
+        if shown.ai_generated {
+            object.insert("ai_generated".to_string(), json!(true));
+        }
+        if let Some(capability) = &shown.script_capability {
+            object.insert("script_capability".to_string(), json!(capability));
+            object.insert("device".to_string(), json!(shown.device));
         }
         if let Some(problem) = shown.problem {
             let code = match problem {

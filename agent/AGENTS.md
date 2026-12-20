@@ -551,6 +551,18 @@ use the same red Busy presence.
   at most 64 KiB, cut with a note past that; 50 tool calls per wake; a wake rule's script 1 s; an HTTP
   call 30 s and 10 MiB per answer.
 
+**Client scripts, chosen by the author.** `keryx.send_script` sends a request through the durable
+outbox in a direct chat. The title and preview are required. `previous_request` links to the
+earlier script request after its result arrives. An ordinary reply can accompany that link.
+`script_result` arrives as an ordinary message containing `message.script_result` and uses the
+existing wake rules.
+
+Before writing a client script, the LLM can use `keryx.request_script_capabilities(chat)` to
+send one discovery request to the person's devices. Their capability responses use the ordinary
+message wake rules. The LLM can remember the results by chat and device and refresh them when
+device capabilities or approvals change. The reply is in `message.script_capability` and
+`message.device` identifies where it came from.
+
 ### The built-ins, approved by the author
 
 Module functions return `value, err`. Keryx writes also take `timeout="10s", enqueue=True`. A write

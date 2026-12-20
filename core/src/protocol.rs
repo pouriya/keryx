@@ -115,6 +115,9 @@ numbered!(
         Ack = 14,
         Activity = 15,
         Graph = 16,
+        ScriptRequest = 17,
+        ScriptResult = 18,
+        ScriptCapability = 19,
     }
 );
 
@@ -315,12 +318,43 @@ pub enum ChatRole {
     Member,
 }
 
+/// The recipient's choice when claiming a script request.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptClaimAction {
+    Run,
+    Deny,
+}
+
+/// The permanent decision on a script request, visible to the recipient's devices.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptClaim {
+    pub device: Ulid,
+    pub action: ScriptClaimAction,
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     Send(Box<SendFrame>),
     WelcomeReceived {
         welcome: Ulid,
+    },
+    ScriptClaim {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        seq: u64,
+        action: ScriptClaimAction,
+    },
+    ScriptClaimStatus {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        seq: u64,
     },
     Seen {
         #[serde(rename = "ref")]
@@ -2121,6 +2155,14 @@ pub enum ServerFrame {
         account_list: Option<Vec<Ulid>>,
     },
     Message(Box<MessageFrame>),
+    /// Answers a claim or status request, or updates the recipient's other online devices.
+    ScriptClaimState {
+        #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+        reference: Option<Ulid>,
+        chat: Ulid,
+        seq: u64,
+        claim: Option<ScriptClaim>,
+    },
     /// A `times` request's answer: who got and saw the message, and when, one page of them.
     Times {
         #[serde(rename = "ref")]
@@ -2315,7 +2357,7 @@ impl ServerFrame {
             | Self::TopicId { reference, .. }
             | Self::Members { reference, .. }
             | Self::PresenceOf { reference, .. } => Some(*reference),
-            Self::Kv { reference, .. } => *reference,
+            Self::Kv { reference, .. } | Self::ScriptClaimState { reference, .. } => *reference,
             _ => None,
         }
     }

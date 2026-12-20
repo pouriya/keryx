@@ -6,7 +6,9 @@ pub mod common;
 use std::fs;
 use std::time::Duration;
 
-use common::{FakeHttp, World, request_text, scripted, step_of, system_of, tool_output, wake_on};
+use common::{
+    FakeHttp, World, events_of, request_text, scripted, step_of, system_of, tool_output, wake_on,
+};
 use keryx_agent::store::{OutgoingRow, OutgoingState, Store};
 use keryx_core::client::Command;
 use keryx_core::protocol::TopicName;
@@ -29,6 +31,48 @@ fn ids(page: &Value, name: &str) -> Vec<String> {
         list.push(item["id"].as_str().unwrap_or_default().to_string());
     }
     list
+}
+
+#[test]
+fn the_agent_can_send_a_client_script_with_its_existing_tool() {
+    let mut world = World::start(
+        scripted(some(&[r#"
+show(keryx.send_script("$CHAT", "print(1)", title="Show a number", preview="Print one", reply=2))
+show(keryx.send_script("$CHAT", "print(1)"))
+show(keryx.request_script_capabilities("$CHAT"))
+"#])),
+        "",
+        "",
+    );
+    let steps = world.steps("request a script", 1);
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+    let seq = steps[0].value(0)["seq"].as_u64().unwrap();
+    assert_eq!(steps[0].code(1), "bad_argument");
+    assert_eq!(steps[0].actions_of("keryx.send_script")[0]["seq"], seq);
+    let line = world
+        .owner
+        .pump_until(&format!("msg {} {seq} ", world.chat));
+    assert!(line.contains("kind=Some(ScriptRequest)") && line.contains("reply=Some(2)"));
+    let seq = steps[0].value(2)["seq"].as_u64().unwrap();
+    assert_eq!(
+        steps[0].actions_of("keryx.request_script_capabilities")[0]["seq"],
+        seq
+    );
+    let line = world
+        .owner
+        .pump_until(&format!("msg {} {seq} ", world.chat));
+    assert!(line.contains("kind=Some(ScriptCapability)"));
+    let requests = world.llm.wait_for(3);
+    let events = events_of(&requests[2]).unwrap();
+    let event = &events["group_list"][0]["event_list"][0];
+    assert_eq!(event["event"], "message");
+    assert_eq!(event["message"]["kind"], "script_capability");
+    assert_eq!(event["message"]["script_capability"]["request"], seq);
+    assert_eq!(
+        event["message"]["script_capability"]["status"],
+        "unsupported"
+    );
+    assert!(event["message"]["device"].as_str().is_some());
 }
 
 #[test]

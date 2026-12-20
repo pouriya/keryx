@@ -7,6 +7,8 @@ pub mod graph;
 pub mod mls;
 pub mod protocol;
 pub mod queue;
+#[cfg(feature = "script")]
+pub mod script;
 pub mod seed;
 pub mod ulid;
 pub mod wrap;

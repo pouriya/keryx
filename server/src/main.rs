@@ -178,6 +178,9 @@ fn read_configuration(path: &Path) -> anyhow::Result<Settings> {
         .optional("ack", ByteSize::new())
         .optional("activity", ByteSize::new())
         .optional("graph", ByteSize::new())
+        .optional("script_request", ByteSize::new())
+        .optional("script_result", ByteSize::new())
+        .optional("script_capability", ByteSize::new())
         .optional("draft", ByteSize::new())
         .optional("folder_name", ByteSize::new())
         .optional("kv_value", ByteSize::new());

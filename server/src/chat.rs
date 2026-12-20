@@ -824,6 +824,8 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 ClientFrame::Presence { .. } | ClientFrame::WelcomeReceived { .. } => None,
                 ClientFrame::Sync { reference, .. }
                 | ClientFrame::MessageRange { reference, .. }
+                | ClientFrame::ScriptClaim { reference, .. }
+                | ClientFrame::ScriptClaimStatus { reference, .. }
                 | ClientFrame::Draft { reference, .. }
                 | ClientFrame::FolderId { reference }
                 | ClientFrame::ChatFolders { reference, .. }
@@ -1057,6 +1059,53 @@ async fn run_send(
                     }
                     None => check(app, &caller, Need::MemberWith(chat, name)).await?,
                 }
+                if matches!(
+                    content_kind,
+                    ContentKind::ScriptRequest
+                        | ContentKind::ScriptResult
+                        | ContentKind::ScriptCapability
+                ) {
+                    if access.chat_type != ChatType::Direct || !frame.encrypted {
+                        return Err(bad("A script message needs an encrypted direct chat"));
+                    }
+                    let peer = app
+                        .storage
+                        .member_accounts(chat)
+                        .await?
+                        .into_iter()
+                        .find(|account| *account != session.account);
+                    let Some(peer) = peer else {
+                        return Err(bad("A script message needs a recipient"));
+                    };
+                    let sender_is_agent = app
+                        .storage
+                        .account_by_id(session.account)
+                        .await?
+                        .is_some_and(|account| account.owner.is_some());
+                    let peer_is_agent = app
+                        .storage
+                        .account_by_id(peer)
+                        .await?
+                        .is_some_and(|account| account.owner.is_some());
+                    if sender_is_agent == peer_is_agent {
+                        return Err(refused(
+                            403,
+                            "no_permission",
+                            "A script message needs an agent and a person",
+                        ));
+                    }
+                    if matches!(
+                        content_kind,
+                        ContentKind::ScriptRequest | ContentKind::ScriptResult
+                    ) && sender_is_agent != (content_kind == ContentKind::ScriptRequest)
+                    {
+                        return Err(refused(
+                            403,
+                            "no_permission",
+                            "Script requests come from the agent and results from the recipient",
+                        ));
+                    }
+                }
                 body_limit = Some(app.settings.limits.body.of(content_kind));
                 // A channel's main list is a broadcast: subscribers react, answer and ack there,
                 // and write only in threads.
@@ -1150,6 +1199,18 @@ async fn run_send(
                 }
                 if content_kind == ContentKind::Graph {
                     return Err(refused(409, "cannot_edit", "A graph cannot be edited"));
+                }
+                if matches!(
+                    content_kind,
+                    ContentKind::ScriptRequest
+                        | ContentKind::ScriptResult
+                        | ContentKind::ScriptCapability
+                ) {
+                    return Err(refused(
+                        409,
+                        "cannot_edit",
+                        "A script message cannot be edited",
+                    ));
                 }
                 body_limit = Some(app.settings.limits.body.of(content_kind));
             } else {

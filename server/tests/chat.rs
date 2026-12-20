@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use common::{OPERATOR_TOKEN, Server};
 use keryx_core::client::{
-    Command, Draft, Event, FileSpec, Folder, Hit, PhotoInput, Pointer, Secret, Setting,
-    ShownChatProfile, ShownProfile, Thumbnail,
+    Command, Draft, Event, FileSpec, Folder, Hit, PhotoInput, Pointer, ScriptRequest, ScriptResult,
+    Secret, Setting, ShownChatProfile, ShownProfile, Thumbnail,
 };
 use keryx_core::file;
 use keryx_core::graph::Graph;
@@ -19,8 +19,8 @@ use keryx_core::protocol::{
     ChatFolders, ChatOptions, ChatRole, ChatType, ClientFrame, ContentKind, FolderItem,
     FolderSuggestion, GENERAL_TOPIC, Header, InvitationItem, InvitationShown, Kind, KvChange,
     KvItem, LineAction, MessageFrame, PresenceItem, PresenceState, ProfileKeyShare, ProfileLink,
-    Question, RequestItem, RequestState, SendFrame, ServerFrame, Suggestion, SyncPosition,
-    TimesItem, TopicName, TopicOptionsBody, TopicWrite, WelcomeItem, WrapItem,
+    Question, RequestItem, RequestState, ScriptClaimAction, SendFrame, ServerFrame, Suggestion,
+    SyncPosition, TimesItem, TopicName, TopicOptionsBody, TopicWrite, WelcomeItem, WrapItem,
 };
 use keryx_core::ulid::Ulid;
 use person::{
@@ -78,7 +78,9 @@ fn reference_of(frame: &ServerFrame) -> Option<Ulid> {
         | ServerFrame::MessageRange { reference, .. }
         | ServerFrame::FolderId { reference, .. }
         | ServerFrame::PresenceOf { reference, .. } => Some(*reference),
-        ServerFrame::Kv { reference, .. } => *reference,
+        ServerFrame::Kv { reference, .. } | ServerFrame::ScriptClaimState { reference, .. } => {
+            *reference
+        }
         _ => None,
     }
 }
@@ -9053,6 +9055,272 @@ fn a_new_agent_can_receive_direct_and_group_messages_before_its_first_connection
     assert_eq!(status, 200);
     let after: Value = serde_json::from_slice(&body).unwrap();
     assert!(after["data"].get("bootstrap").is_none());
+}
+
+#[test]
+fn script_capability_requests_receive_an_encrypted_answer_from_each_device() {
+    use keryx_core::client::{ScriptCapability, ScriptCapabilityStatus};
+
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara", SARA_WORDS);
+    let mut second = second_device(&server, "sara", SARA_WORDS);
+    second.wait(&server, |event| matches!(event, Event::Online));
+    let (_, token, words) = make_agent(&mut owner, &server, "script_agent", &["direct.create"]);
+    let mut agent = run_agent(&server, &token, &words);
+    let chat = agent_chat(&mut agent, &mut owner, &server);
+    ready_in(&mut second, &server, chat);
+    let expected_devices = [
+        owner.client.device().unwrap().record().device,
+        second.client.device().unwrap().record().device,
+    ];
+
+    agent.command(&server, Command::RequestScriptCapabilities { chat });
+    let Event::Message { message } = owner.wait(&server, |event| {
+        matches!(event, Event::Message { message } if matches!(
+            message.script_capability.as_deref(), Some(ScriptCapability::Request { .. })
+        ))
+    }) else {
+        unreachable!()
+    };
+    assert!(message.encrypted);
+    let request = message.seq;
+    second.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.seq == request),
+    );
+
+    let mut replied = Vec::new();
+    for _ in expected_devices {
+        let Event::Message { message } = agent.wait(&server, |event| {
+            matches!(event, Event::Message { message } if matches!(
+                message.script_capability.as_deref(), Some(ScriptCapability::Response { .. })
+            ))
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(message.account, Some(owner.id()));
+        assert!(message.encrypted);
+        assert_eq!(
+            message.script_capability.as_deref(),
+            Some(&ScriptCapability::Response {
+                api_version: 1,
+                request,
+                status: ScriptCapabilityStatus::Unsupported,
+                function_list: Vec::new(),
+            })
+        );
+        let device = message.device.unwrap();
+        assert!(expected_devices.contains(&device));
+        assert!(!replied.contains(&device));
+        replied.push(device);
+    }
+
+    agent.command(
+        &server,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(request),
+            text: Secret("changed".to_string()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+    );
+    agent.wait(
+        &server,
+        |event| matches!(event, Event::Failed { code, .. } if code == "cannot_edit"),
+    );
+}
+
+#[test]
+fn script_claims_bind_one_device_and_results_arrive_as_messages() {
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara", SARA_WORDS);
+    let mut second = second_device(&server, "sara", SARA_WORDS);
+    second.wait(&server, |event| matches!(event, Event::Online));
+    let (_, token, words) = make_agent(&mut owner, &server, "script_agent", &["direct.create"]);
+    let mut agent = run_agent(&server, &token, &words);
+    let chat = agent_chat(&mut agent, &mut owner, &server);
+    let ordinary_reply = say_to(&server, &mut owner, &mut agent, chat, "Find the invoice");
+
+    let send_script = |agent: &mut App, previous_request| {
+        let request = ScriptRequest {
+            api_version: 1,
+            title: Secret("Find the invoice".to_string()),
+            preview: Secret("Search this chat".to_string()),
+            source: Secret("print(1)".to_string()),
+            previous_request,
+        };
+        agent.command(
+            &server,
+            Command::SendScriptRequest {
+                chat,
+                request: Box::new(request.clone()),
+                reply: Some(Pointer::Seq(ordinary_reply)),
+            },
+        );
+        request
+    };
+
+    let original = send_script(&mut agent, None);
+    let Event::Message { message } = owner.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.script_request.is_some()),
+    ) else {
+        unreachable!();
+    };
+    let seq = message.seq;
+    assert_eq!(message.reply, Some(ordinary_reply));
+    assert_eq!(message.script_request.as_deref(), Some(&original));
+    assert!(message.encrypted);
+
+    owner.command(&server, Command::ScriptClaimStatus { chat, seq });
+    owner.wait(&server, |event| {
+        matches!(event, Event::ScriptClaimState { seq: asked, claim: None, .. } if *asked == seq)
+    });
+    owner.command(
+        &server,
+        Command::ScriptClaim {
+            chat,
+            seq,
+            action: ScriptClaimAction::Run,
+        },
+    );
+    owner.wait(&server, |event| {
+        matches!(event, Event::ScriptClaimState { seq: asked, claim: Some(_), .. } if *asked == seq)
+    });
+    let outcome = ScriptResult {
+        request: seq,
+        status: "done".to_string(),
+        output: Some(json!({"count": 1})),
+        action_list: vec![],
+    };
+    owner.command(
+        &server,
+        Command::SendScriptResult {
+            chat,
+            result: Box::new(outcome.clone()),
+        },
+    );
+    let Event::Message { message } = agent.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.script_result.is_some()),
+    ) else {
+        unreachable!();
+    };
+    assert_eq!(message.script_result.as_deref(), Some(&outcome));
+    assert!(message.encrypted);
+    assert_eq!(message.account, Some(owner.id()));
+
+    let follow_up = send_script(&mut agent, Some(seq));
+    let Event::Message { message } = owner.wait(&server, |event| {
+        matches!(event, Event::Message { message } if message.script_request.as_deref() == Some(&follow_up))
+    }) else {
+        unreachable!();
+    };
+    assert_eq!(message.reply, Some(ordinary_reply));
+    let seq = message.seq;
+    agent.command(
+        &server,
+        Command::Edit {
+            chat,
+            target: Pointer::Seq(seq),
+            text: Secret("Changed".to_string()),
+            files: Vec::new(),
+            remove: Vec::new(),
+        },
+    );
+    agent.wait(
+        &server,
+        |event| matches!(event, Event::Failed { code, .. } if code == "cannot_edit"),
+    );
+    agent.command(&server, Command::ScriptClaimStatus { chat, seq });
+    refused_with(&mut agent, &server, "script_unavailable");
+
+    let first_token = owner.token.as_deref().unwrap();
+    let second_token = second.token.as_deref().unwrap();
+    let mut first_socket = connect(&server, first_token);
+    let mut second_socket = connect(&server, second_token);
+    let first_reference = Ulid::new().unwrap();
+    let second_reference = Ulid::new().unwrap();
+    first_socket.send(&ClientFrame::ScriptClaim {
+        reference: first_reference,
+        chat,
+        seq,
+        action: ScriptClaimAction::Run,
+    });
+    second_socket.send(&ClientFrame::ScriptClaim {
+        reference: second_reference,
+        chat,
+        seq,
+        action: ScriptClaimAction::Deny,
+    });
+    let ServerFrame::ScriptClaimState {
+        claim: Some(winner),
+        ..
+    } = first_socket.answer(first_reference)
+    else {
+        panic!("no claim");
+    };
+    assert!(matches!(
+        second_socket.answer(second_reference),
+        ServerFrame::ScriptClaimState { claim: Some(claim), .. } if claim == winner
+    ));
+    let first_device = owner.client.device().unwrap().record().device;
+    let second_device = second.client.device().unwrap().record().device;
+    let other_socket = match winner.action {
+        ScriptClaimAction::Run => {
+            assert_eq!(winner.device, first_device);
+            &mut second_socket
+        }
+        ScriptClaimAction::Deny => {
+            assert_eq!(winner.device, second_device);
+            &mut first_socket
+        }
+    };
+    other_socket.next_where(|frame| {
+        matches!(frame, ServerFrame::ScriptClaimState {
+        reference: None, seq: pushed, claim: Some(claim), ..
+    } if *pushed == seq && *claim == winner)
+    });
+
+    let token = if winner.device == first_device {
+        first_token
+    } else {
+        second_token
+    };
+    let mut reconnected = connect(&server, token);
+    let reference = Ulid::new().unwrap();
+    assert!(matches!(
+        reconnected.request(&ClientFrame::ScriptClaim {
+            reference, chat, seq, action: winner.action,
+        }, reference),
+        ServerFrame::ScriptClaimState { claim: Some(claim), .. } if claim == winner
+    ));
+
+    agent.command(
+        &server,
+        Command::Delete {
+            chat,
+            target: Pointer::Seq(seq),
+            remove: Vec::new(),
+        },
+    );
+    agent.wait(
+        &server,
+        |event| matches!(event, Event::Sent { seq: deleted, .. } if *deleted > seq),
+    );
+    let reference = Ulid::new().unwrap();
+    assert_refused(
+        reconnected.request(
+            &ClientFrame::ScriptClaimStatus {
+                reference,
+                chat,
+                seq,
+            },
+            reference,
+        ),
+        "script_unavailable",
+    );
 }
 
 #[test]

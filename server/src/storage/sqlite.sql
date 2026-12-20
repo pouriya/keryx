@@ -673,8 +673,8 @@ CREATE TABLE message (
     -- one of the server's stickers inside its encryption), 13 suggestion (what to do with its chat,
     -- such as its folder), 14 ack (one account's accepting or declining one; moves neither
     -- `last_at` nor the preview), 15 activity (one step an agent says it is taking), 16 graph
-    -- (a chart with inline CSV).
-    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 16),
+    -- (a chart with inline CSV), 17 script request, 18 script result and 19 script capability.
+    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 19),
     -- [Unencrypted messages] the flag that tells a client how to read the body.
     encrypted          INTEGER CHECK (encrypted IN (0, 1)),
     -- [Restore, Commit order] the key this was encrypted under, and for a commit, the step it
@@ -742,6 +742,32 @@ CREATE INDEX message_thread ON message (conversation_id, thread_seq) WHERE threa
 CREATE INDEX message_sync ON message (conversation_id, server_saved_at);
 -- [Retention] the sweep.
 CREATE INDEX message_expiry ON message (expires_at) WHERE expires_at IS NOT NULL;
+
+-- [Client scripts] one winning Run or Deny decision for each stored request, across all devices.
+CREATE TABLE script_claim (
+    -- [Client scripts] the original request's chat.
+    conversation_id    BLOB NOT NULL,
+    -- [Client scripts] the original request's message sequence.
+    seq                INTEGER NOT NULL,
+    -- [Client scripts] only this account's devices can read the decision.
+    account_id         BLOB NOT NULL REFERENCES account (id),
+    -- [Client scripts] the authenticated device that can carry out the decision.
+    device_id          BLOB NOT NULL REFERENCES device (id),
+    -- [Client scripts] whether this device declined or started the request.
+    denied             INTEGER NOT NULL CHECK (denied IN (0, 1)),
+    -- [Client scripts] when the server saved the decision.
+    claimed_at         INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, seq),
+    FOREIGN KEY (conversation_id, seq) REFERENCES message (conversation_id, seq) ON DELETE CASCADE
+) WITHOUT ROWID, STRICT;
+
+-- [Client scripts] removing a request leaves a hidden sequence placeholder, so the foreign
+-- key alone would keep its claim. A removed request can never be claimed again.
+CREATE TRIGGER script_claim_removed AFTER UPDATE OF content_kind ON message
+WHEN OLD.content_kind = 17 AND NEW.content_kind IS NULL
+BEGIN
+    DELETE FROM script_claim WHERE conversation_id = OLD.conversation_id AND seq = OLD.seq;
+END;
 
 -- [Calls, Sync] everything about a call, many rows per call and never chat rows: joins, leaves and
 -- the end written by the server, and declines and text from clients. The call's message holds nothing

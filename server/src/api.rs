@@ -49,10 +49,10 @@ use keryx_core::protocol::{
     KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply, MemberItem, MemberListReply,
     NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem, PresenceListReply, ProfileReply,
     PutProfileBody, ReducedDeviceItem, ReducedDeviceListReply, RegisterBody, RegisterDeviceBody,
-    RequestBody, RequestItem, RequestListReply, RequestState, ResetBody, RoleBody, SelfChatReply,
-    ServerFrame, SessionListReply, SetupBody, SetupReply, SignedBody, StickerItem,
-    StickerListReply, StickerReply, TimesReply, TopicItem, TopicOptionsBody, TopicReply,
-    TopicsBody, UpdateAgentBody, VersionReply, WrapListReply,
+    RequestBody, RequestItem, RequestListReply, RequestState, ResetBody, RoleBody,
+    ScriptClaimAction, SelfChatReply, ServerFrame, SessionListReply, SetupBody, SetupReply,
+    SignedBody, StickerItem, StickerListReply, StickerReply, TimesReply, TopicItem,
+    TopicOptionsBody, TopicReply, TopicsBody, UpdateAgentBody, VersionReply, WrapListReply,
 };
 use keryx_core::ulid::Ulid;
 use serde::de::DeserializeOwned;
@@ -179,6 +179,11 @@ const CHAT_PERMISSION_LIST: &[&str] = &[
     VIEW_RECEIVED_OTHERS,
     VIEW_SEEN_OTHERS,
 ];
+const DIRECT_SCRIPT_PERMISSIONS: &[&str] = &[
+    "message.send.script_request",
+    "message.send.script_result",
+    "message.send.script_capability",
+];
 const VIEWS_OF_OTHERS: &[&str] = &[VIEW_RECEIVED_OTHERS, VIEW_SEEN_OTHERS];
 
 /// Groups' and channels' own names. Owners hold them all, and moderators all but these two.
@@ -250,6 +255,11 @@ pub fn permission_list() -> Vec<String> {
             }
         }
     }
+    list.extend(
+        DIRECT_SCRIPT_PERMISSIONS
+            .iter()
+            .map(|name| format!("direct.{name}")),
+    );
     list.push(format!("channel.{MESSAGE_POST}"));
     list
 }
@@ -283,6 +293,9 @@ pub fn send_permission(content_kind: ContentKind) -> &'static str {
         ContentKind::Ack => "message.send.ack",
         ContentKind::Activity => "message.send.activity",
         ContentKind::Graph => "message.send.graph",
+        ContentKind::ScriptRequest => "message.send.script_request",
+        ContentKind::ScriptResult => "message.send.script_result",
+        ContentKind::ScriptCapability => "message.send.script_capability",
     }
 }
 
@@ -541,6 +554,9 @@ pub struct BodyLimits {
     pub activity: u64,
     /// The sealed CSV, chart options and caption together.
     pub graph: u64,
+    pub script_request: u64,
+    pub script_result: u64,
+    pub script_capability: u64,
     /// An account's sealed draft in one chat, which is not a message.
     pub draft: u64,
     /// One sealed folder name.
@@ -569,6 +585,9 @@ impl Default for BodyLimits {
             ack: 1024,
             activity: 1024,
             graph: 64 * 1024,
+            script_request: 64 * 1024,
+            script_result: 64 * 1024,
+            script_capability: 64 * 1024,
             draft: 64 * 1024,
             folder_name: 256,
             kv_value: 4 * 1024,
@@ -596,6 +615,9 @@ impl BodyLimits {
             ContentKind::Ack => self.ack,
             ContentKind::Activity => self.activity,
             ContentKind::Graph => self.graph,
+            ContentKind::ScriptRequest => self.script_request,
+            ContentKind::ScriptResult => self.script_result,
+            ContentKind::ScriptCapability => self.script_capability,
         }
     }
 }
@@ -4797,6 +4819,48 @@ pub async fn run_kv_set(
     }
 }
 
+/// Chooses a recipient device once, or returns the current decision to that account's device.
+async fn run_script_claim(
+    app: &App,
+    caller: &Caller,
+    reference: Ulid,
+    chat: Ulid,
+    seq: u64,
+    action: Option<ScriptClaimAction>,
+) -> Result<ServerFrame, Refused> {
+    check(app, caller, Need::Device).await?;
+    let session = caller.session()?;
+    let state = app
+        .storage
+        .script_claim(chat, seq, session, action, Ulid::now())
+        .await?
+        .ok_or_else(|| {
+            refused(
+                404,
+                "script_unavailable",
+                "That script request is unavailable",
+            )
+        })?;
+    if state.inserted {
+        app.hub.deliver(
+            &[session.account],
+            session.device,
+            &ServerFrame::ScriptClaimState {
+                reference: None,
+                chat,
+                seq,
+                claim: state.claim,
+            },
+        );
+    }
+    Ok(ServerFrame::ScriptClaimState {
+        reference: Some(reference),
+        chat,
+        seq,
+        claim: state.claim,
+    })
+}
+
 /// What a device's frames do: reads answer here, and everything else goes through the chat's task.
 pub async fn run_frame(
     app: &Arc<App>,
@@ -4805,6 +4869,33 @@ pub async fn run_frame(
 ) -> Option<ServerFrame> {
     let caller = Caller::Session(session);
     let (chat, reference) = match &frame {
+        ClientFrame::ScriptClaim {
+            reference,
+            chat,
+            seq,
+            action,
+        } => {
+            let reference = *reference;
+            let result = operation!(
+                "ScriptClaim",
+                "script_claim",
+                run_script_claim(app, &caller, reference, *chat, *seq, Some(*action))
+            );
+            return Some(answer_of(reference, result));
+        }
+        ClientFrame::ScriptClaimStatus {
+            reference,
+            chat,
+            seq,
+        } => {
+            let reference = *reference;
+            let result = operation!(
+                "ScriptClaimStatus",
+                "script_claim_status",
+                run_script_claim(app, &caller, reference, *chat, *seq, None)
+            );
+            return Some(answer_of(reference, result));
+        }
         ClientFrame::Times {
             reference,
             chat,
@@ -7076,6 +7167,11 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
                     }
                 }
             }
+            permission_list.extend(
+                DIRECT_SCRIPT_PERMISSIONS
+                    .iter()
+                    .map(|name| format!("direct.{name}")),
+            );
             if name != "member" {
                 permission_list.push(format!("channel.{MESSAGE_POST}"));
             }

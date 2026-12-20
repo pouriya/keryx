@@ -1217,7 +1217,8 @@ fn a_long_wake_is_compacted_when_its_input_grows_too_large() {
                 _ => text("done"),
             }
         },
-        "compact = \"COMPACT TEST PROMPT\"\n[context]\nmax = \"24KiB\"\n",
+        // Leave room for the guide and first event so printed output triggers compaction.
+        "compact = \"COMPACT TEST PROMPT\"\n[context]\nmax = \"28KiB\"\n",
         "",
     );
     world.owner.send("say fill it");

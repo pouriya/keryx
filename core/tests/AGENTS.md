@@ -1,5 +1,13 @@
 # core/tests
 
+`script.rs` exercises the evaluator, operation policy, replay, approvals and script limits in
+integration tests, chosen by the author. `client.rs` drives discovery and run checkpoints
+through the archive, server claim and durable outbox.
+
+Core behavior uses distinct integration cases for successful flows, boundary inputs and refusals.
+Cover persistence, retries and concurrency when they affect the operation. Name each test for the
+behavior it verifies and assert what the client or its caller observes, chosen by the author.
+
 ## ⚠️⚠️⚠️ KEEP THE COVERAGE TABLE BELOW UPDATED ⚠️⚠️⚠️
 
 **EVERY CHANGE TO `core/src/` OR `core/tests/` ENDS WITH THE TABLE IN THIS FILE

@@ -22,6 +22,7 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::call::{BASE_LEN, CallIndex, CallKey, RecordingKey};
@@ -50,11 +51,11 @@ use crate::protocol::{
     LineBody, LoginBody, LoginReply, MarkItem, MemberItem, MemberListReply, MessageFrame,
     NamesBody, PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink,
     ProfilePhoto, ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody,
-    RegisterDeviceBody, RequestItem, RequestListReply, RequestState, SendFrame, ServerFrame,
-    SetupBody, SetupReply, SignedBody, SignedProfile, StickerListReply, StickerPack, Suggestion,
-    SyncPosition, TimesItem, TopicItem, TopicName, TopicOptionsBody, TopicProfileItem,
-    TopicProfilePlain, TopicsBody, UpdateAgentBody, VersionReply, WelcomeItem, WrapEntry, WrapItem,
-    WrapListReply, call_text_header,
+    RegisterDeviceBody, RequestItem, RequestListReply, RequestState, ScriptClaim,
+    ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile,
+    StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem, TopicItem, TopicName,
+    TopicOptionsBody, TopicProfileItem, TopicProfilePlain, TopicsBody, UpdateAgentBody,
+    VersionReply, WelcomeItem, WrapEntry, WrapItem, WrapListReply, call_text_header,
 };
 use crate::queue::{
     InboxPriority, InboxRecord, Level, OutboxPriority, OutboxRecord, Queue, Target,
@@ -97,6 +98,118 @@ const INVITE_NOTE_CHARS: usize = 500;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(pub String);
+
+/// An agent's script request after its message has been opened.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRequest {
+    pub api_version: u32,
+    pub title: Secret,
+    pub preview: Secret,
+    pub source: Secret,
+    /// The earlier request's sequence in the same direct chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_request: Option<u64>,
+}
+
+impl ScriptRequest {
+    fn valid(&self) -> bool {
+        self.api_version > 0
+            && !self.title.0.trim().is_empty()
+            && !self.source.0.trim().is_empty()
+            && self.previous_request != Some(0)
+    }
+}
+
+/// A script's single terminal observation, delivered as a normal message.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptResult {
+    pub request: u64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_list: Vec<serde_json::Value>,
+}
+
+/// The interpreter API described and requested by current devices.
+pub const SCRIPT_API_VERSION: u32 = 1;
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptCapabilityStatus {
+    Supported,
+    Unsupported,
+}
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptFunctionState {
+    Allowed,
+    Asks,
+    Denied,
+    Unavailable,
+}
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptFunction {
+    pub name: String,
+    pub signature: String,
+    pub docs: String,
+    pub state: ScriptFunctionState,
+}
+
+/// Discovery is one content kind. The sender device comes from the signed message.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ScriptCapability {
+    Request {
+        api_version: u32,
+    },
+    Response {
+        api_version: u32,
+        request: u64,
+        status: ScriptCapabilityStatus,
+        function_list: Vec<ScriptFunction>,
+    },
+}
+
+impl ScriptCapability {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Request { api_version } => *api_version > 0,
+            Self::Response {
+                api_version,
+                request,
+                status,
+                function_list,
+            } => {
+                *api_version > 0
+                    && *request > 0
+                    && (*status == ScriptCapabilityStatus::Supported || function_list.is_empty())
+                    && function_list.iter().all(|function| {
+                        !function.name.trim().is_empty()
+                            && !function.signature.trim().is_empty()
+                            && !function.docs.trim().is_empty()
+                    })
+            }
+        }
+    }
+}
+
+impl fmt::Debug for ScriptResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ScriptResult")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -457,6 +570,22 @@ pub enum Command {
         #[serde(default)]
         mentions: Vec<Ulid>,
     },
+    /// Text sent on this device by an approved client script.
+    SendScriptText {
+        chat: Ulid,
+        text: Secret,
+        #[serde(default)]
+        reply: Option<Pointer>,
+        /// A group's or channel's topic, none for General.
+        #[serde(default)]
+        topic: Option<Ulid>,
+        /// The main-list message whose thread this goes in.
+        #[serde(default)]
+        thread: Option<u64>,
+        /// The accounts the text mentions as `@username`, each a member, kept inside the encryption.
+        #[serde(default)]
+        mentions: Vec<Ulid>,
+    },
     /// One file, or several images and videos as a bundle, with an optional caption. Each goes up
     /// first, and the message joins the queue once all are up.
     SendFiles {
@@ -714,6 +843,35 @@ pub enum Command {
         thread: Option<u64>,
     },
     /// A chart with inline CSV and an optional caption, sealed together.
+    SendScriptRequest {
+        chat: Ulid,
+        request: Box<ScriptRequest>,
+        #[serde(default)]
+        reply: Option<Pointer>,
+    },
+    SendScriptResult {
+        chat: Ulid,
+        result: Box<ScriptResult>,
+    },
+    RequestScriptCapabilities {
+        chat: Ulid,
+    },
+    /// Core queues this after verifying the discovery request.
+    ReplyScriptCapabilities {
+        chat: Ulid,
+        agent: Ulid,
+        request: u64,
+        api_version: u32,
+    },
+    ScriptClaim {
+        chat: Ulid,
+        seq: u64,
+        action: ScriptClaimAction,
+    },
+    ScriptClaimStatus {
+        chat: Ulid,
+        seq: u64,
+    },
     SendGraph {
         chat: Ulid,
         graph: Graph,
@@ -1273,6 +1431,19 @@ pub enum Input {
     Command {
         command: Command,
     },
+    /// The trusted host supplies this agent's device-local policy. None disables discovery support.
+    #[cfg(feature = "script")]
+    SetScriptPolicy {
+        agent: Ulid,
+        policy: Option<Box<crate::script::Policy>>,
+    },
+    /// The script worker's proposed checkpoint. Core acknowledges it after saving.
+    #[cfg(feature = "script")]
+    SaveScriptRun {
+        journal: Secret,
+    },
+    #[cfg(feature = "script")]
+    ReadScriptRuns,
     /// Submit a durable action using a client-generated id.
     Submit {
         id: Ulid,
@@ -1665,6 +1836,9 @@ pub struct Shown {
     pub device: Option<Ulid>,
     pub content_kind: Option<ContentKind>,
     pub encrypted: bool,
+    /// Set inside the encrypted body by core for a text sent by a script.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai_generated: bool,
     pub sent_at: i64,
     pub saved_at: i64,
     /// `None` when this device holds no key for it: its key's wrap is missing, or, once groups
@@ -1705,6 +1879,12 @@ pub struct Shown {
     /// The graph's validated CSV and chart options. Its caption is `text`.
     #[serde(default)]
     pub graph: Option<Box<Graph>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_request: Option<Box<ScriptRequest>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_result: Option<Box<ScriptResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_capability: Option<Box<ScriptCapability>>,
     /// A suggestion message's action, once it holds together, or `Unknown` from a newer keryx. Its
     /// text is `text`.
     #[serde(default)]
@@ -1775,6 +1955,23 @@ pub enum PreviewContent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    #[cfg(feature = "script")]
+    ScriptRunSaved {
+        chat: Ulid,
+        request: u64,
+        revision: u64,
+    },
+    #[cfg(feature = "script")]
+    ScriptRuns {
+        policy_list: HashMap<Ulid, crate::script::Policy>,
+        completion_list: Vec<crate::script::Completion>,
+        journal_list: Vec<Secret>,
+    },
+    ScriptClaimState {
+        chat: Ulid,
+        seq: u64,
+        claim: Option<ScriptClaim>,
+    },
     /// The offline chat list and its archive previews, published together on reopen.
     ChatPreviews {
         chat_list: Vec<ChatItem>,
@@ -2919,6 +3116,10 @@ enum Which {
 /// What a frame's `ref` waits for.
 #[derive(Clone, Serialize, Deserialize)]
 enum Waiting {
+    ScriptClaim {
+        chat: Ulid,
+        seq: u64,
+    },
     Content {
         chat: Ulid,
         local: u64,
@@ -3179,9 +3380,11 @@ fn same_intent(first: &OutboxIntent, second: &OutboxIntent) -> bool {
 fn message_intent(command: &Command) -> Option<(Ulid, Option<Pointer>)> {
     match command {
         Command::SendText { chat, reply, .. }
+        | Command::SendScriptText { chat, reply, .. }
         | Command::SendAttachments { chat, reply, .. }
         | Command::SendSticker { chat, reply, .. }
         | Command::SendGraph { chat, reply, .. }
+        | Command::SendScriptRequest { chat, reply, .. }
         | Command::SendQuestion { chat, reply, .. }
         | Command::SendSuggestion { chat, reply, .. } => Some((*chat, *reply)),
         Command::Edit { chat, target, .. }
@@ -3192,6 +3395,9 @@ fn message_intent(command: &Command) -> Option<(Ulid, Option<Pointer>)> {
         } => Some((*chat, Some(*target))),
         Command::SendAnswer { chat, .. }
         | Command::SendActivity { chat, .. }
+        | Command::SendScriptResult { chat, .. }
+        | Command::RequestScriptCapabilities { chat }
+        | Command::ReplyScriptCapabilities { chat, .. }
         | Command::DeclineSuggestion { chat, .. } => Some((*chat, None)),
         _ => None,
     }
@@ -3562,6 +3768,10 @@ enum Saving {
         outbox: Vec<OutboxSaved>,
         downloads: Vec<Event>,
         removed_downloads: Vec<Ulid>,
+        #[cfg(feature = "script")]
+        script_revisions: Vec<(Ulid, u64, u64)>,
+        #[cfg(feature = "script")]
+        script_cleanup_pending: bool,
     },
     Commit {
         chat: Ulid,
@@ -3670,6 +3880,19 @@ struct Shelf {
     reopen_rows: HashMap<Ulid, HashSet<u64>>,
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     file_cleanup: HashSet<Ulid>,
+    #[cfg(feature = "script")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    script_policies: HashMap<Ulid, crate::script::Policy>,
+    #[cfg(feature = "script")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    script_runs: Vec<crate::script::Journal>,
+    #[cfg(feature = "script")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    script_completions: Vec<crate::script::Completion>,
+    /// The other snapshot slot can still contain the journal until the next save.
+    #[cfg(feature = "script")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    script_cleanup_pending: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3866,6 +4089,16 @@ pub struct Client {
     chats: HashMap<Ulid, ChatState>,
     accounts: HashMap<Ulid, AccountInfo>,
     asked_accounts: HashSet<Ulid>,
+    #[cfg(feature = "script")]
+    script_policies: HashMap<(Ulid, Ulid), crate::script::Policy>,
+    #[cfg(feature = "script")]
+    script_claims: HashSet<(Ulid, u64)>,
+    #[cfg(feature = "script")]
+    script_runs: BTreeMap<(Ulid, u64), (crate::script::Journal, u64)>,
+    #[cfg(feature = "script")]
+    script_completions: BTreeMap<(Ulid, u64), crate::script::Completion>,
+    #[cfg(feature = "script")]
+    script_cleanup_pending: bool,
     /// Invitations waiting for their account's keys, which their name is sealed to.
     inviting: Vec<(Ulid, Ulid)>,
     /// The note an add's invitations carry, by chat and account, until each is sealed.
@@ -4269,6 +4502,10 @@ struct Opened {
     question: Option<Question>,
     answer: Option<Answer>,
     graph: Option<Box<Graph>>,
+    script_request: Option<Box<ScriptRequest>>,
+    script_result: Option<Box<ScriptResult>>,
+    script_capability: Option<Box<ScriptCapability>>,
+    ai_generated: bool,
     suggestion: Option<Suggestion>,
     ack: Option<Ack>,
     mentions: Vec<Ulid>,
@@ -4317,6 +4554,8 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
         mentions: Vec<Ulid>,
         #[serde(default)]
         graph: Option<serde_json::Value>,
+        #[serde(default)]
+        ai_generated: bool,
     }
     match serde_json::from_slice::<Plain>(plaintext) {
         Ok(plain) => {
@@ -4358,8 +4597,35 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                     .map(Box::new),
                 _ => None,
             };
+            let script_request = if content_kind == Some(ContentKind::ScriptRequest) {
+                serde_json::from_slice::<Box<ScriptRequest>>(plaintext)
+                    .ok()
+                    .filter(|request| request.valid())
+            } else {
+                None
+            };
+            let script_result = if content_kind == Some(ContentKind::ScriptResult) {
+                serde_json::from_slice::<Box<ScriptResult>>(plaintext)
+                    .ok()
+                    .filter(|result| result.request > 0 && !result.status.trim().is_empty())
+            } else {
+                None
+            };
+            let script_capability = if content_kind == Some(ContentKind::ScriptCapability) {
+                serde_json::from_slice::<Box<ScriptCapability>>(plaintext)
+                    .ok()
+                    .filter(|capability| capability.valid())
+            } else {
+                None
+            };
             let problem = if content_kind == Some(ContentKind::Graph) && graph.is_none() {
                 Some(Problem::BadGraph)
+            } else if (content_kind == Some(ContentKind::ScriptRequest) && script_request.is_none())
+                || (content_kind == Some(ContentKind::ScriptResult) && script_result.is_none())
+                || (content_kind == Some(ContentKind::ScriptCapability)
+                    && script_capability.is_none())
+            {
+                Some(Problem::Malformed)
             } else {
                 None
             };
@@ -4381,6 +4647,10 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                 question,
                 answer,
                 graph,
+                script_request,
+                script_result,
+                script_capability,
+                ai_generated: content_kind == Some(ContentKind::Text) && plain.ai_generated,
                 suggestion: match content_kind {
                     Some(ContentKind::Suggestion) => Suggestion::from_plaintext(plaintext),
                     _ => None,
@@ -4445,6 +4715,10 @@ fn shown(
         question,
         answer,
         graph,
+        script_request,
+        script_result,
+        script_capability,
+        ai_generated,
         suggestion,
         ack,
         mentions,
@@ -4458,6 +4732,7 @@ fn shown(
         device: message.device,
         content_kind: message.content_kind,
         encrypted: message.encrypted == Some(true),
+        ai_generated: ai_generated && message.encrypted == Some(true),
         sent_at: message.client_sent_at.unwrap_or(0),
         saved_at: message.server_saved_at.unwrap_or(0),
         text,
@@ -4472,6 +4747,9 @@ fn shown(
         question,
         answer,
         graph,
+        script_request,
+        script_result,
+        script_capability,
         suggestion: suggestion.map(Box::new),
         ack: ack.map(Box::new),
         topic: message.topic,
@@ -4531,6 +4809,16 @@ impl Client {
             chats: HashMap::new(),
             accounts: HashMap::new(),
             asked_accounts: HashSet::new(),
+            #[cfg(feature = "script")]
+            script_policies: HashMap::new(),
+            #[cfg(feature = "script")]
+            script_claims: HashSet::new(),
+            #[cfg(feature = "script")]
+            script_runs: BTreeMap::new(),
+            #[cfg(feature = "script")]
+            script_completions: BTreeMap::new(),
+            #[cfg(feature = "script")]
+            script_cleanup_pending: false,
             inviting: Vec::new(),
             invite_notes: HashMap::new(),
             devices: HashMap::new(),
@@ -4680,6 +4968,101 @@ impl Client {
         };
         match input {
             Input::Command { command } | Input::Tagged { command, .. } => self.command(command),
+            #[cfg(feature = "script")]
+            Input::SetScriptPolicy { agent, policy } => {
+                if let Some(account) = self.account {
+                    let key = (account, agent);
+                    if let Some(policy) = policy {
+                        if policy.mode == crate::script::Mode::Auto
+                            && self
+                                .accounts
+                                .get(&agent)
+                                .is_none_or(|info| info.owner != Some(account))
+                        {
+                            self.error("no_permission", "Only the agent's owner can choose Auto");
+                        } else {
+                            self.script_policies.insert(key, *policy);
+                            self.dirty = true;
+                        }
+                    } else if self.script_policies.remove(&key).is_some() {
+                        self.dirty = true;
+                    }
+                }
+            }
+            #[cfg(feature = "script")]
+            Input::SaveScriptRun { journal } => 'save: {
+                let Ok(journal) = serde_json::from_str::<crate::script::Journal>(&journal.0) else {
+                    self.error("bad_script_journal", "The script checkpoint is invalid");
+                    break 'save;
+                };
+                let key = journal.key();
+                let revision = journal.revision();
+                let id = (key.chat, key.request);
+                if self
+                    .device
+                    .as_ref()
+                    .is_none_or(|device| device.record().device != key.device)
+                    || key.request == 0
+                {
+                    self.error(
+                        "bad_script_journal",
+                        "The script checkpoint belongs to a different device",
+                    );
+                    break 'save;
+                }
+                let saved = match self.script_runs.get(&id) {
+                    Some((current, saved)) if journal == *current => {
+                        if *saved == revision {
+                            self.event(Event::ScriptRunSaved {
+                                chat: key.chat,
+                                request: key.request,
+                                revision,
+                            });
+                        }
+                        break 'save;
+                    }
+                    Some((current, saved))
+                        if current.revision() == *saved
+                            && current.revision().checked_add(1) == Some(revision) =>
+                    {
+                        *saved
+                    }
+                    None if revision == 1
+                        && self.script_claims.contains(&id)
+                        && !self.script_completions.contains_key(&id) =>
+                    {
+                        0
+                    }
+                    _ => {
+                        self.error(
+                            "bad_script_journal",
+                            "The script checkpoint has no matching claim or previous revision",
+                        );
+                        break 'save;
+                    }
+                };
+                self.script_runs.insert(id, (journal, saved));
+                self.dirty = true;
+            }
+            #[cfg(feature = "script")]
+            Input::ReadScriptRuns => self.event(Event::ScriptRuns {
+                completion_list: self.script_completions.values().cloned().collect(),
+                policy_list: self
+                    .script_policies
+                    .iter()
+                    .filter(|&((account, _), _)| self.account == Some(*account))
+                    .map(|((_, agent), policy)| (*agent, policy.clone()))
+                    .collect(),
+                journal_list: self
+                    .script_runs
+                    .values()
+                    .filter_map(|(journal, saved)| {
+                        (journal.revision() == *saved)
+                            .then(|| serde_json::to_string(journal).ok().map(Secret))
+                            .flatten()
+                    })
+                    .collect(),
+            }),
             Input::Submit {
                 id,
                 command,
@@ -5683,7 +6066,13 @@ impl Client {
                 storage
                     .outbox
                     .get(&local)
-                    .is_some_and(|entry| !matches!(entry.payload.intent, OutboxIntent::Keys(_)))
+                    .is_some_and(|entry| match &entry.payload.intent {
+                        OutboxIntent::Keys(_) => false,
+                        OutboxIntent::User { command, .. } => {
+                            !matches!(command.as_ref(), Command::ReplyScriptCapabilities { .. })
+                        }
+                        _ => true,
+                    })
                     .then_some(local)
             } else {
                 None
@@ -5850,6 +6239,23 @@ impl Client {
                 .storage
                 .as_ref()
                 .map_or_else(HashSet::new, |store| store.file_cleanup.clone()),
+            #[cfg(feature = "script")]
+            script_policies: self
+                .script_policies
+                .iter()
+                .filter(|&((account, _), _)| self.account == Some(*account))
+                .map(|((_, agent), policy)| (*agent, policy.clone()))
+                .collect(),
+            #[cfg(feature = "script")]
+            script_runs: self
+                .script_runs
+                .values()
+                .map(|(journal, _)| journal.clone())
+                .collect(),
+            #[cfg(feature = "script")]
+            script_completions: self.script_completions.values().cloned().collect(),
+            #[cfg(feature = "script")]
+            script_cleanup_pending: self.script_cleanup_pending,
             reopen_rows: self
                 .chats
                 .iter()
@@ -6030,6 +6436,20 @@ impl Client {
                         outbox,
                         downloads,
                         removed_downloads,
+                        #[cfg(feature = "script")]
+                        script_revisions: self
+                            .script_runs
+                            .iter()
+                            .filter_map(|(&(chat, request), (journal, saved))| {
+                                (journal.revision() > *saved).then_some((
+                                    chat,
+                                    request,
+                                    journal.revision(),
+                                ))
+                            })
+                            .collect(),
+                        #[cfg(feature = "script")]
+                        script_cleanup_pending: std::mem::take(&mut self.script_cleanup_pending),
                     },
                 );
                 self.dirty = false;
@@ -6107,6 +6527,7 @@ impl Client {
     // ---------------------------------------------------------------------------------------------
 
     fn command(&mut self, command: Command) {
+        let ai_generated = matches!(command, Command::SendScriptText { .. });
         match command {
             Command::SignUp {
                 username,
@@ -6303,9 +6724,20 @@ impl Client {
                 topic,
                 thread,
                 mentions,
+            }
+            | Command::SendScriptText {
+                chat,
+                text,
+                reply,
+                topic,
+                thread,
+                mentions,
             } => {
-                // Mentions stay inside the encryption, each a member of the chat.
-                let mut fields = None;
+                // Mentions and provenance stay inside the encryption.
+                let mut fields = serde_json::Map::new();
+                if ai_generated {
+                    fields.insert("ai_generated".to_string(), serde_json::Value::Bool(true));
+                }
                 if !mentions.is_empty() {
                     let state = self.chat(chat);
                     if mentions
@@ -6314,9 +6746,7 @@ impl Client {
                     {
                         return self.error("not_member", "Someone mentioned is not in this chat");
                     }
-                    fields = Some(Secret(
-                        serde_json::json!({ "mentions": mentions }).to_string(),
-                    ));
+                    fields.insert("mentions".to_string(), serde_json::json!(mentions));
                 }
                 self.push_content(
                     chat,
@@ -6325,7 +6755,8 @@ impl Client {
                     Content {
                         content_kind: Some(ContentKind::Text),
                         text: Some(text),
-                        fields,
+                        fields: (!fields.is_empty())
+                            .then(|| Secret(serde_json::Value::Object(fields).to_string())),
                         topic,
                         thread_seq: thread,
                         ..Content::default()
@@ -6722,6 +7153,125 @@ impl Client {
                 question,
                 answer,
             } => self.answer(chat, None, &question, &answer),
+            Command::SendScriptRequest {
+                chat,
+                request,
+                reply,
+            } => {
+                if !request.valid() {
+                    return self.error("bad_script", "The script request is invalid");
+                }
+                let Ok(fields) = serde_json::to_string(&request) else {
+                    return self.error("internal", "Could not write the script request");
+                };
+                self.push_content(
+                    chat,
+                    Kind::Content,
+                    reply,
+                    Content {
+                        content_kind: Some(ContentKind::ScriptRequest),
+                        fields: Some(Secret(fields)),
+                        ..Content::default()
+                    },
+                );
+            }
+            Command::SendScriptResult { chat, result } => {
+                if result.request == 0 || result.status.trim().is_empty() {
+                    return self.error("bad_script", "The script result is invalid");
+                }
+                let Ok(fields) = serde_json::to_string(&result) else {
+                    return self.error("internal", "Could not write the script result");
+                };
+                self.push_content(
+                    chat,
+                    Kind::Content,
+                    None,
+                    Content {
+                        content_kind: Some(ContentKind::ScriptResult),
+                        fields: Some(Secret(fields)),
+                        ..Content::default()
+                    },
+                );
+            }
+            command @ (Command::RequestScriptCapabilities { chat }
+            | Command::ReplyScriptCapabilities { chat, .. }) => {
+                let capability = match command {
+                    Command::ReplyScriptCapabilities {
+                        agent,
+                        request,
+                        api_version,
+                        ..
+                    } => {
+                        #[cfg(feature = "script")]
+                        let functions = self.account.and_then(|account| {
+                            (api_version == SCRIPT_API_VERSION)
+                                .then(|| self.script_policies.get(&(account, agent)))
+                                .flatten()
+                                .map(crate::script::Policy::functions)
+                        });
+                        #[cfg(not(feature = "script"))]
+                        let functions = {
+                            let _ = agent;
+                            None
+                        };
+                        let status = if functions.is_some() {
+                            ScriptCapabilityStatus::Supported
+                        } else {
+                            ScriptCapabilityStatus::Unsupported
+                        };
+                        ScriptCapability::Response {
+                            api_version,
+                            request,
+                            status,
+                            function_list: functions.unwrap_or_default(),
+                        }
+                    }
+                    _ => ScriptCapability::Request {
+                        api_version: SCRIPT_API_VERSION,
+                    },
+                };
+                if !capability.valid() {
+                    return self.error("bad_script", "The capability message is invalid");
+                }
+                let Ok(fields) = serde_json::to_string(&capability) else {
+                    return self.error("internal", "Could not write script capabilities");
+                };
+                self.push_content(
+                    chat,
+                    Kind::Content,
+                    None,
+                    Content {
+                        content_kind: Some(ContentKind::ScriptCapability),
+                        fields: Some(Secret(fields)),
+                        ..Content::default()
+                    },
+                );
+            }
+            Command::ScriptClaim { chat, seq, action } => {
+                let reference = reference();
+                self.ask_done(
+                    ClientFrame::ScriptClaim {
+                        reference,
+                        chat,
+                        seq,
+                        action,
+                    },
+                    reference,
+                    Waiting::ScriptClaim { chat, seq },
+                );
+            }
+            Command::ScriptClaimStatus { chat, seq } => {
+                let reference = reference();
+                self.ask_done(
+                    ClientFrame::ScriptClaimStatus {
+                        reference,
+                        chat,
+                        seq,
+                    },
+                    reference,
+                    Waiting::ScriptClaim { chat, seq },
+                );
+            }
             Command::SendGraph {
                 chat,
                 graph,
@@ -7754,7 +8304,7 @@ impl Client {
                     .map(|problem| ((entry.chat, entry.seq), problem))
             })
             .collect();
-        self.open_list_with_problems(chat, message_list, true, true, &problems);
+        self.open_list_with_problems(chat, message_list, true, true, false, &problems);
         self.event(Event::PageLoaded { chat, has_older });
     }
 
@@ -10286,6 +10836,14 @@ impl Client {
         self.suspend_file_network();
         self.agent_activation = None;
         self.welcome_acks.clear();
+        #[cfg(feature = "script")]
+        {
+            self.script_policies.clear();
+            self.script_claims.clear();
+            self.script_runs.clear();
+            self.script_completions.clear();
+            self.script_cleanup_pending = false;
+        }
         if let Some(storage) = self.storage.as_mut() {
             storage.status = StorageStatus::Closed;
             storage.clear_files = true;
@@ -10599,6 +11157,33 @@ impl Client {
         ) else {
             return;
         };
+        #[cfg(feature = "script")]
+        {
+            self.script_policies.extend(
+                shelf
+                    .script_policies
+                    .into_iter()
+                    .map(|(agent, policy)| ((me, agent), policy)),
+            );
+            self.script_claims.clear();
+            if shelf.script_cleanup_pending {
+                self.dirty = true;
+            }
+            self.script_completions = shelf
+                .script_completions
+                .into_iter()
+                .map(|completion| ((completion.chat, completion.request), completion))
+                .collect();
+            self.script_runs = shelf
+                .script_runs
+                .into_iter()
+                .filter_map(|journal| {
+                    let key = journal.key();
+                    let revision = journal.revision();
+                    (key.device == own).then_some(((key.chat, key.request), (journal, revision)))
+                })
+                .collect();
+        }
         for info in shelf.account_list {
             self.event(Event::Account {
                 account: AccountBrief {
@@ -10746,7 +11331,7 @@ impl Client {
         }
         for message in preview_list {
             let chat = message.chat;
-            self.open_list(chat, vec![message], false, false);
+            self.open_list_with_problems(chat, vec![message], false, false, false, &HashMap::new());
         }
         self.read_previews();
     }
@@ -10905,6 +11490,7 @@ impl Client {
                                 saved_at: message.saved_at,
                                 sent_at: message.sent_at,
                                 content_kind: message.content_kind,
+                                ai_generated: message.ai_generated,
                                 topic: message.topic,
                                 thread_seq: message.thread_seq,
                                 ..edit
@@ -10956,7 +11542,28 @@ impl Client {
                 outbox,
                 downloads,
                 removed_downloads,
+                #[cfg(feature = "script")]
+                script_revisions,
+                #[cfg(feature = "script")]
+                script_cleanup_pending,
             }) => {
+                #[cfg(feature = "script")]
+                if script_cleanup_pending {
+                    self.dirty = true;
+                }
+                #[cfg(feature = "script")]
+                for (chat, request, revision) in script_revisions {
+                    if let Some((_, saved)) = self.script_runs.get_mut(&(chat, request))
+                        && *saved < revision
+                    {
+                        *saved = revision;
+                        self.event(Event::ScriptRunSaved {
+                            chat,
+                            request,
+                            revision,
+                        });
+                    }
+                }
                 if let Some(storage) = self.storage.as_mut() {
                     for (order, remaining) in inbox_left {
                         if remaining.is_empty() {
@@ -11079,7 +11686,15 @@ impl Client {
                     "Could not save this device's state, so a key change was not sent",
                 );
             }
-            Some(Saving::State { .. }) => {
+            Some(Saving::State {
+                #[cfg(feature = "script")]
+                script_cleanup_pending,
+                ..
+            }) => {
+                #[cfg(feature = "script")]
+                {
+                    self.script_cleanup_pending |= script_cleanup_pending;
+                }
                 self.dirty = true;
                 self.save_at = Some(backoff(self.now, self.save_attempt));
                 self.save_attempt += 1;
@@ -11265,6 +11880,30 @@ impl Client {
             OutboxStatus::Failed { .. } | OutboxStatus::Discarded
         );
         let allocated = succeeded.map(|_| entry.payload.allocated.clone());
+        #[cfg(feature = "script")]
+        if let Some(Some(seq)) = succeeded
+            && let OutboxIntent::User { command, .. } = &entry.payload.intent
+            && let Command::SendScriptResult { chat, result } = command.as_ref()
+        {
+            let key = (*chat, result.request);
+            if self.script_runs.get(&key).is_some_and(|(journal, _)| {
+                journal.key().result_id() == id
+                    && journal.terminal_status() == Some(result.status.as_str())
+            }) {
+                self.script_claims.remove(&key);
+                self.script_runs.remove(&key);
+                self.script_cleanup_pending = true;
+                self.script_completions.insert(
+                    key,
+                    crate::script::Completion {
+                        chat: *chat,
+                        request: result.request,
+                        status: result.status.clone(),
+                        result: seq,
+                    },
+                );
+            }
+        }
         if succeeded.is_some() || status == OutboxStatus::Discarded {
             let topic = match &entry.payload.intent {
                 OutboxIntent::User { command, .. } => match command.as_ref() {
@@ -14727,6 +15366,7 @@ impl Client {
                             Waiting::Transient
                             | Waiting::RecordingKey { .. }
                             | Waiting::Members
+                            | Waiting::ScriptClaim { .. }
                             | Waiting::Sync { .. }
                             | Waiting::Range { .. },
                         ) => None,
@@ -15143,6 +15783,23 @@ impl Client {
                     remove.unwrap_or_default(),
                 ),
             },
+            ServerFrame::ScriptClaimState { reference, chat, seq, claim } => {
+                if reference.is_none_or(|reference| matches!(
+                    self.waiting.remove(&reference),
+                    Some(Waiting::ScriptClaim { chat: asked, seq: wanted }) if asked == chat && wanted == seq
+                )) {
+                    #[cfg(feature = "script")]
+                    if claim.as_ref().is_some_and(|claim| {
+                        claim.action == ScriptClaimAction::Run
+                            && self.device.as_ref().is_some_and(|device| device.record().device == claim.device)
+                    }) {
+                        self.script_claims.insert((chat, seq));
+                    } else {
+                        self.script_claims.remove(&(chat, seq));
+                    }
+                    self.event(Event::ScriptClaimState { chat, seq, claim });
+                }
+            }
             ServerFrame::Message(message) => self.live(*message),
             ServerFrame::MessageRange {
                 reference,
@@ -15785,6 +16442,7 @@ impl Client {
             Waiting::TopicId
             | Waiting::OutboxId { .. }
             | Waiting::Members
+            | Waiting::ScriptClaim { .. }
             | Waiting::Left { .. }
             | Waiting::InviteAnswer { .. } => self.error(code, message),
             // Refused, it would be refused again, so it goes, and the server's shows instead, with
@@ -17377,7 +18035,14 @@ impl Client {
         wait_device: bool,
         wait_key: bool,
     ) {
-        self.open_list_with_problems(chat, message_list, wait_device, wait_key, &HashMap::new());
+        self.open_list_with_problems(
+            chat,
+            message_list,
+            wait_device,
+            wait_key,
+            true,
+            &HashMap::new(),
+        );
     }
 
     fn open_list_with_problems(
@@ -17386,6 +18051,7 @@ impl Client {
         message_list: Vec<MessageFrame>,
         wait_device: bool,
         wait_key: bool,
+        reply_to_capabilities: bool,
         problems: &HashMap<(Ulid, u64), Problem>,
     ) {
         let mut need_devices = false;
@@ -17395,6 +18061,10 @@ impl Client {
         for message in message_list {
             let Some(kind) = message.kind else {
                 self.chat(chat).reopen_rows.remove(&message.seq);
+                #[cfg(feature = "script")]
+                if !message.hidden {
+                    self.script_claims.remove(&(chat, message.seq));
+                }
                 self.event(Event::Removed {
                     chat,
                     seq: message.seq,
@@ -17534,6 +18204,54 @@ impl Client {
             let mine = self.account == Some(known.account);
             let end = self.call_ends.get(&(chat, message.seq)).copied();
             let shown = shown(&message, Some(known.account), mine, content, end);
+            if reply_to_capabilities
+                && kind == Kind::Content
+                && shown.encrypted
+                && !mine
+                && self.agent_token.is_none()
+                && self
+                    .chats
+                    .get(&chat)
+                    .and_then(|state| state.chat_type)
+                    .is_none_or(|chat_type| chat_type == ChatType::Direct)
+                && let Some(ScriptCapability::Request { api_version }) =
+                    shown.script_capability.as_deref()
+                && let Some(own) = self.device.as_ref().map(Device::record)
+            {
+                let command = Command::ReplyScriptCapabilities {
+                    chat,
+                    agent: known.account,
+                    request: message.seq,
+                    api_version: *api_version,
+                };
+                if let Some(store) = self.storage.as_ref() {
+                    // The inbox and saved-row repair can both deliver the same request.
+                    let mut digest = Sha256::new();
+                    digest.update(b"keryx script capability response");
+                    digest.update(own.device.bytes());
+                    digest.update(chat.bytes());
+                    digest.update(message.seq.to_be_bytes());
+                    let hash = digest.finalize();
+                    let mut bytes = [0; 16];
+                    bytes.copy_from_slice(&hash[..16]);
+                    let id = Ulid::from_bytes(bytes);
+                    if !store.outbox.values().any(|entry| entry.record.id == id) {
+                        self.insert_outbox(
+                            id,
+                            Some(chat),
+                            OutboxPriority::Action,
+                            OutboxIntent::User {
+                                command: Box::new(command),
+                                depends_on: Vec::new(),
+                                new_ids: Vec::new(),
+                            },
+                            ResolvedDependencies::default(),
+                        );
+                    }
+                } else {
+                    self.command(command);
+                }
+            }
             match (kind, message.pointer_seq) {
                 (Kind::Edit, Some(target_seq)) => {
                     if shown.problem.is_none()

@@ -2638,6 +2638,7 @@ dependencies = [
  "serde_json",
  "sframe",
  "sha2 0.11.1",
+ "starlark",
  "thiserror",
  "tsify",
  "unicode-bidi",

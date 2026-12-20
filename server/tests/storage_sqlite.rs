@@ -246,8 +246,8 @@ fn a_message_is_whole_or_only_its_sequence_id() {
 #[test]
 fn kinds_and_their_fields_go_together() {
     let connection = world();
-    // 16 is graph, and 17 does not exist.
-    assert!(message(&connection, 30, 1, 11, 0, Some(17), Some(1)).is_err());
+    // 20 does not exist.
+    assert!(message(&connection, 30, 1, 11, 0, Some(20), Some(1)).is_err());
     assert!(message(&connection, 30, 1, 11, 5, None, Some(1)).is_err());
     assert!(message(&connection, 30, 1, 11, 0, None, Some(1)).is_err());
     assert!(message(&connection, 30, 1, 11, 1, Some(0), Some(1)).is_err());
@@ -260,6 +260,9 @@ fn kinds_and_their_fields_go_together() {
     // A notice is unencrypted.
     assert!(message(&connection, 30, 1, 11, 4, None, Some(1)).is_err());
     message(&connection, 30, 1, 11, 0, Some(16), Some(1)).unwrap();
+    message(&connection, 30, 2, 11, 0, Some(17), Some(1)).unwrap();
+    message(&connection, 30, 3, 11, 0, Some(18), Some(1)).unwrap();
+    message(&connection, 30, 4, 11, 0, Some(19), Some(1)).unwrap();
 }
 
 #[test]

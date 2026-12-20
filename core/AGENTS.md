@@ -38,6 +38,7 @@ src/mls.rs        Groups, and the per-epoch keys exported for messages, files an
 src/wrap.rs       Wrapping epoch keys to accounts and unwrapping them with the words
 src/file.rs       Files: sealing and opening chunks, a file's description in a message, BlurHash
 src/graph.rs      Graph message data, CSV validation and chart rendering
+src/script.rs     Client Starlark evaluation and the documented host operations
 src/call.rs       Calls, with no I/O: SFrame, the media frame layout, the state track, call events
 src/queue.rs      Client queue records and priority ordering, the same for every client
 src/ulid.rs       Ulid, the primary key everywhere. The server uses this one too
@@ -60,6 +61,59 @@ fonts/graph/      The graph renderer's two Noto families in regular and bold, an
   to the caller is the whole job of `seed.rs`, so it does that and nothing else with it.
 - **Words are generated from the operating system's random source, never chosen by a
   person and never derived from anything a person typed.**
+
+## Client Starlark
+
+**The client runner is in `src/script.rs`, chosen by the author.** Its `script` Cargo feature
+uses the agent's pinned Starlark 0.14.2. The server uses the shared wire protocol without the
+interpreter. The host offers named operations, each with a required reason for the person, and
+returns a `(value, error)` pair. A function's definition supplies its name, signature and plain
+usage docs to the capability response. Use `print` to append lines to the result. The app
+asks to share the exact text with the agent, showing the request preview as the reason.
+The extended dialect allows top-level loops and conditions and disables imports. Evaluation allows
+64 KiB of source, 24 KiB of printed output, 100 host actions, and ten seconds per replay, excluding
+time waiting for action approval and results. The 32 MiB Starlark heap guard checks between
+interpreter instructions and at the end of each replay. An overrun finishes with
+`script_memory_limit` before dispatching another action. The native core gate enables the runner.
+
+**Resume from a device-local execution log, chosen by the author.** Keep the script version,
+pending action, and the arguments and outcomes of completed calls. Replay checks that each
+completed call matches before using its saved outcome. The same durable outbox action id follows
+a write across process restart so it can recover the existing outcome. Core saves policies and
+journals in the existing protected device snapshot. The worker starts its first checkpoint after
+this device wins Run and waits for the snapshot acknowledgement at each checkpoint. Android will
+evaluate on an in-process worker, chosen by the author. Core and the platform handle the actual
+actions and the approval UI. After the durable outbox confirms the terminal result, core removes the private
+replay journal and keeps the terminal status and result sequence. Core refreshes both protected
+snapshot slots to remove the journal. A write
+without a durable outcome recovery path gets one before the script API exposes it, chosen by
+the author.
+
+**The first recovery checkpoint covers search, sending text, opening a chat or message, and
+returning results, chosen by the author.** The full account operation surface follows that
+checkpoint. A device's capability response lists operations when that device implements them. Matching operations reuse
+the agent tool's names and arguments with the client's additional approval reason. Core adds
+`ai_generated: true` to an encrypted text message's body when a client script sends it. The
+recipient client reads that field to render the AI badge.
+
+For example, find a saved invoice and let the user open the matching message:
+
+```python
+hits, err = keryx.search_messages("invoice", reason="Find the invoice you asked about")
+if err != None:
+    print("Search", err["code"])
+elif hits["hit_list"]:
+    hit = hits["hit_list"][0]
+    _, err = keryx.open_message(hit["chat"], hit["seq"], reason="Open the matching message")
+    print("Opened the match" if err == None else err["code"])
+else:
+    print("No invoice found")
+```
+
+A denied call returns `(None, {"code": "denied"})`. The script can choose what to do next.
+Use a short reason that tells the person why you are calling each operation. Capability replies
+carry the device's signatures and current decisions. An `asks` operation can pause until the
+person returns to the request.
 
 ## The client
 

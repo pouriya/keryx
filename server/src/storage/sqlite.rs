@@ -16,9 +16,9 @@ use keryx_core::protocol::{
     ChatOptions, ChatProfileItem, ChatRole, ChatType, ContentKind, DeviceItem, DeviceLogItem,
     DraftItem, FindableItem, FolderItem, FoundChat, GENERAL_TOPIC, InvitationItem, KeyPackageItem,
     Kind, KvChange, KvItem, KvReply, LineAction, LineBody, MarkItem, MessageFrame, PlaceSeen,
-    ProfileKeyItem, ProfileReply, RequestItem, RequestState, SessionItem, SignedProfile,
-    StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicOptionsBody,
-    TopicProfileItem, TopicWrite, WrapEntry,
+    ProfileKeyItem, ProfileReply, RequestItem, RequestState, ScriptClaim, ScriptClaimAction,
+    SessionItem, SignedProfile, StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem,
+    TopicOptionsBody, TopicProfileItem, TopicWrite, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 use rusqlite::types::Type;
@@ -30,9 +30,9 @@ use super::{
     NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile, NewDevice,
     NewFile, NewGroup, NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto, NewProfile,
     NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, Place, Position,
-    PositionReport, PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet, Session,
-    SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown, TopicAccess, TopicMods,
-    TopicSaved, TopicsPut,
+    PositionReport, PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet,
+    ScriptClaimLookup, Session, SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown,
+    TopicAccess, TopicMods, TopicSaved, TopicsPut,
 };
 
 /// How long a connection waits for a lock another process holds, such as a backup.
@@ -4112,6 +4112,94 @@ impl Storage for Sqlite {
             }))
         })
         .await
+    }
+
+    async fn script_claim(
+        &self,
+        chat: Ulid,
+        seq: u64,
+        session: Session,
+        action: Option<ScriptClaimAction>,
+        now: i64,
+    ) -> Result<Option<ScriptClaimLookup>> {
+        let (Ok(seq), Some(device)) = (i64::try_from(seq), session.device) else {
+            return Ok(None);
+        };
+        let work = move |connection: &Connection| {
+            let eligible: bool = connection.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM message AS m
+                    JOIN conversation AS c ON c.id = m.conversation_id
+                    JOIN device AS sender ON sender.id = m.device_id
+                    JOIN account AS agent ON agent.id = sender.account_id
+                    JOIN member AS recipient ON recipient.conversation_id = c.id
+                        AND recipient.account_id = ?3
+                    JOIN account AS human ON human.id = recipient.account_id
+                    JOIN device AS seated ON seated.id = ?4 AND seated.account_id = human.id
+                    WHERE m.conversation_id = ?1 AND m.seq = ?2 AND m.kind = 0
+                      AND m.content_kind = ?5 AND m.encrypted = 1
+                      AND (m.expires_at IS NULL OR m.expires_at > ?6)
+                      AND c.type = 1 AND sender.account_id != human.id
+                      AND agent.owner_id IS NOT NULL AND human.owner_id IS NULL
+                      AND seated.terminated_at IS NULL AND recipient.removed_seq IS NULL
+                      AND recipient.joined_seq <= m.seq
+                )",
+                params![
+                    chat.bytes(),
+                    seq,
+                    session.account.bytes(),
+                    device.bytes(),
+                    u8::from(ContentKind::ScriptRequest),
+                    now,
+                ],
+                |row| row.get(0),
+            )?;
+            if !eligible {
+                return Ok(None);
+            }
+            let inserted = if let Some(action) = action {
+                connection.execute(
+                    "INSERT INTO script_claim
+                         (conversation_id, seq, account_id, device_id, denied, claimed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (conversation_id, seq) DO NOTHING",
+                    params![
+                        chat.bytes(),
+                        seq,
+                        session.account.bytes(),
+                        device.bytes(),
+                        action == ScriptClaimAction::Deny,
+                        now,
+                    ],
+                )? != 0
+            } else {
+                false
+            };
+            let claim = connection
+                .query_row(
+                    "SELECT device_id, denied, claimed_at FROM script_claim
+                 WHERE conversation_id = ?1 AND seq = ?2 AND account_id = ?3",
+                    params![chat.bytes(), seq, session.account.bytes()],
+                    |row| {
+                        Ok(ScriptClaim {
+                            device: Ulid::from_bytes(row.get(0)?),
+                            action: if row.get(1)? {
+                                ScriptClaimAction::Deny
+                            } else {
+                                ScriptClaimAction::Run
+                            },
+                            at: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(Some(ScriptClaimLookup { claim, inserted }))
+        };
+        if action.is_some() {
+            self.write(work).await
+        } else {
+            self.read(work).await
+        }
     }
 
     async fn append_message(&self, message: NewMessage) -> Result<Appended> {
