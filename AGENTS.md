@@ -200,6 +200,19 @@ and read the same MLS state. One implementation means one thing to audit.
 the WASM build, because there is one `Cargo.lock`. Make targets stay inside
 `server/`, `core/`, `web/`, `android/`, `moq/`, `agent/` and the separate `voice/` workspace.
 
+## Test workflow
+
+- **GitHub Actions runs on pull requests and pushes to `main`, chosen by the author** so it checks
+  proposed changes and the merged result. [`.github/workflows/tests.yml`](.github/workflows/tests.yml)
+  uses one Ubuntu job with separate steps for core, server, agent, Android and voice, in that order.
+  The author chose this sequence because coverage targets clear the shared coverage build and
+  Android compiles core separately for each ABI.
+- **Core, server and agent run `make coverage` once each and publish their Markdown tables as a
+  `coverage-tables` artifact, chosen by the author.** Each coverage target runs that suite's tests. The
+  server suite exercises MoQ. Android runs `make check build`, producing one universal debug APK
+  with `arm64-v8a` and `x86_64`, chosen by the author. The separate builds are for quicker local
+  phone testing. Voice runs `make test` in its own workspace.
+
 ## What has been decided
 
 | Part | Decision |
@@ -3086,7 +3099,7 @@ first, as everywhere.
 - The web client's open questions are in [web/AGENTS.md](web/AGENTS.md), and Android's in
   [android/AGENTS.md](android/AGENTS.md)
 - The speech tools' open questions are in [voice/AGENTS.md](voice/AGENTS.md)
-- CI, release targets and installers
+- Release targets and installers
 - Docker: how the web build reaches the image, once the web client is off hold; a health check and a
   compose file
 

@@ -1,0 +1,61 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up coverage
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov@0.9.1
+
+      - name: Core tests and coverage
+        run: make -C core coverage
+
+      - name: Server tests and coverage
+        run: make -C server coverage
+
+      - name: Agent tests and coverage
+        run: make -C agent coverage
+
+      - name: Extract coverage tables
+        run: |
+          for part in core server agent; do
+            sed -n '/^<!-- coverage:start -->$/,/^<!-- coverage:end -->$/p' \
+              "$part/tests/AGENTS.md" > "$part-coverage.md"
+            test -s "$part-coverage.md"
+          done
+
+      - name: Upload coverage tables
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-tables
+          path: |
+            core-coverage.md
+            server-coverage.md
+            agent-coverage.md
+          if-no-files-found: error
+
+      - name: Set up Android
+        run: |
+          rustup component add clippy rustfmt
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install --locked cargo-ndk@4.1.2
+
+      - name: Android checks and universal debug build
+        run: make -C android check build
+
+      - name: Voice tests
+        run: make -C voice test
