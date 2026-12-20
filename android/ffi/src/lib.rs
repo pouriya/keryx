@@ -29,6 +29,7 @@ use keryx_core::client::{
 use keryx_core::file;
 use keryx_core::graph::{Graph, Theme};
 use keryx_core::protocol::Bytes;
+use keryx_core::script::{Decision, Progress, RunKey, Runner};
 use keryx_core::ulid::Ulid;
 use keryx_moq::{Call, Event};
 use serde_json::Value;
@@ -364,6 +365,84 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_fold<'caller>(
             },
         )
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Evaluates one script step on Android's worker without taking the chat client lock.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_pouriya_keryx_Core_scriptStep<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    input: JString<'caller>,
+) -> JString<'caller> {
+    unowned
+        .with_env(|env: &mut Env<'caller>| -> jni::errors::Result<JString<'caller>> {
+            let answer = serde_json::from_str(&input.to_string())
+                .ok()
+                .and_then(script_step);
+            JString::from_str(env, answer.unwrap_or(Value::Null).to_string())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+fn script_step(mut input: Value) -> Option<Value> {
+    let action = input.get_mut("type")?.take();
+    let action = action.as_str()?;
+    if action == "deny" {
+        let key: RunKey = serde_json::from_value(input.get_mut("key")?.take()).ok()?;
+        return Some(serde_json::json!({
+            "type": "finish",
+            "id": key.result_id(),
+            "result": {"request": key.request, "status": "declined"},
+        }));
+    }
+    let mut policy = serde_json::from_value(input.get_mut("policy")?.take()).ok()?;
+    let mut runner = if action == "start" {
+        let key = serde_json::from_value(input.get_mut("key")?.take()).ok()?;
+        let request = serde_json::from_value(input.get_mut("request")?.take()).ok()?;
+        Runner::new(key, request)
+    } else {
+        Runner::restored(serde_json::from_str(input.get("journal")?.as_str()?).ok()?)
+    };
+    match action {
+        "start" | "resume" => {}
+        "decide" => {
+            let decision = match input.get("decision")?.as_str()? {
+                "yes" => Decision::Yes,
+                "no" => Decision::No,
+                "always" => Decision::Always,
+                "never" => Decision::Never,
+                _ => return None,
+            };
+            if !runner.decide(&mut policy, decision) {
+                return None;
+            }
+        }
+        "completed" => {
+            let id = serde_json::from_value(input.get_mut("id")?.take()).ok()?;
+            let outcome = match input.get("error").and_then(Value::as_str) {
+                Some(error) => Err(error.to_string()),
+                None => Ok(input.get_mut("value")?.take()),
+            };
+            if !runner.completed(id, outcome) {
+                return None;
+            }
+        }
+        "stop" if runner.stop() => {}
+        _ => return None,
+    }
+    Some(match runner.progress(&policy) {
+        Progress::Save { revision, journal } => serde_json::json!({
+            "type": "save",
+            "revision": revision,
+            "journal": serde_json::to_string(&journal).ok()?,
+            "policy": policy,
+        }),
+        Progress::Approve(action) => serde_json::json!({"type": "approve", "action": action}),
+        Progress::Run { id, action } => serde_json::json!({
+            "type": "run", "id": id, "command": action.arguments.command(), "action": action,
+        }),
+        Progress::Finish { id, result } => serde_json::json!({"type": "finish", "id": id, "result": result}),
+    })
 }
 
 /// An input's JSON, with the keys of files named by a download or edit put back. Other inputs

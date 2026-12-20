@@ -362,6 +362,13 @@ change the timestamp or sort order. A newer message takes over the preview as
 usual, and a pending approval remains in its original request inside the chat.
 The author approved moving to Android implementation from this drawing.
 
+The author chose `ScriptChat.kt` for the request, approval, source and mode
+UI and `ScriptRuns.kt` for the account worker. The existing JNI layer carries
+JSON. Evaluation runs off the UI and chat socket threads. A Run or Deny that
+could not reach the server shows a retry message and needs a fresh tap.
+An already claimed run can continue its local steps offline. Automatic
+navigation waits for Keryx to be visible so a script does not launch the app.
+
 ## Agents
 
 - **The author accepted [the Android agent drawing](../tmp/design/agents.html) as the implementation

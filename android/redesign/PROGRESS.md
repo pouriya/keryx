@@ -1032,3 +1032,31 @@ full core, server and agent gates passed with 232, 155 and 88 integration
 tests. Android's check passed for both native ABIs with active Kotlin and
 Android lint. The script worker, claim controls and action sheet still need
 the Android integration decisions before the first phone run.
+
+### Android implementation checkpoint
+
+The `client-starlark-android` feature worktree lives in the project's
+`.claude/worktrees/client-starlark-android` directory. The recovered core,
+protocol and agent work is commit `35f8594`. Verified Android groundwork,
+coverage tables and the current design are in `f0a43e4`.
+
+The next checkpoint enables the core `script` feature for Android FFI and
+adds `Core.scriptStep`. It translates the worker's JSON input into one
+runner transition without holding the chat client's lock. This bridge has
+been saved but has not been built or tested. No app, phone or server state
+was changed during this checkpoint.
+
+The author approved `ScriptChat.kt` for the request card, source viewer,
+approval sheet and header mode control, plus `ScriptRuns.kt` for per-account
+coordination. Neither Kotlin file has been started. A failed offline claim
+requires a fresh tap when connected, and an approved navigation step waits
+until Keryx is visible. The questions about registering Android's capability
+inventory at client creation and keeping script searches separate from
+ordinary user searches are still open.
+
+Continue by wiring the worker to the existing protected checkpoint and
+stable outbox paths, then connect it to the approved Compose views. Recheck
+both Android ABIs with Starlark enabled. Ask the author to attach the phone
+once a build can run, pause and produce a result end to end. The first phone
+pass should include restart between action approval and result confirmation,
+the folded result, the AI badge and exact-message navigation.

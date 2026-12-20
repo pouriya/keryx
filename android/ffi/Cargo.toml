@@ -13,7 +13,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-keryx-core = { path = "../../core" }
+keryx-core = { path = "../../core", features = ["script"] }
 
 # The joined call: MoQ over a WebSocket, sealing and opening its frames, so a call's key never
 # crosses JNI. See android/AGENTS.md.
