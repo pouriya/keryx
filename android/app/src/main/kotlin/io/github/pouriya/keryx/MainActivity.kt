@@ -2134,8 +2134,10 @@ class MainActivity : ComponentActivity() {
                 if (last && talk.chat != event.chat) engine.send(Command.ChatList)
             }
             is Event.PageLoaded -> {
-                if (event.chat == talk.chat) talk.page(event.has_older)
-                loadingOlder = false
+                if (event.chat == talk.chat) {
+                    loadingOlder = false
+                    talk.page(event.has_older)
+                }
             }
             is Event.Draft -> talk.drafted(event)
             is Event.Times -> {
@@ -2691,7 +2693,7 @@ class MainActivity : ComponentActivity() {
         BackHandler { talk.close() }
         Bars(ink.page, isDark())
         val seeking = talk.seeking
-        androidx.compose.runtime.LaunchedEffect(seeking, talk.bubbles.size, talk.paged) {
+        androidx.compose.runtime.LaunchedEffect(seeking, talk.bubbles.size, talk.pagesLoaded) {
             if (seeking == null || !talk.paged) return@LaunchedEffect
             val found = talk.bySeq(seeking)
             if (found != null) {

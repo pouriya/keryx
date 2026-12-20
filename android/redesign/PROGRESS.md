@@ -135,6 +135,114 @@ both languages. [Profile editor](reference/bidi-fields/profile-editor-fa.png) ·
 consistent for both UI languages and all three name directions, and its chat
 layout passed the 320 px, 384 px, and desktop checks.
 
+**2026-12-20 · Sent attachments and voice notes.** The short outgoing voice
+note on the Galaxy A54 had a 58 dp playback row and a separate timestamp
+footer. The gap was from those two rows. Reaction chips are measured only
+when the message has reactions.
+
+The upload queue used to remove the staged original on successful send.
+Core now records that original under the confirmed attachment in the same
+save as the outgoing message. The file store publishes it in the existing
+ready cache for playback, opening, and export. The same path runs when
+sync recovers a lost acknowledgement. Files with no staged original or
+whose local copy was removed can still be fetched on demand.
+
+The [voice-note HTML review](chat/voice.html) compares the current layout
+with a 59 px proposal. The proposal keeps the circular control at 44 px,
+puts the duration and message time on one line beneath the waveform, and
+adds room for reactions only when the reaction checkbox is on. The
+playback control simulates progress. Chromium checked English and Persian
+in both themes at 320 px and desktop width.
+
+The Galaxy A54 showed Play and the photo thumbnail immediately after
+sending. After a force-stop and removal of the QA server connection, the
+voice played and the full photo opened even after the original picker file
+was deleted. [Offline chat](reference/voice-cache/sent-media-offline-25.png) ·
+[Offline photo](reference/voice-cache/sent-image-offline-25.png)
+The core gate passed with 214 tests, including lost-acknowledgement recovery
+and re-download after local cache eviction. The agent gate passed 87 tests.
+
+The author approved the compact voice layout. The
+[attachment controls](../app/src/main/kotlin/io/github/pouriya/keryx/Attachments.kt)
+use the approved 44 dp control, waveform, and shared duration and timestamp
+row. The [chat bubble](../app/src/main/kotlin/io/github/pouriya/keryx/ChatScreen.kt)
+keeps the time and delivery marks at the physical right. Incoming voice notes
+still offer Download until their local copy is ready.
+
+The Galaxy A54 matched the 59 dp height for sent and received notes,
+kept their physical sides when switching languages, and showed the brighter
+seen checks in both themes. Playback, seeking, pause, timestamp details,
+incoming download and the reaction row all passed on the phone.
+[English light](reference/voice-cache/compact-en-light-25.png) ·
+[English dark](reference/voice-cache/compact-en-dark-25.png) ·
+[Persian light](reference/voice-cache/compact-fa-light-25.png) ·
+[Persian dark](reference/voice-cache/compact-fa-dark-25.png) ·
+[Reaction and received playback](reference/voice-cache/compact-reaction-25.png)
+The Galaxy A54 QA APK, Kotlin lint and Android lint passed. The full two-ABI
+Android build stopped when the build disk filled.
+
+### Reaction layout review
+
+**2026-12-20.** The author wants reaction chips to straddle the lower edge
+of the bubble, starting at the physical left. Each message supports five
+distinct reactions in one row. Adding and removing reactions keeps all
+bubble sizes, timestamps and gaps in place.
+
+The [HTML review](chat/reactions.html) shows text and voice together. Use
+the 0–5 controls to compare the same chat with different reaction counts.
+The proposal uses a 264 px minimum bubble width at phone size and 26 px
+chips. The author moved 60% of each chip inside the bubble, leaving 40%
+outside. Reactions show as plain 15.6 px emoji, with counts from 2 through +99
+at the lower right. The gap is 14.4 px, with 4 px between the reaction area
+and the next bubble. The author moved the time and checks into a reserved
+bottom-right corner and kept all five reactions to their left.
+Chromium verified unchanged bubble, timestamp and playback bounds for every
+count at 320 px, 384 px and desktop width in English and Persian in both
+themes. Android uses the same fixed reaction area and refuses a sixth
+distinct reaction from the picker.
+
+**Priority bug found in the phone test.** Reopening the QA conversation
+after the high-count reaction test showed an empty chat. The phone archive
+still held all three texts and the voice note. Its newest 50 rows held 49
+reactions and a commit, with the newest text on page three. The reaction
+preview can render from those recent rows, while the chat's pagination
+currently requires a visible bubble before requesting another page. The
+phone and its archive were left in place for investigation.
+
+**Fixed on Android.** Every completed archive page now wakes the chat and
+search paging logic even if the page added no visible bubble. On the
+Galaxy A54, the same archive reopened across two reaction-only pages and
+displayed all three texts and the playable voice note. A second chat with
+55 delete records reopened to its older text and sticker. The test kept the
+existing phone archive. Android assembly, Kotlin lint, and Android lint passed.
+[Restored chat](reference/reactions-qa/pagination-original-restored-25.png) ·
+[Text and sticker behind deletes](reference/reactions-qa/pagination-after-deletes-25.png)
+
+The Galaxy A54 also checked the multiline message with zero, one, and five
+reactions. The text, time, and pixels outside the reaction area stayed
+fixed. The Android picker refused a sixth distinct reaction. The final
+build has no selection dots, and the `+99` badge sat about 1 dp to the right
+of its emoji. Assembly, Kotlin lint, and Android lint passed for the QA APK.
+[English light](reference/reactions-qa/plain-reactions-en-light-25.png) ·
+[English dark](reference/reactions-qa/plain-reactions-en-dark-25.png) ·
+[Persian light](reference/reactions-qa/plain-reactions-fa-light-25.png) ·
+[Persian dark](reference/reactions-qa/plain-reactions-fa-dark-25.png)
+
+**Timestamp spacing.** The author chose to put the time and marks on the
+last line of a message, caption, or voice duration when there is room at
+the physical right. A full line keeps a compact footer. Standalone photos
+and stickers keep their corner layout. The author also chose 20% larger
+reaction emoji, with the same reaction slots and count placement.
+
+The Galaxy A54 verified the shared line for short text, a photo caption,
+and a voice duration. A full-width line used the compact footer in English
+light and Persian dark. Chromium verified the larger emoji and stable
+reaction slots in both languages and themes. Android assembly, Kotlin lint,
+and Android lint passed for the QA APK.
+[English light](reference/reactions-qa/inline-timestamp-en-light-25.png) ·
+[Persian dark](reference/reactions-qa/inline-timestamp-fa-dark-25.png) ·
+[Photo caption](reference/reactions-qa/inline-timestamp-caption-25.png)
+
 ## Conversations
 
 **2026-12-19.** The author wants the server name and folder tabs at the top,

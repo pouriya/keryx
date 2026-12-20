@@ -236,6 +236,7 @@
     <string name="chat_unavailable">Message unavailable</string>
     <string name="chat_earlier">Earlier message</string>
     <string name="chat_copied">Copied</string>
+    <string name="chat_reaction_limit">A message can have up to five different reactions.</string>
     <string name="chat_times">Message times</string>
     <string name="chat_saved">Server saved</string>
     <string name="chat_received">Received</string>

@@ -182,6 +182,7 @@
     <string name="chat_unavailable">پیام در دسترس نیست</string>
     <string name="chat_earlier">پیام قبلی</string>
     <string name="chat_copied">کپی شد</string>
+    <string name="chat_reaction_limit">هر پیام می‌تواند حداکثر پنج واکنش متفاوت داشته باشد.</string>
     <string name="chat_times">زمان‌های پیام</string>
     <string name="chat_saved">ذخیره در سرور</string>
     <string name="chat_received">دریافت شد</string>

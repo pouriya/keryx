@@ -1273,6 +1273,20 @@ impl FileDisk {
                     self.finished.insert(job, bytes);
                 }
             }
+            FileStoreRequest::Promote { job, size } => {
+                if let Some(bytes) = self.finished.get(&job) {
+                    assert_eq!(bytes.len() as u64, size);
+                } else {
+                    let bytes = self
+                        .staged
+                        .remove(&job)
+                        .ok_or(StorageError::SourceMissing)?;
+                    if bytes.len() as u64 != size {
+                        return Err(StorageError::Corrupt);
+                    }
+                    self.finished.insert(job, bytes);
+                }
+            }
             FileStoreRequest::Remove { job } => {
                 if let Some(error) = self.fail_remove.take() {
                     return Err(error);
@@ -7694,6 +7708,38 @@ fn a_durable_upload_stages_after_its_intent_and_before_its_reply_dependency() {
     assert!(!world.phones[omid].file_disk.staged.contains_key(&staged));
     assert!(world.phones[omid].file_disk.source_reads.is_empty());
     assert_eq!(world.phones[omid].file_disk.stage_list, [staged]);
+    let attachment = Attachment {
+        chat,
+        seq,
+        file: shown_files(&world, mina, chat)[&seq].1[0].id,
+    };
+    assert_eq!(
+        file_state(&world, omid, attachment),
+        (staged, 1, &TransferStatus::Available)
+    );
+    assert_eq!(
+        world.phones[omid].file_disk.finished[&staged],
+        vec![b'p'; 11]
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(
+        file_state(&world, omid, attachment).2,
+        &TransferStatus::Available
+    );
+    assert_eq!(
+        world.phones[omid].file_disk.finished[&staged],
+        vec![b'p'; 11]
+    );
+    assert!(queued_chunks(&world, omid, attachment).is_empty());
+
+    // If the platform evicts the ready copy, the next tap can request it again.
+    world.phones[omid].file_disk.finished.remove(&staged);
+    world.phones[omid].stall_gets = true;
+    world.input(omid, Input::RetryFile { job: staged });
+    world.settle();
+    assert_eq!(queued_chunks(&world, omid, attachment), [0]);
 }
 
 #[test]
@@ -7759,6 +7805,45 @@ fn a_durable_upload_checks_server_progress_and_resolves_a_lost_final_send_withou
             .iter()
             .all(|path| !path.contains("/files"))
     );
+}
+
+#[test]
+fn a_sent_voice_uses_its_staged_original_after_an_acknowledgement_is_lost() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let voice = source(&mut world, omid, "voice", ContentKind::Voice, 123);
+    let action = id();
+    world.phones[omid].frame_faults.push(("send", Fault::Lose));
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![voice], None),
+        Vec::new(),
+    );
+    world.settle();
+    let staged = upload_id(&world, omid, action);
+    assert!(world.phones[omid].file_disk.staged.contains_key(&staged));
+
+    world.phones[omid].file_disk.sources.clear();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.phones[omid].stall_gets = true;
+    world.settle();
+    let seq = succeeded_seq(&world, omid, action);
+    let attachment = Attachment {
+        chat,
+        seq,
+        file: shown_files(&world, mina, chat)[&seq].1[0].id,
+    };
+    assert_eq!(
+        file_state(&world, omid, attachment),
+        (staged, 1, &TransferStatus::Available)
+    );
+    assert_eq!(
+        world.phones[omid].file_disk.finished[&staged],
+        vec![b'v'; 123]
+    );
+    assert!(queued_chunks(&world, omid, attachment).is_empty());
 }
 
 #[test]

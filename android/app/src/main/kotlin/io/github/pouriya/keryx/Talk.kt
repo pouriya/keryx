@@ -1,6 +1,7 @@
 package io.github.pouriya.keryx
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -136,9 +137,10 @@ internal class Talk {
     var hasOlder by mutableStateOf(false)
         private set
 
-    /** A page has come since the chat opened, so `hasOlder` says something. */
-    var paged by mutableStateOf(false)
+    /** A completed archive read can advance the cursor without adding any bubbles. */
+    var pagesLoaded by mutableIntStateOf(0)
         private set
+    val paged: Boolean get() = pagesLoaded > 0
 
     /** A draft the server sent for the open chat, waiting for the screen to take it. */
     var restored by mutableStateOf<DraftText?>(null)
@@ -159,7 +161,7 @@ internal class Talk {
         selected.clear()
         gone.clear()
         hasOlder = false
-        paged = false
+        pagesLoaded = 0
         seeking = null
         restored = drafts[chat]
     }
@@ -621,7 +623,7 @@ internal class Talk {
 
     fun page(hasOlder: Boolean) {
         this.hasOlder = hasOlder
-        paged = true
+        pagesLoaded++
     }
 
     fun toggle(bubble: Bubble) {

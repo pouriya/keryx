@@ -36,6 +36,10 @@ sealed interface FileStoreRequest {
     data class Finalize(val job: String, val size: Long) : FileStoreRequest
 
     @Serializable
+    @SerialName("promote")
+    data class Promote(val job: String, val size: Long) : FileStoreRequest
+
+    @Serializable
     @SerialName("remove")
     data class Remove(val job: String) : FileStoreRequest
 
@@ -68,7 +72,8 @@ internal class FileStore(private val context: Context, private val dir: File) {
             when (request) {
                 is FileStoreRequest.Stage -> stage(request)
                 is FileStoreRequest.Write -> write(request, requireNotNull(bytes))
-                is FileStoreRequest.Finalize -> finalize(request)
+                is FileStoreRequest.Finalize -> publish(request.job, request.size, "partial")
+                is FileStoreRequest.Promote -> publish(request.job, request.size, "stage")
                 is FileStoreRequest.Remove -> remove(request.job)
                 FileStoreRequest.Clear -> clear()
                 is FileStoreRequest.Read -> error("Read requires a byte result")
@@ -156,15 +161,22 @@ internal class FileStore(private val context: Context, private val dir: File) {
         syncDirectory()
     }
 
-    private fun finalize(request: FileStoreRequest.Finalize) {
-        val ready = available(request.job)
-        if (ready.isFile && ready.length() == request.size) {
+    private fun publish(
+        job: String,
+        size: Long,
+        suffix: String,
+    ) {
+        val ready = available(job)
+        if (ready.isFile && ready.length() == size) {
             syncDirectory()
             return
         }
-        val partial = path(request.job, "partial")
-        if (!partial.isFile || partial.length() != request.size) throw StoreFailure(StorageError.Corrupt)
-        Os.rename(partial.path, ready.path)
+        val source = path(job, suffix)
+        if (!source.isFile) {
+            throw StoreFailure(if (suffix == "stage") StorageError.SourceMissing else StorageError.Corrupt)
+        }
+        if (source.length() != size) throw StoreFailure(StorageError.Corrupt)
+        Os.rename(source.path, ready.path)
         syncDirectory()
     }
 

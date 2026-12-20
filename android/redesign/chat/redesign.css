@@ -116,6 +116,7 @@
 
 [data-layout="redesign"] .meta {
   position: static;
+  align-self: flex-end;
   gap: 2px;
   color: var(--message-meta);
   min-height: 24px;

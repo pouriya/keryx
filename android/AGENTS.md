@@ -49,6 +49,34 @@ Names beside avatars stay on the avatar's side of the row in chats and
 Conversations, in either interface language. The name's own text controls
 its reading order. Keep the entered name and message intact when saving.
 
+The author approved the [compact voice-note layout](redesign/chat/voice.html)
+on 2026-12-20. To remove the gap below the waveform, the duration and message
+time share one line, with delivery marks at the physical right. Keep the
+44 dp circular control and the waveform in the same positions across both
+languages. For the [reaction redesign](redesign/chat/reactions.html), the
+author chose up to five distinct reactions in a single row, starting at
+the physical left, with 60% of each chip inside the bubble and 40% outside
+to reduce the gap between messages. The author chose plain emoji and a
+count from 2 through +99 tucked just below and to the right of each emoji,
+with no count for a single reaction. Your reactions have no dot under the
+emoji.
+They chose a 4 dp gap from the reaction area to the next
+message. The timestamp and checks sit in the
+physical bottom-right corner. The reaction row ends before that corner.
+The bubble, timestamp, and gap stay fixed as reactions come and go. The
+Android message layout uses the same fixed reaction area as the HTML.
+
+When a chat opens or a user seeks an older message, a completed archive
+page can advance the cursor without producing a visible bubble. Keep
+paging from that cursor when the current view needs more rows, including
+when only reactions, deletes, or other message actions were loaded.
+
+The author chose 20% larger inline reaction emoji at 15.6 sp. Time and
+delivery marks share the final line of message text, a caption, or a
+voice-note duration when they fit at the physical right. A full line
+gets a compact footer. Photos without captions and stickers keep their
+corner layout.
+
 For the [Log in and Sign up review](redesign/login/index.html), the author
 chose to remove the logo, align the title to the left in English and the
 right in Persian, and start with a blank server address. The author limited

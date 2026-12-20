@@ -499,7 +499,7 @@ class Engine internal constructor(
         val location = attachmentLocations[file.id] ?: return
         val active = downloadedJobs[file.id]?.takeUnless { it.job == "00000000000000000000000000" }
         if (active != null) {
-            if (retry && (active.status.state == "failed" || active.status.state == "paused")) {
+            if (active.status.state == "available" || retry && active.status.state in setOf("failed", "paused")) {
                 feed(Input.RetryFile(active.job))
             }
             return

@@ -2548,6 +2548,17 @@ fn store_file(
                 fs::rename(partial, ready).map_err(file_error)?;
             }
         }
+        FileStoreRequest::Promote { job, size } => {
+            let ready = stored_file(directory, job, "ready");
+            if !ready.metadata().is_ok_and(|file| file.len() == size) {
+                let staged = stored_file(directory, job, "stage");
+                let info = staged.metadata().map_err(file_error)?;
+                if info.len() != size {
+                    return Err(StorageError::Corrupt);
+                }
+                fs::rename(staged, ready).map_err(file_error)?;
+            }
+        }
         FileStoreRequest::Clear | FileStoreRequest::Remove { .. } => unreachable!(),
     }
     sync_directory(&folder)?;

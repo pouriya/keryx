@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
@@ -69,6 +70,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -91,6 +93,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -112,6 +115,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
@@ -204,6 +208,9 @@ internal object AttachmentGlyphs {
     val external = listOf("M13 4h7v7m0-7-9 9m6 0v7H4V7h7")
     val play = listOf("M9 5v14l11-7-11-7Z")
     val pause = listOf("M9 6v12m6-12v12")
+    val voicePlay = listOf("M8 5a1 1 0 0 0-1.6.9v12.2a1 1 0 0 0 1.6.9l10.2-6.1a1 1 0 0 0 0-1.8Z")
+    val voicePause = listOf("M9 5v14m6-14v14")
+    val voiceDownload = listOf("M12 3v11m-4-4 4 4 4-4M5 15v4h14v-4")
     val folder = listOf("M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z")
     val archive = listOf("M5 4h14v4H5zm1 4v12h12V8m-8 5h4")
     val describe = listOf("M4 4h16v13H9l-5 4zm4 5h8m-8 4h6")
@@ -256,22 +263,30 @@ internal fun CaptionPreview(
     modifier: Modifier = Modifier,
     link: Color = attachmentLink(),
     fontSize: Int = 15,
+    shareTime: Boolean = false,
 ) {
     val body = parts.firstOrNull()?.text ?: return
-    var overflow by remember(body) { mutableStateOf(false) }
+    var layout by remember(body) { mutableStateOf<TextLayoutResult?>(null) }
+    val readMore = onRead != null && (layout?.hasVisualOverflow == true || parts.size > 1)
     Column(modifier) {
         Text(
             AnnotatedString(body).withPersianFont(),
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().then(
+                if (shareTime) {
+                    Modifier.messageLastLine { layout?.takeUnless { onRead != null && (it.hasVisualOverflow || parts.size > 1) } }
+                } else {
+                    Modifier
+                },
+            ),
             color = color,
             fontSize = fontSize.sp,
             lineHeight = (fontSize + 5).sp,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
             style = TextStyle(textDirection = TextDirection.ContentOrLtr, letterSpacing = 0.sp),
-            onTextLayout = { overflow = it.hasVisualOverflow },
+            onTextLayout = { layout = it },
         )
-        if (onRead != null && (overflow || parts.size > 1)) {
+        if (onRead != null && readMore) {
             Box(
                 Modifier.heightIn(min = 40.dp).clickable(role = Role.Button) { onRead(parts) }.padding(end = 12.dp),
                 contentAlignment = Alignment.CenterStart,
@@ -1122,7 +1137,8 @@ internal fun AttachmentBubble(
         return
     }
     val context = LocalContext.current
-    val audio = first.kind == 1 || first.kind == 4
+    val voice = first.kind == 1
+    val audio = voice || first.kind == 4
     val ready = access.ready(first)
     val status = access.downloads[first.id]
     val player = access.player
@@ -1131,7 +1147,6 @@ internal fun AttachmentBubble(
     val position = if (current) player.position else 0L
     val duration = first.duration ?: player.duration.takeIf { current && it > 0 }
     val progress = playbackFraction(position, duration ?: 0L)
-    val wave = first.waveform?.takeIf { first.kind == 1 && it.size == 64 }
     val title =
         when (first.kind) {
             1 -> stringResource(R.string.kind_voice)
@@ -1147,7 +1162,11 @@ internal fun AttachmentBubble(
                     first.artist.takeUnless { current },
                     duration?.let {
                         val total = attachmentClock(it)
-                        if (position > 0) "${attachmentClock(position)} / $total" else total
+                        when {
+                            position <= 0 -> total
+                            voice -> attachmentClock(position)
+                            else -> "${attachmentClock(position)} / $total"
+                        }
                     },
                 ).joinToString(" · ")
             else -> fileDetail(first.name, first.mime, Formatter.formatShortFileSize(context, first.size))
@@ -1155,6 +1174,7 @@ internal fun AttachmentBubble(
     val readyIcon =
         when {
             !audio -> fileGlyph(first.kind)
+            voice -> if (playing) AttachmentGlyphs.voicePause else AttachmentGlyphs.voicePlay
             playing -> AttachmentGlyphs.pause
             else -> AttachmentGlyphs.play
         }
@@ -1176,35 +1196,115 @@ internal fun AttachmentBubble(
         } else {
             null
         }
+    val indicator: @Composable () -> Unit = {
+        val action =
+            Modifier.clickable(enabled = !selecting, role = Role.Button) {
+                when {
+                    ready == null -> access.fetch(first)
+                    audio -> player.toggle(first.id, ready)
+                    else -> access.open(first)
+                }
+            }
+        val dark = isDark()
+        val voiceLink = voiceLink(dark)
+        val playable = audio && ready != null
+        val fill =
+            when {
+                playable && voice && dark -> voiceLink
+                playable -> attachmentBlue
+                voice -> lerp(incomingMessageFill(dark), voiceLink, .15f)
+                else -> attachmentSoft()
+            }
+        val tone =
+            when {
+                playable && voice && dark -> Color(0xFF141B24)
+                playable -> Color.White
+                voice -> voiceLink
+                else -> attachmentLink()
+            }
+        AttachmentIndicator(
+            label,
+            if (voice && ready == null && (status == null || status.available)) {
+                AttachmentGlyphs.voiceDownload
+            } else {
+                downloadIcon(ready, status, readyIcon)
+            },
+            status,
+            action,
+            ready != null,
+            fill = fill,
+            tone = tone,
+        )
+    }
     Column(Modifier.fillMaxWidth()) {
-        AttachmentContentRow(
-            title = title.takeIf { wave == null },
-            detail = detail,
-            color = color,
-            quiet = quiet,
-            wave = wave,
-            progress = progress.takeIf { (current && player.duration > 0 && audio) || wave != null },
-            seek = seek,
+        if (voice) {
+            VoiceNoteControls(first.waveform?.takeIf { it.size == 64 }, detail, quiet, progress, seek, parts.isEmpty(), indicator) {
+                if (parts.isNotEmpty()) {
+                    CaptionPreview(parts, color, onRead.takeUnless { selecting }, Modifier.fillMaxWidth(), link, shareTime = true)
+                }
+            }
+        } else {
+            AttachmentContentRow(
+                title = title,
+                detail = detail,
+                color = color,
+                quiet = quiet,
+                progress = progress.takeIf { current && player.duration > 0 && audio },
+                seek = seek,
+                indicator = indicator,
+            )
+            if (parts.isNotEmpty()) AttachmentCaption(parts, color, link, onRead.takeUnless { selecting })
+        }
+    }
+}
+
+private fun voiceLink(dark: Boolean) = if (dark) Color(0xFFA9CCFF) else Color(0xFF245594)
+
+@Composable
+private fun VoiceNoteControls(
+    wave: List<Int>?,
+    detail: String,
+    quiet: Color,
+    progress: Float,
+    seek: ((Float) -> Unit)?,
+    shareTime: Boolean,
+    indicator: @Composable () -> Unit,
+    caption: @Composable () -> Unit,
+) {
+    val direction = LocalLayoutDirection.current
+    val dark = isDark()
+    val waveTone = if (dark) Color(0xFF91A6C4) else Color(0xFF8096B5)
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(top = 7.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            val action =
-                Modifier.clickable(enabled = !selecting, role = Role.Button) {
-                    when {
-                        ready == null -> access.fetch(first)
-                        audio -> player.toggle(first.id, ready)
-                        else -> access.open(first)
+            indicator()
+            Column(Modifier.weight(1f)) {
+                Box(Modifier.fillMaxWidth().height(26.dp), contentAlignment = Alignment.Center) {
+                    if (wave != null) {
+                        Waveform(wave, waveTone, voiceLink(dark), progress, height = 22.dp, seek = seek, maxBars = 40)
+                    } else {
+                        PlaybackTrack(progress, seek, Modifier.fillMaxWidth())
                     }
                 }
-            AttachmentIndicator(
-                label,
-                downloadIcon(ready, status, readyIcon),
-                status,
-                action,
-                ready != null,
-                fill = if (audio && ready != null) attachmentBlue else attachmentSoft(),
-                tone = if (audio && ready != null) Color.White else attachmentLink(),
-            )
+                Text(
+                    detail,
+                    Modifier.fillMaxWidth().heightIn(min = 19.dp).wrapContentHeight()
+                        .then(if (shareTime) Modifier.messageLastLine { layout } else Modifier),
+                    color = quiet,
+                    fontFamily = if (direction == LayoutDirection.Rtl) keryxVazir else null,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { layout = it },
+                )
+                CompositionLocalProvider(LocalLayoutDirection provides direction, content = caption)
+            }
         }
-        if (parts.isNotEmpty()) AttachmentCaption(parts, color, link, onRead.takeUnless { selecting })
     }
 }
 
@@ -1262,7 +1362,7 @@ private fun AttachmentCaption(
     link: Color,
     onRead: ((List<CaptionPart>) -> Unit)?,
 ) {
-    CaptionPreview(parts, color, onRead, Modifier.fillMaxWidth().padding(horizontal = 11.dp).padding(top = 6.dp), link)
+    CaptionPreview(parts, color, onRead, Modifier.fillMaxWidth().padding(horizontal = 11.dp).padding(top = 6.dp), link, shareTime = true)
 }
 
 @Composable
@@ -1274,7 +1374,7 @@ private fun downloadLabel(
     when {
         ready != null -> stringResource(action)
         status?.failed == true -> stringResource(R.string.attachment_retry)
-        status != null -> stringResource(R.string.attachment_downloading, percent(status.done, status.total))
+        status != null && !status.available -> stringResource(R.string.attachment_downloading, percent(status.done, status.total))
         else -> stringResource(R.string.attachment_download)
     }
 
@@ -1304,10 +1404,16 @@ private fun AttachmentIndicator(
         Modifier.size(size).clip(CircleShape).background(fill).then(modifier).semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        if (!ready && status != null && !status.failed) {
+        if (!ready && status != null && !status.available && !status.failed) {
             AttachmentProgress(percent(status.done, status.total), size - 6.dp, tone)
         } else {
-            Glyph(icon, tone, 22.dp, width = 1.7f, filled = icon == AttachmentGlyphs.play)
+            Glyph(
+                icon,
+                tone,
+                22.dp,
+                width = if (icon == AttachmentGlyphs.voicePause) 2.8f else 1.7f,
+                filled = icon == AttachmentGlyphs.play || icon == AttachmentGlyphs.voicePlay,
+            )
         }
     }
 }
@@ -1795,9 +1901,10 @@ private fun Waveform(
     progress: Float,
     height: Dp = 25.dp,
     seek: ((Float) -> Unit)? = null,
+    maxBars: Int = samples.size,
 ) {
     Canvas(Modifier.fillMaxWidth().height(height).seekControl(progress, seek)) {
-        val count = minOf(samples.size, (size.width / 2.8.dp.toPx()).toInt().coerceAtLeast(1))
+        val count = minOf(samples.size, maxBars, (size.width / 2.8.dp.toPx()).toInt().coerceAtLeast(1))
         if (count == 0) return@Canvas
         val step = size.width / count
         for (index in 0 until count) {

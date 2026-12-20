@@ -1074,6 +1074,11 @@ pub enum FileStoreRequest {
         job: Ulid,
         size: u64,
     },
+    /// Publish this device's confirmed upload from the staged original.
+    Promote {
+        job: Ulid,
+        size: u64,
+    },
     Remove {
         job: Ulid,
     },
@@ -2842,6 +2847,7 @@ enum FileStoreWait {
     UploadRead { local: u64, n: u64, preparing: bool },
     DownloadWrite { job: Ulid, n: u64 },
     Finalize(Ulid),
+    Promote(Ulid),
     Remove(Ulid),
     Clear,
 }
@@ -2863,6 +2869,8 @@ struct DownloadPayload {
     written: std::collections::BTreeSet<u64>,
     status: TransferStatus,
     retry: usize,
+    #[serde(default)]
+    reuse_upload: bool,
 }
 
 impl DownloadPayload {
@@ -2888,7 +2896,10 @@ impl FileStoreWait {
 
     fn file(&self) -> Option<Ulid> {
         match self {
-            Self::DownloadWrite { job, .. } | Self::Finalize(job) | Self::Remove(job) => Some(*job),
+            Self::DownloadWrite { job, .. }
+            | Self::Finalize(job)
+            | Self::Promote(job)
+            | Self::Remove(job) => Some(*job),
             _ => None,
         }
     }
@@ -8110,6 +8121,7 @@ impl Client {
             return;
         }
         self.pump_file_cleanup();
+        self.pump_sent_originals();
         if !self.session_lost {
             self.pump_upload();
         }
@@ -8574,9 +8586,14 @@ impl Client {
         if let Some(file) = store.downloads.get_mut(&job)
             && matches!(
                 file.status,
-                TransferStatus::Paused { .. } | TransferStatus::Failed { .. }
+                TransferStatus::Paused { .. }
+                    | TransferStatus::Failed { .. }
+                    | TransferStatus::Available
             )
         {
+            if file.status == TransferStatus::Available {
+                file.written.clear();
+            }
             file.status = TransferStatus::Queued;
             file.retry = 0;
             store.download_changes.insert(job);
@@ -8732,10 +8749,35 @@ impl Client {
                     written: std::collections::BTreeSet::new(),
                     status: TransferStatus::Queued,
                     retry: 0,
+                    reuse_upload: false,
                 },
             );
             store.download_changes.insert(job);
             self.dirty = true;
+        }
+    }
+
+    fn pump_sent_originals(&mut self) {
+        let Some(store) = self.storage.as_ref() else {
+            return;
+        };
+        let next = store.downloads.iter().find(|&(job, file)| {
+            file.reuse_upload
+                && (file.status == TransferStatus::Queued
+                    || matches!(file.status, TransferStatus::Retrying { at, .. } if at <= self.now))
+                && !store
+                    .file_waiting
+                    .values()
+                    .any(|wait| wait.file() == Some(*job))
+        });
+        if let Some((&job, file)) = next {
+            self.file_request(
+                FileStoreRequest::Promote {
+                    job,
+                    size: file.info.size,
+                },
+                FileStoreWait::Promote(job),
+            );
         }
     }
 
@@ -8765,10 +8807,13 @@ impl Client {
         let mut waiting: Vec<_> = store
             .downloads
             .iter()
-            .filter(|(_, file)| match file.status {
-                TransferStatus::Queued => true,
-                TransferStatus::Retrying { at, .. } => at <= self.now,
-                _ => false,
+            .filter(|(_, file)| {
+                !file.reuse_upload
+                    && match file.status {
+                        TransferStatus::Queued => true,
+                        TransferStatus::Retrying { at, .. } => at <= self.now,
+                        _ => false,
+                    }
             })
             .map(|(&job, file)| (file.order, job))
             .collect();
@@ -9022,6 +9067,21 @@ impl Client {
                 } else {
                     self.change_download(job, |file| {
                         file.written.insert(n);
+                    });
+                }
+            }
+            FileStoreWait::Promote(job) => {
+                if let Some(error) = error {
+                    if matches!(error, StorageError::SourceMissing | StorageError::Corrupt) {
+                        // A missing staged original can still be fetched on the next tap.
+                        self.change_download(job, |file| file.reuse_upload = false);
+                    }
+                    self.download_storage_failed(job, error);
+                } else {
+                    self.change_download(job, |file| {
+                        file.reuse_upload = false;
+                        file.written.extend(0..file.info.chunks);
+                        file.status = TransferStatus::Available;
                     });
                 }
             }
@@ -11206,14 +11266,48 @@ impl Client {
         );
         let allocated = succeeded.map(|_| entry.payload.allocated.clone());
         if succeeded.is_some() || status == OutboxStatus::Discarded {
-            storage.file_cleanup.extend(
-                entry
-                    .payload
-                    .uploads
-                    .iter()
-                    .filter(|file| file.staged)
-                    .map(|file| file.job),
-            );
+            let topic = match &entry.payload.intent {
+                OutboxIntent::User { command, .. } => match command.as_ref() {
+                    Command::SendAttachments { topic, .. } => *topic,
+                    _ => None,
+                },
+                _ => None,
+            };
+            for file in entry.payload.uploads.iter().filter(|file| file.staged) {
+                if let (Some(Some(seq)), Some(chat), Some(order)) =
+                    (succeeded, chat, storage.order.checked_add(1))
+                {
+                    let attachment = Attachment {
+                        chat,
+                        seq,
+                        file: file.info.id,
+                    };
+                    if !storage.downloads.contains_key(&file.job)
+                        && !storage
+                            .downloads
+                            .values()
+                            .any(|item| item.attachment == attachment)
+                    {
+                        storage.order = order;
+                        storage.downloads.insert(
+                            file.job,
+                            DownloadPayload {
+                                order,
+                                attachment,
+                                topic,
+                                info: file.info.clone(),
+                                written: Default::default(),
+                                status: TransferStatus::Queued,
+                                retry: 0,
+                                reuse_upload: true,
+                            },
+                        );
+                        storage.download_changes.insert(file.job);
+                        continue;
+                    }
+                }
+                storage.file_cleanup.insert(file.job);
+            }
         }
         if succeeded.is_some()
             || failed

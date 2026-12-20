@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice message review</title>
+  <link rel="stylesheet" href="chat.css">
+  <style>
+    @font-face {
+      font-family: VoiceVazir;
+      src: url("../welcome/fonts/Vazir-Variable.woff2") format("woff2");
+      font-weight: 100 900;
+      unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+    }
+    body { font-family: VoiceVazir, Roboto, sans-serif; }
+    main { width: min(100% - 28px, 800px); max-width: none; margin-block: 28px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+    h1 { font-size: 23px; margin: 0; }
+    h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+    .samples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 20px; }
+    .sample { padding: 16px; border: 1px solid var(--border); background: var(--page); border-radius: 20px; }
+    .thread { background: var(--timeline); border-radius: 14px; padding: 14px 12px; display: flex; flex-direction: column; gap: 10px; min-height: 187px; }
+    .note {
+      width: min(264px, 100%); background: var(--incoming); color: var(--text); box-shadow: inset 0 0 0 1px var(--voice-edge);
+      border-radius: 18px 18px 18px 6px; align-self: flex-start; direction: ltr; padding: 7px 10px;
+      --voice-accent: #245594; --voice-edge: #d3dce9; --voice-action: #4576c4; --voice-on-action: white;
+      --voice-meta: #556578; --voice-seen: #1261c5; --voice-wave: #8096b5;
+    }
+    .note.out { align-self: flex-end; background: var(--sent); color: var(--sent-ink); border-radius: 18px 18px 6px 18px; box-shadow: none; }
+    .thread[dir="rtl"] .note { align-self: flex-end; }
+    .thread[dir="rtl"] .note.out { align-self: flex-start; }
+    [data-theme="dark"] .note {
+      --voice-accent: #a9ccff; --voice-edge: #304050; --voice-action: #a9ccff; --voice-on-action: #141b24;
+      --voice-meta: #c3d1e4; --voice-seen: #8bc4ff; --voice-wave: #91a6c4;
+    }
+    .voice-controls { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: start; gap: 9px; }
+    .action { width: 44px; height: 44px; border: 0; padding: 0; border-radius: 50%; display: grid; place-items: center; color: var(--voice-on-action); background: var(--voice-action); }
+    .action.download { color: var(--voice-accent); background: color-mix(in srgb, var(--voice-accent) 15%, var(--incoming)); }
+    .action svg { width: 22px; height: 22px; }
+    .stamp, .voice-meta { font-size: 10.8px; font-variant-numeric: tabular-nums; color: var(--voice-meta); }
+    .stamp { display: inline-flex; gap: 2px; align-items: center; white-space: nowrap; font-size: 9.9px; }
+    .stamp svg { width: 20px; height: 16px; color: var(--voice-seen); }
+    .voice-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 19px; }
+    .note:not(.current) .voice-meta { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; }
+    .voice-meta > .stamp { grid-column: 3; align-self: end; min-height: 19px; }
+    .voice-duration { display: flex; align-items: center; min-height: 19px; }
+    .track { position: relative; height: 26px; display: grid; align-items: center; }
+    .track svg { width: 100%; height: 22px; display: block; color: var(--voice-wave); }
+    .track .played { color: var(--voice-accent); clip-path: inset(0 calc(100% - var(--played, 0%)) 0 0); position: absolute; }
+    .track input { position: absolute; inset: 0; width: 100%; opacity: 0; margin: 0; cursor: pointer; }
+    .track:focus-within { outline: 2px solid var(--voice-accent); outline-offset: 2px; border-radius: 4px; }
+    .current { padding-bottom: 3px; }
+    .current .voice-controls { align-items: center; min-height: 51px; }
+    .current > .stamp { display: flex; min-height: 26px; justify-content: flex-end; }
+    .current > .stamp svg { color: var(--voice-meta); }
+    .current .track svg { height: 14px; }
+    .reaction-list { display: flex; flex-wrap: wrap; gap: 4px; }
+    .reaction { display: flex; align-items: center; width: max-content; height: 19px; background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 22px; padding: 0 8px; font-size: 13px; }
+    .reaction-switch { display: flex; gap: 6px; align-items: center; margin-top: 12px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+    <symbol id="play" viewBox="0 0 24 24"><path d="M8 5a1 1 0 0 0-1.6.9v12.2a1 1 0 0 0 1.6.9l10.2-6.1a1 1 0 0 0 0-1.8Z" fill="currentColor"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v11m-4-4 4 4 4-4M5 15v4h14v-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="checks" viewBox="0 0 30 24"><path d="m18 6-11 11-5-5m23.5-5.5-11 11-1.5-1.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <h1 data-copy="title">Voice notes</h1>
+      <div class="controls">
+        <button id="theme" type="button">Dark</button>
+        <button id="language" type="button" lang="fa">فارسی</button>
+      </div>
+    </header>
+    <div class="samples">
+      <section class="sample">
+        <h2 data-copy="current">Current layout</h2>
+        <div class="thread">
+          <div class="note out current">
+            <div class="voice-controls">
+              <span class="action download"><svg aria-hidden="true"><use href="#download"></use></svg></span>
+              <div><div class="track" data-wave></div><div class="voice-meta">0:04</div></div>
+            </div>
+            <span class="stamp">17:33<svg aria-hidden="true"><use href="#checks"></use></svg></span>
+          </div>
+        </div>
+      </section>
+      <section class="sample">
+        <h2 data-copy="proposal">Compact proposal</h2>
+        <div class="thread">
+          <div class="note out">
+            <div class="voice-controls">
+              <button id="toggle" type="button" class="action" aria-label="Play preview"><svg aria-hidden="true"><use href="#play"></use></svg></button>
+              <div>
+                <div class="track" id="progress" data-wave><input id="seek" type="range" min="0" max="4" step=".01" value="0" aria-label="Playback position"></div>
+                <div class="voice-meta">
+                  <span class="voice-duration" id="duration">0:04</span>
+                  <div class="reaction-list" id="reaction" hidden><span class="reaction">👍</span></div>
+                  <span class="stamp">17:33<svg aria-hidden="true"><use href="#checks"></use></svg></span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="note">
+            <div class="voice-controls">
+              <span class="action download"><svg aria-hidden="true"><use href="#download"></use></svg></span>
+              <div><div class="track" data-wave></div><div class="voice-meta"><span class="voice-duration">0:21</span><span class="stamp">17:35</span></div></div>
+            </div>
+          </div>
+        </div>
+        <label class="reaction-switch"><input id="show-reaction" type="checkbox"><span data-copy="reaction">Show a reaction</span></label>
+      </section>
+    </div>
+  </main>
+  <script>
+    const q = (selector) => document.querySelector(selector);
+    const root = document.documentElement;
+    const query = new URLSearchParams(location.search);
+    const strings = {
+      en: { title: 'Voice notes', current: 'Current layout', proposal: 'Compact proposal', reaction: 'Show a reaction', play: 'Play preview', pause: 'Pause preview', seek: 'Playback position', light: 'Light', dark: 'Dark' },
+      fa: { title: 'پیام‌های صوتی', current: 'طرح فعلی', proposal: 'طرح جمع‌وجور', reaction: 'نمایش واکنش', play: 'پخش نمونه', pause: 'مکث نمونه', seek: 'موقعیت پخش', light: 'روشن', dark: 'تیره' },
+    };
+    let lang = query.get('lang') === 'fa' ? 'fa' : 'en';
+    root.dataset.theme = query.get('theme') === 'dark' ? 'dark' : 'light';
+    const amplitudes = [2,3,6,9,5,4,12,16,11,8,13,7,5,10,14,10,6,3,5,12,16,19,13,10,6,11,16,8,11,7,5,10,6,3,6,9,13,8,4,2];
+    const svg = (played) => `<svg class="${played ? 'played' : ''}" viewBox="0 0 160 22" preserveAspectRatio="none" aria-hidden="true"><path d="${amplitudes.map((amplitude, i) => `M${2+i*4} ${11-amplitude/2}v${amplitude}`).join('')}" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/></svg>`;
+    document.querySelectorAll('[data-wave]').forEach((track) => track.insertAdjacentHTML('afterbegin', svg(false) + (track.id === 'progress' ? svg(true) : '')));
+    const seek = q('#seek');
+    const toggle = q('#toggle');
+    let running = false;
+    let last = 0;
+    let frame = 0;
+
+    function copy() {
+      const current = strings[lang];
+      root.lang = lang;
+      root.dir = lang === 'fa' ? 'rtl' : 'ltr';
+      document.querySelectorAll('.thread').forEach((thread) => thread.dir = root.dir);
+      document.querySelectorAll('[data-copy]').forEach((node) => node.textContent = current[node.dataset.copy]);
+      q('#theme').textContent = current[root.dataset.theme === 'dark' ? 'light' : 'dark'];
+      q('#language').textContent = lang === 'fa' ? 'English' : 'فارسی';
+      q('#language').lang = lang === 'fa' ? 'en' : 'fa';
+      seek.setAttribute('aria-label', current.seek);
+      toggle.setAttribute('aria-label', current[running ? 'pause' : 'play']);
+    }
+    function position() {
+      q('#progress').style.setProperty('--played', `${Number(seek.value) * 25}%`);
+      q('#duration').textContent = Number(seek.value) > 0 ? `0:0${Math.floor(Number(seek.value))}` : '0:04';
+    }
+    function tick(now) {
+      if (!running) return;
+      if (last) seek.value = Math.min(4, Number(seek.value) + (now - last) / 1000);
+      last = now;
+      position();
+      if (Number(seek.value) >= 4) toggle.click();
+      else frame = requestAnimationFrame(tick);
+    }
+    toggle.onclick = () => {
+      running = !running;
+      if (running) {
+        if (Number(seek.value) >= 4) seek.value = 0;
+        last = 0;
+        frame = requestAnimationFrame(tick);
+      } else {
+        cancelAnimationFrame(frame);
+      }
+      toggle.querySelector('use').setAttribute('href', running ? '#pause' : '#play');
+      copy();
+    };
+    seek.oninput = position;
+    q('#show-reaction').onchange = (event) => q('#reaction').hidden = !event.target.checked;
+    q('#theme').onclick = () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'; copy(); };
+    q('#language').onclick = () => { lang = lang === 'fa' ? 'en' : 'fa'; copy(); };
+    copy();
+  </script>
+</body>
+</html>

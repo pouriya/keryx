@@ -105,10 +105,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.FirstBaseline
+import androidx.compose.ui.layout.HorizontalAlignmentLine
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.MeasurePolicy
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.VerticalAlignmentLine
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -125,6 +130,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
@@ -152,6 +158,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Popup
@@ -363,6 +370,19 @@ internal fun ChatScreen(
     var modal by remember { mutableStateOf<Modal?>(null) }
     var graphViewer by remember(talk.chat) { mutableStateOf<GraphPicture?>(null) }
     var toast by remember { mutableStateOf<String?>(null) }
+    val reactionLimit = stringResource(R.string.chat_reaction_limit)
+
+    fun react(
+        bubble: Bubble,
+        emoji: String,
+    ) {
+        val chips = talk.chips(bubble)
+        if (chips.size < REACTION_LIMIT || chips.take(REACTION_LIMIT).any { it.emoji == emoji }) {
+            onReact(bubble, emoji)
+        } else {
+            toast = reactionLimit
+        }
+    }
     var flash by remember { mutableStateOf<String?>(null) }
     val state = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -685,8 +705,9 @@ internal fun ChatScreen(
             last >= state.layoutInfo.totalItemsCount - 3
         }
     }
-    LaunchedEffect(atTop, talk.bubbles.size, talk.hasOlder) {
-        if (atTop && talk.hasOlder && talk.bubbles.isNotEmpty()) onOlder()
+    LaunchedEffect(atTop, rows.size, talk.hasOlder, talk.pagesLoaded) {
+        // A page may contain only changes to messages, with no row that can be scrolled.
+        if (talk.hasOlder && (atTop || rows.isEmpty())) onOlder()
     }
 
     fun jump(seq: Long) {
@@ -709,7 +730,7 @@ internal fun ChatScreen(
             state.animateScrollToItem(at)
         }
     }
-    LaunchedEffect(talk.seeking, rows, talk.hasOlder, talk.paged) {
+    LaunchedEffect(talk.seeking, rows, talk.hasOlder, talk.pagesLoaded) {
         val seq = talk.seeking ?: return@LaunchedEffect
         // A chat opened at a message, from search, waits for its first page before looking further up.
         if (!talk.paged) return@LaunchedEffect
@@ -845,7 +866,7 @@ internal fun ChatScreen(
                                                 if (yours != null) {
                                                     onUnreact(yours)
                                                 } else {
-                                                    onReact(row.bubble, chip.emoji)
+                                                    react(row.bubble, chip.emoji)
                                                 }
                                             }
                                         },
@@ -885,7 +906,6 @@ internal fun ChatScreen(
                                     }
                                 MessageRow(
                                     bubble = bubble,
-                                    joined = row.joined,
                                     type = type,
                                     me = me,
                                     people = people,
@@ -932,7 +952,7 @@ internal fun ChatScreen(
                                             if (yours != null) {
                                                 onUnreact(yours)
                                             } else {
-                                                onReact(bubble, chip.emoji)
+                                                react(bubble, chip.emoji)
                                             }
                                         }
                                     },
@@ -1142,7 +1162,7 @@ internal fun ChatScreen(
             if (shown is Modal.Picker) {
                 EmojiSheet(reactions, ink, dark, onClose = { modal = null }) { emoji ->
                     modal = null
-                    onReact(shown.bubble, emoji)
+                    react(shown.bubble, emoji)
                 }
                 return@let
             }
@@ -1161,7 +1181,7 @@ internal fun ChatScreen(
                                 ink = ink,
                                 onPick = { emoji ->
                                     modal = null
-                                    onReact(bubble, emoji)
+                                    react(bubble, emoji)
                                 },
                                 onMore = {
                                     onEmoji()
@@ -1573,7 +1593,6 @@ private fun DayRow(
 @Composable
 private fun MessageRow(
     bubble: Bubble,
-    joined: Boolean,
     type: Int,
     me: String?,
     people: Map<String, AccountBrief>,
@@ -1622,11 +1641,14 @@ private fun MessageRow(
             flashing -> accent.copy(alpha = 0.28f)
             else -> Color.Transparent
         }
-    val maxWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
+    val maxWidth = maxOf(reactionBubbleWidth, (LocalConfiguration.current.screenWidthDp * 0.78f).dp)
     val hasFiles = bubble.files.isNotEmpty() && !bubble.locked
     val attachedWidth = if (hasFiles) attachmentBubbleWidth(bubble.files.first().kind) else null
+    val voice = hasFiles && bubble.files.first().kind == 1
     val side = if (hasFiles) 0.dp else 11.dp
-    val bottom = 3.dp
+    val bottom = messageStampBottom
+    val tightStamp = voice || !bubble.text.isNullOrBlank()
+    var stampWidth by remember { mutableIntStateOf(0) }
     val fill =
         if (bubble.mine) {
             sentMessageFill(dark)
@@ -1638,15 +1660,25 @@ private fun MessageRow(
         }
     val shape = chatBubbleShape(bubble.mine)
     val onFill = if (bubble.mine && dark) Color.White else ink.text
-    val quiet = chatMeta(dark, bubble.mine)
+    val quiet =
+        when {
+            !voice -> chatMeta(dark, bubble.mine)
+            dark -> Color(0xFFC3D1E4)
+            else -> lightChatMeta
+        }
     val stamp: @Composable () -> Unit = {
-        MessageStamp(bubble, type, me, marks, dark, quiet, selecting, onTime, showDate)
+        MessageStamp(
+            bubble, type, me, marks, dark, quiet, selecting, onTime, showDate,
+            compact = voice,
+            tight = tightStamp,
+            modifier = Modifier.onSizeChanged { stampWidth = it.width },
+        )
     }
     Box(
         Modifier
             .fillMaxWidth()
             .background(tint)
-            .padding(top = if (joined) 3.dp else 7.dp)
+            .padding(top = reactionClearance)
             .pointerInput(bubble.key, selecting) {
                 detectTapGestures(
                     onTap = { if (selecting) onSelect() else onOpen() },
@@ -1696,161 +1728,155 @@ private fun MessageRow(
                 }
                 if (bubble.mine) Spacer(Modifier.weight(1f))
             }
-            val sticker = bubble.sticker
-            if (sticker != null && !bubble.locked) {
-                StickerBubble(bubble, sticker, me, people, talk, selecting, stickers, ink, {}, onSelect, onJump, stamp) {
-                    Chips(chips, onBubble = false, mine = false, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
+            ReactionFrame(
+                chips,
+                Modifier.widthIn(min = reactionBubbleWidth, max = maxWidth),
+                { stampWidth },
+                dark,
+                !selecting,
+                onChip,
+            ) {
+                val sticker = bubble.sticker
+                if (sticker != null && !bubble.locked) {
+                    StickerBubble(bubble, sticker, me, people, talk, selecting, stickers, ink, {}, onSelect, onJump, stamp)
+                    return@ReactionFrame
                 }
-                return@Row
-            }
-            val suggestion = bubble.suggestion
-            if (suggestion != null && !bubble.locked) {
-                SuggestionBubble(
-                    bubble, suggestion, talk, me, people, selecting, dark, ink, fill, onFill, quiet,
-                    {}, onSelect, onCopy, onJump, onAccept, onDecline, onFolder, stamp,
-                ) {
-                    Chips(chips, onBubble = true, mine = bubble.mine, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
-                }
-                return@Row
-            }
-            Layout(
-                modifier =
-                    Modifier
-                        .then(
-                            if (attachedWidth != null) {
-                                Modifier.width(
-                                    attachedWidth.coerceAtMost(maxWidth),
-                                )
-                            } else {
-                                Modifier.widthIn(max = maxWidth)
-                            },
-                        )
-                        .clip(shape)
-                        .background(fill)
-                        .then(
-                            if (!bubble.mine && !mentioned) {
-                                Modifier.border(1.dp, chatIncomingEdge(dark), shape)
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .pointerInput(bubble.key, selecting, onCallDetail) {
-                            // Only the row's empty part opens the options, chosen by the author; the bubble's
-                            // own parts keep their taps, and one this device cannot open still says why.
-                            detectTapGestures(
-                                onTap = {
-                                    if (selecting) {
-                                        onSelect()
-                                    } else if (onCallDetail != null) {
-                                        onCallDetail()
-                                    } else if (bubble.locked || bubble.kind == CONTENT_ACTIVITY) {
-                                        onOpen()
-                                    }
-                                },
-                                onLongPress = { if (!selecting) onSelect() },
-                            )
-                        }.then(
-                            if (onCallDetail != null && !selecting) {
-                                Modifier.semantics {
-                                    onClick {
-                                        onCallDetail()
-                                        true
-                                    }
-                                }
-                            } else {
-                                Modifier
-                            },
-                        ).padding(horizontal = side).padding(top = if (hasFiles) 0.dp else 7.dp, bottom = bottom),
-                measurePolicy = messageLayout(side, bottom),
-                content = {
-                    if (name != null) {
-                        BidiLabel(
-                            bidiName(name),
-                            Modifier
-                                .padding(
-                                    start = if (hasFiles) 8.dp else 0.dp,
-                                    top = if (hasFiles) 5.dp else 0.dp,
-                                    bottom = 2.dp,
-                                )
-                                .then(
-                                    if (onName != null && !selecting) {
-                                        Modifier.clickable(
-                                            role = Role.Button,
-                                            onClick = onName,
-                                        )
-                                    } else {
-                                        Modifier
-                                    },
-                                ),
-                            color = nameColor(bubble.account, dark),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
-                        Box(
-                            Modifier.padding(
-                                start = if (hasFiles) 8.dp else 0.dp,
-                                end = if (hasFiles) 8.dp else 0.dp,
-                                top = if (hasFiles) 5.dp else 0.dp,
-                            ),
-                        ) {
-                            Quote(bubble, talk, me, people, bubble.mine && (!hasFiles || dark), ink, onJump)
-                        }
-                    }
-                    val answerable = !bubble.mine && bubble.seq != null && talk.answerTo(bubble.seq, mine = true) == null
-                    val open = if (bubble.locked) onOpen else ({})
-                    if (hasFiles) {
-                        val sender = if (bubble.mine) stringResource(R.string.chat_you) else nameOf(bubble, me, people)
-                        AttachmentBubble(
-                            AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
-                            onFill,
-                            quiet,
-                            selecting,
-                            attachments,
-                            onReadCaption,
-                        )
-                    } else if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
-                        Column {
-                            GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onReadCaption, onGraph, onViewGraph)
-                        }
-                    } else {
-                        Content(
-                            bubble,
-                            quiet,
-                            onFill,
-                            selecting,
-                            open,
-                            onSelect,
-                            onCopy,
-                            talk,
-                            answerable,
-                            onAnswer,
-                            onJump,
-                            onPlayCall,
-                        )
-                    }
-                    Chips(
-                        chips,
-                        onBubble = !hasFiles || dark,
-                        mine = bubble.mine,
-                        dark = dark,
-                        ink = ink,
-                        enabled = !selecting,
-                        onChip = onChip,
-                        modifier = Modifier.layoutId(REACTIONS_ID).then(if (hasFiles) Modifier.absolutePadding(left = 11.dp) else Modifier),
-                        inFooter = true,
+                val suggestion = bubble.suggestion
+                if (suggestion != null && !bubble.locked) {
+                    SuggestionBubble(
+                        bubble, suggestion, talk, me, people, selecting, dark, ink, fill, onFill, quiet,
+                        {}, onSelect, onCopy, onJump, onAccept, onDecline, onFolder, stamp,
                     )
-                    Box(Modifier.layoutId(TIME_ID).then(if (hasFiles) Modifier.absolutePadding(right = 11.dp) else Modifier)) { stamp() }
-                    if (activityFooter != null) {
-                        ActivityFoot(activityFooter, bubble.mine, onFill, !selecting)
-                    } else if (replies != null) {
-                        ThreadFoot(replies, bubble.mine, onFill, !selecting, onThread)
-                    }
-                },
-            )
+                    return@ReactionFrame
+                }
+                Layout(
+                    modifier =
+                        Modifier
+                            .then(
+                                if (attachedWidth != null) {
+                                    Modifier.width(
+                                        attachedWidth.coerceAtMost(maxWidth),
+                                    )
+                                } else {
+                                    Modifier.widthIn(max = maxWidth)
+                                },
+                            )
+                            .clip(shape)
+                            .background(fill)
+                            .then(
+                                if (!bubble.mine && !mentioned) {
+                                    Modifier.border(1.dp, chatIncomingEdge(dark), shape)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .pointerInput(bubble.key, selecting, onCallDetail) {
+                                // Only the row's empty part opens the options, chosen by the author; the bubble's
+                                // own parts keep their taps, and one this device cannot open still says why.
+                                detectTapGestures(
+                                    onTap = {
+                                        if (selecting) {
+                                            onSelect()
+                                        } else if (onCallDetail != null) {
+                                            onCallDetail()
+                                        } else if (bubble.locked || bubble.kind == CONTENT_ACTIVITY) {
+                                            onOpen()
+                                        }
+                                    },
+                                    onLongPress = { if (!selecting) onSelect() },
+                                )
+                            }.then(
+                                if (onCallDetail != null && !selecting) {
+                                    Modifier.semantics {
+                                        onClick {
+                                            onCallDetail()
+                                            true
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            ).padding(horizontal = side).padding(top = if (hasFiles) 0.dp else 7.dp, bottom = bottom),
+                    measurePolicy = messageLayout(side, bottom),
+                    content = {
+                        if (name != null) {
+                            BidiLabel(
+                                bidiName(name),
+                                Modifier
+                                    .padding(
+                                        start = if (hasFiles) 8.dp else 0.dp,
+                                        top = if (hasFiles) 5.dp else 0.dp,
+                                        bottom = 2.dp,
+                                    )
+                                    .then(
+                                        if (onName != null && !selecting) {
+                                            Modifier.clickable(
+                                                role = Role.Button,
+                                                onClick = onName,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
+                                color = nameColor(bubble.account, dark),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
+                            Box(
+                                Modifier.padding(
+                                    start = if (hasFiles) 8.dp else 0.dp,
+                                    end = if (hasFiles) 8.dp else 0.dp,
+                                    top = if (hasFiles) 5.dp else 0.dp,
+                                ),
+                            ) {
+                                Quote(bubble, talk, me, people, bubble.mine && (!hasFiles || dark), ink, onJump)
+                            }
+                        }
+                        val answerable = !bubble.mine && bubble.seq != null && talk.answerTo(bubble.seq, mine = true) == null
+                        val open = if (bubble.locked) onOpen else ({})
+                        if (hasFiles) {
+                            val sender = if (bubble.mine) stringResource(R.string.chat_you) else nameOf(bubble, me, people)
+                            AttachmentBubble(
+                                AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
+                                onFill,
+                                quiet,
+                                selecting,
+                                attachments,
+                                onReadCaption,
+                            )
+                        } else if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
+                            Column {
+                                GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onReadCaption, onGraph, onViewGraph)
+                            }
+                        } else {
+                            Content(
+                                bubble,
+                                quiet,
+                                onFill,
+                                selecting,
+                                open,
+                                onSelect,
+                                onCopy,
+                                talk,
+                                answerable,
+                                onAnswer,
+                                onJump,
+                                onPlayCall,
+                            )
+                        }
+                        Box(Modifier.layoutId(TIME_ID)) { stamp() }
+                        if (activityFooter != null) {
+                            ActivityFoot(activityFooter, bubble.mine, onFill, !selecting)
+                        } else if (replies != null) {
+                            ThreadFoot(replies, bubble.mine, onFill, !selecting, onThread)
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -1858,28 +1884,134 @@ private fun MessageRow(
 internal const val TEXT_ID = "text"
 internal const val TIME_ID = "time"
 internal const val FOOT_ID = "foot"
-private const val REACTIONS_ID = "reactions"
 
-/** Keep the footer's time at the physical right, with reactions to its left when they fit. */
+private const val REACTION_LIMIT = 5
+private val reactionBubbleWidth = 264.dp
+private val reactionChipHeight = 26.dp
+private val reactionOverhang = reactionChipHeight * 0.4f
+private val reactionClearance = 4.dp
+private val messageStampRight = 7.dp
+private val messageStampBottom = 6.dp
+
+/** Reserve the same row space whether the reaction strip is empty or full. */
+@Composable
+private fun ReactionFrame(
+    chips: List<Chip>,
+    modifier: Modifier,
+    stampWidth: () -> Int,
+    dark: Boolean,
+    enabled: Boolean,
+    onChip: (Chip) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            Box(propagateMinConstraints = true) { content() }
+            if (chips.isNotEmpty()) ReactionStrip(chips, dark, enabled, onChip)
+        },
+    ) { children, constraints ->
+        val overhang = reactionOverhang.roundToPx()
+        val bubble = children.first().measure(constraints.offset(vertical = -overhang))
+        val left = 9.dp.roundToPx()
+        val right = messageStampRight.roundToPx() + maxOf(52.dp.roundToPx(), stampWidth()) + 6.dp.roundToPx()
+        val stripWidth = (bubble.width - left - right).coerceAtLeast(0)
+        val strip = children.getOrNull(1)?.measure(Constraints.fixed(stripWidth, reactionChipHeight.roundToPx()))
+        layout(bubble.width, bubble.height + overhang) {
+            bubble.place(0, 0)
+            strip?.place(left, bubble.height + overhang - strip.height)
+        }
+    }
+}
+
+@Composable
+private fun ReactionStrip(
+    chips: List<Chip>,
+    dark: Boolean,
+    enabled: Boolean,
+    onChip: (Chip) -> Unit,
+) {
+    val colors = ink()
+    val selectedTone = if (dark) Color(0xFF8BC4FF) else Color(0xFF1261C5)
+    Layout(content = {
+        for (chip in chips.take(REACTION_LIMIT)) {
+            val chosen = chip.mine != null
+            val tone = if (chosen) selectedTone else colors.text
+            val showCount = chip.count > 1
+            Box(
+                Modifier.semantics { selected = chosen }
+                    .clickable(enabled = enabled, role = Role.Button) { onChip(chip) },
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(chip.emoji, fontSize = 15.6.sp, lineHeight = 18.sp, maxLines = 1)
+                        if (showCount) {
+                            val count = if (chip.count > 99) "+${exact(99)}" else exact(chip.count.toLong())
+                            Text(
+                                count,
+                                Modifier.absoluteOffset(y = 2.dp),
+                                color = tone,
+                                fontSize = 8.sp,
+                                lineHeight = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                style = messageTimeStyle,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }) { children, constraints ->
+        val gap = 4.dp.roundToPx().coerceAtMost(constraints.maxWidth / (REACTION_LIMIT - 1))
+        val slot = minOf(40.dp.roundToPx(), (constraints.maxWidth - gap * (REACTION_LIMIT - 1)) / REACTION_LIMIT)
+        val chips = children.map { it.measure(Constraints.fixed(slot, constraints.maxHeight)) }
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            chips.forEachIndexed { index, chip -> chip.place(index * (slot + gap), 0) }
+        }
+    }
+}
+
+private val lastMessageRight = VerticalAlignmentLine(::maxOf)
+private val lastMessageBaseline = HorizontalAlignmentLine(::maxOf)
+
+/** Carry the last visible line's physical edge and baseline through the bubble layout. */
+internal fun Modifier.messageLastLine(text: () -> TextLayoutResult?): Modifier =
+    layout { measurable, constraints ->
+        val child = measurable.measure(constraints)
+        val result = text()
+        val last = (result?.lineCount ?: 0) - 1
+        val lines =
+            if (result != null && last >= 0 && !result.isLineEllipsized(last) &&
+                result.getLineEnd(last, visibleEnd = true) > result.getLineStart(last)
+            ) {
+                mapOf(
+                    lastMessageRight to kotlin.math.ceil(result.getLineRight(last)).toInt(),
+                    lastMessageBaseline to result.getLineBaseline(last).roundToInt(),
+                )
+            } else {
+                emptyMap()
+            }
+        layout(child.width, child.height, lines) { child.place(0, 0) }
+    }
+
+/** Fit the timestamp around the final text line independently of reactions. */
 private fun messageLayout(
     sidePadding: Dp,
     bottomPadding: Dp,
 ) = MeasurePolicy { measurables, constraints ->
     val loose = constraints.copy(minWidth = 0, minHeight = 0)
     val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
-    val reactionsAt = measurables.indexOfFirst { it.layoutId == REACTIONS_ID }
     val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
     val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
-    val time = measurables[timeAt].measure(loose)
-    val reactions = measurables.getOrNull(reactionsAt)?.measure(loose)
+    val time = measurables.getOrNull(timeAt)?.measure(loose)
     val side = sidePadding.roundToPx()
-    val gap = 8.dp.roundToPx()
-    val footerWidth = time.width + (reactions?.let { it.width + gap } ?: 0)
     val placeables = arrayOfNulls<Placeable>(measurables.size)
-    var width = footerWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+    var width = (time?.width ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
     var height = 0
     for ((index, measurable) in measurables.withIndex()) {
-        if (index == timeAt || index == reactionsAt || index == footAt || index == textAt) continue
+        if (index == timeAt || index == footAt || index == textAt) continue
         val child = measurable.measure(loose)
         placeables[index] = child
         width = maxOf(width, child.width)
@@ -1891,15 +2023,28 @@ private fun messageLayout(
         width = text.width
         height += text.height
     }
-    val split = reactions != null && footerWidth > width
-    val footerHeight = if (split) time.height + reactions.height else maxOf(time.height, reactions?.height ?: 0)
-    val footerTop = height + 2.dp.roundToPx()
-    height = footerTop + footerHeight
     val foot =
         measurables.getOrNull(footAt)?.let {
             width = maxOf(width, it.maxIntrinsicWidth(Constraints.Infinity) - 2 * side).coerceAtMost(constraints.maxWidth)
             it.measure(Constraints.fixedWidth(width + 2 * side))
         }
+    val stampLeft = width + side - messageStampRight.roundToPx() - (time?.width ?: 0)
+    val last = placeables.lastOrNull { it != null }
+    val lineRight = last?.get(lastMessageRight) ?: AlignmentLine.Unspecified
+    val lineBaseline = last?.get(lastMessageBaseline) ?: AlignmentLine.Unspecified
+    val timeBaseline = time?.get(FirstBaseline) ?: AlignmentLine.Unspecified
+    val sharesLine =
+        last != null && lineRight != AlignmentLine.Unspecified && lineBaseline != AlignmentLine.Unspecified &&
+            timeBaseline != AlignmentLine.Unspecified && lineRight + 6.dp.roundToPx() <= stampLeft
+    val stampTop =
+        if (sharesLine) {
+            (height - last.height + lineBaseline - timeBaseline).coerceAtLeast(0)
+        } else {
+            height + 2.dp.roundToPx()
+        }
+    val stampBottom = stampTop + (time?.height ?: 0)
+    val linePadding = if (sharesLine) 10.dp.roundToPx() else 0
+    height = maxOf(height + linePadding, stampBottom)
     val footTop = height + 7.dp.roundToPx()
     if (foot != null) height = footTop + foot.height - bottomPadding.roundToPx()
     layout(width, height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
@@ -1908,8 +2053,7 @@ private fun messageLayout(
             child.placeRelative(0, top)
             top += child.height
         }
-        reactions?.place(0, footerTop + if (split) 0 else (footerHeight - reactions.height) / 2)
-        time.place(width - time.width, footerTop + if (split) footerHeight - time.height else (footerHeight - time.height) / 2)
+        time?.place(width + side - messageStampRight.roundToPx() - time.width, stampTop)
         foot?.place(-side, footTop)
     }
 }
@@ -2076,13 +2220,18 @@ private fun MessageStamp(
     selecting: Boolean,
     onTime: () -> Unit,
     showDate: Boolean,
+    compact: Boolean = false,
+    tight: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val edited = stringResource(R.string.chat_edited)
     val failed = stringResource(R.string.chat_not_sent)
     val uiRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val height = if (tight) 19.dp else 24.dp
+    val size = if (compact) 10.sp else 11.sp
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
-            Modifier.heightIn(min = 24.dp),
+            modifier.heightIn(min = height),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -2090,7 +2239,7 @@ private fun MessageStamp(
                 Text(
                     failed,
                     color = if (dark) Color(0xFFFF8A8A) else ink().danger,
-                    fontSize = 11.sp,
+                    fontSize = size,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = if (uiRtl) keryxVazir else FontFamily.SansSerif,
                 )
@@ -2101,7 +2250,7 @@ private fun MessageStamp(
                     edited,
                     Modifier.weight(1f, fill = false).padding(end = 2.dp),
                     color = tone,
-                    fontSize = 11.sp,
+                    fontSize = size,
                     fontFamily = if (uiRtl) keryxVazir else FontFamily.SansSerif,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -2110,16 +2259,16 @@ private fun MessageStamp(
             val time = timeOf(bubble.at)
             val label = if (showDate) "${DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(dayOf(bubble.at))} $time" else time
             Box(
-                Modifier.widthIn(min = 35.dp).heightIn(min = 24.dp)
+                Modifier.heightIn(min = height)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = !selecting && bubble.seq != null, role = Role.Button, onClick = onTime)
                     .padding(horizontal = 2.dp)
                     .then(if (showDate) Modifier.weight(1f, fill = false) else Modifier),
                 contentAlignment = Alignment.CenterEnd,
             ) {
-                Text(label, color = tone, fontSize = 11.sp, fontWeight = FontWeight.Medium, style = messageTimeStyle)
+                Text(label, color = tone, fontSize = size, fontWeight = FontWeight.Medium, style = messageTimeStyle)
             }
-            if (bubble.mine) MessageReceipt(bubble.seq, type, me, marks, dark, tone)
+            if (bubble.mine) MessageReceipt(bubble.seq, type, me, marks, dark, tone, height)
         }
     }
 }
@@ -2132,6 +2281,7 @@ private fun MessageReceipt(
     marks: List<MarkItem>,
     dark: Boolean,
     tone: Color,
+    height: Dp,
 ) {
     // Direct chats and groups count the first recipient. Channels show server acceptance.
     val seen = seq != null && (type == 1 || type == 2) && marks.any { it.account != me && (it.seen_seq ?: 0) >= seq }
@@ -2152,7 +2302,7 @@ private fun MessageReceipt(
             else -> lightChatMeta
         }
     Box(
-        Modifier.size(20.dp, 24.dp).semantics { contentDescription = description },
+        Modifier.size(20.dp, height).semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
         if (seq == null) Clock(color) else Checks(color, two = received || seen, endPadding = 0.dp)
@@ -2351,6 +2501,7 @@ private fun GraphContent(
             onReadCaption.takeUnless { selecting },
             Modifier.fillMaxWidth().padding(top = 6.dp),
             link = chatLink(dark),
+            shareTime = true,
         )
     }
 }
@@ -2669,7 +2820,7 @@ private fun CopyText(
     val currentCopy by rememberUpdatedState(onCopy)
     Text(
         styled,
-        modifier.clearAndSetSemantics { this.text = AnnotatedString(text) }
+        modifier.messageLastLine { layout }.clearAndSetSemantics { this.text = AnnotatedString(text) }
             .pointerInput(taps, selecting, uri) {
                 detectTapGestures(
                     onTap = { point ->
@@ -3558,7 +3709,6 @@ private fun SuggestionBubble(
     onDecline: () -> Unit,
     onFolder: (String) -> Unit,
     stamp: @Composable () -> Unit,
-    chips: @Composable () -> Unit,
 ) {
     val own = bubble.mine
     val tint =
@@ -3599,7 +3749,7 @@ private fun SuggestionBubble(
                     onTap = { if (selecting) onSelect() else onOpen() },
                     onLongPress = { if (!selecting) onSelect() },
                 )
-            }.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 3.dp),
+            }.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = messageStampBottom),
     ) {
         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(28.dp).clip(CircleShape).background(badge), contentAlignment = Alignment.Center) {
@@ -3778,8 +3928,7 @@ private fun SuggestionBubble(
                 }
             }
         }
-        chips()
-        Box(Modifier.align(AbsoluteAlignment.Right).padding(top = 2.dp)) { stamp() }
+        Box(Modifier.align(AbsoluteAlignment.Right).absoluteOffset(x = 5.dp).padding(top = 2.dp)) { stamp() }
     }
 }
 
@@ -3829,7 +3978,6 @@ private fun StickerBubble(
     onSelect: () -> Unit,
     onJump: (Long) -> Unit,
     stamp: @Composable () -> Unit,
-    chips: @Composable () -> Unit,
 ) {
     val side = minOf(STICKER_SIDE.dp, (LocalConfiguration.current.screenWidthDp * 0.78f).dp)
     Column(
@@ -3845,7 +3993,8 @@ private fun StickerBubble(
         if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
             Quote(bubble, talk, me, people, false, ink, onJump)
         }
-        Box(Modifier.size(side)) {
+        val align = if (bubble.mine) AbsoluteAlignment.Right else AbsoluteAlignment.Left
+        Box(Modifier.size(side).align(align)) {
             if (stickers.gone(sticker)) {
                 val line = ink.muted
                 Box(
@@ -3872,9 +4021,8 @@ private fun StickerBubble(
                 StickerArt(stickers.file(sticker), side)
             }
         }
-        chips()
         Box(
-            Modifier.align(AbsoluteAlignment.Right).padding(top = 2.dp)
+            Modifier.align(AbsoluteAlignment.Right).absolutePadding(right = messageStampRight).padding(top = 2.dp)
                 .background(if (isDark()) Color(0xFF1E2833) else Color(0xFFF1F3F6), RoundedCornerShape(16.dp))
                 .padding(horizontal = 4.dp),
         ) { stamp() }
@@ -4070,7 +4218,7 @@ private fun Chips(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        for (chip in list) {
+        for (chip in list.take(REACTION_LIMIT)) {
             val yours = chip.mine != null
             val back =
                 when {
@@ -4080,7 +4228,7 @@ private fun Chips(
                 }
             Row(
                 Modifier
-                    .height(26.dp)
+                    .height(reactionChipHeight)
                     .clip(RoundedCornerShape(13.dp))
                     .background(back)
                     .clickable(enabled = enabled, role = Role.Button) { onChip(chip) }

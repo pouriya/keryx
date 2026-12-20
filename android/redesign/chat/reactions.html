@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat reactions</title>
+  <link rel="stylesheet" href="chat.css">
+  <style>
+    @font-face {
+      font-family: ReactionVazir;
+      src: url("../welcome/fonts/Vazir-Variable.woff2") format("woff2");
+      font-weight: 100 900;
+      unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+    }
+    :root {
+      --meta: #556578;
+      --read: #1261c5;
+      --wave: #8096b5;
+      --play: #4576c4;
+      --on-play: #fff;
+      --chip-height: 26px;
+      --chip-overhang: calc(var(--chip-height) * .4);
+      --clearance: 4px;
+      --chat-gap: calc(var(--chip-overhang) + var(--clearance));
+      --bubble-min: 264px;
+      --stamp-width: 52px;
+      --stamp-right: 7px;
+      --stamp-bottom: 6px;
+      --stamp-clearance: 6px;
+    }
+    :root[data-theme="dark"] {
+      --meta: #c3d1e4;
+      --read: #8bc4ff;
+      --wave: #91a6c4;
+      --play: #a9ccff;
+      --on-play: #141b24;
+    }
+    body { font-family: ReactionVazir, Roboto, sans-serif; }
+    main { width: min(100% - 24px, 430px); margin-block: 28px; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-block-end: 14px; }
+    h1 { margin: 0; font-size: 22px; }
+    .controls button { border-radius: 12px; }
+    .demo { overflow: hidden; border-radius: 20px; border: 1px solid var(--border); background: var(--page); }
+    .demo-controls { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px; }
+    .demo-controls strong { font-size: 13px; }
+    .choices { direction: ltr; display: flex; padding: 3px; border-radius: 14px; gap: 2px; background: var(--timeline); }
+    .choices button { width: 30px; height: 32px; border: 0; border-radius: 11px; background: transparent; }
+    .choices button[aria-pressed="true"] { background: var(--play); color: var(--on-play); }
+    .messages { direction: ltr; display: flex; flex-direction: column; gap: var(--chat-gap); border-top: 1px solid var(--border); background: var(--timeline); padding: 18px 11px calc(13px + var(--chat-gap)); }
+    .example { position: relative; align-self: flex-start; width: min(var(--bubble-min), 100%); }
+    .example.out { align-self: flex-end; }
+    .example.wide { width: min(320px, 100%); }
+    .chat-note {
+      position: relative; background: var(--incoming); border-radius: 18px 18px 18px 6px;
+      box-shadow: inset 0 0 0 1px var(--incoming-border); padding: 9px 10px 27px;
+    }
+    .out .chat-note { background: var(--sent); color: var(--sent-ink); border-radius: 18px 18px 6px 18px; box-shadow: none; }
+    .chat-note p { margin: 0; text-align: start; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+    .voice { padding-block: 7px 16px; }
+    .chat-note.inline-time { padding-bottom: 16px; }
+    .voice-controls { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; gap: 9px; }
+    .play-button { display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 50%; background: var(--play); color: var(--on-play); }
+    .play-button i { display: block; width: 15px; height: 17px; margin-left: 2px; background: currentColor; clip-path: polygon(3% 0, 100% 50%, 3% 100%); }
+    .play-button[aria-pressed="true"] i { margin-left: 0; clip-path: polygon(0 0, 33% 0, 33% 100%, 0 100%, 0 0, 66% 0, 100% 0, 100% 100%, 66% 100%, 66% 0); }
+    .wave { display: flex; align-items: center; gap: 2px; height: 26px; padding-inline: 1px; }
+    .wave span { flex: 1 1 0; height: var(--amp); max-width: 3px; border-radius: 99px; background: var(--wave); }
+    .wave span.played { background: var(--play); }
+    .duration, .stamp { min-height: 19px; font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; color: var(--meta); }
+    .duration { display: flex; align-items: center; justify-content: space-between; }
+    .stamp {
+      position: absolute; right: var(--stamp-right); bottom: var(--stamp-bottom); width: var(--stamp-width);
+      display: flex; justify-content: flex-end; align-items: center; gap: 5px; white-space: nowrap;
+    }
+    .inline-time .stamp { top: var(--stamp-top); bottom: auto; }
+    .seen { position: relative; display: inline-block; flex: none; width: 17px; height: 13px; }
+    .seen::before, .seen::after { position: absolute; content: ""; width: 9px; height: 5px; transform: rotate(-45deg); border: solid var(--read); border-width: 0 0 1.5px 1.5px; border-radius: 1px; }
+    .seen::before { top: 3px; left: 0; }
+    .seen::after { top: 3px; left: 5px; width: 8px; }
+    .reaction-strip {
+      position: absolute; z-index: 1; left: 9px; bottom: 0;
+      right: calc(var(--stamp-right) + var(--stamp-width) + var(--stamp-clearance));
+      transform: translateY(var(--chip-overhang)); direction: ltr; display: flex; gap: 4px; pointer-events: none;
+    }
+    .reaction-pill {
+      flex: 0 0 min(40px, calc((100% - 16px) / 5)); min-width: 0; height: var(--chip-height);
+      display: flex; justify-content: center; align-items: center;
+      font-size: 15.6px; line-height: 1; white-space: nowrap;
+    }
+    .reaction-pill.selected { color: var(--read); }
+    .reaction-glyph { display: flex; align-items: flex-end; gap: 1px; line-height: 18px; }
+    .reaction-glyph b { transform: translateY(2px); font-size: 8px; line-height: 9px; font-weight: 600; }
+    @media (max-width: 335px) {
+      .choices button { width: 25px; }
+      .voice-controls { column-gap: 7px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1 data-copy="title">Chat reactions</h1>
+      <div class="controls">
+        <button id="theme" type="button">Dark</button>
+        <button id="language" type="button" lang="fa">فارسی</button>
+      </div>
+    </header>
+    <section class="demo" aria-labelledby="reaction-label">
+      <div class="demo-controls">
+        <strong id="reaction-label" data-copy="count">Reactions per message</strong>
+        <div class="choices" role="group" aria-labelledby="reaction-label">
+          <button type="button" data-count="0" aria-pressed="false">0</button>
+          <button type="button" data-count="1" aria-pressed="false">1</button>
+          <button type="button" data-count="2" aria-pressed="false">2</button>
+          <button type="button" data-count="3" aria-pressed="false">3</button>
+          <button type="button" data-count="4" aria-pressed="false">4</button>
+          <button type="button" data-count="5" aria-pressed="true">5</button>
+        </div>
+      </div>
+      <div class="messages">
+        <article class="example">
+          <div class="chat-note">
+            <p data-copy="short" dir="auto">Got it.</p>
+            <div class="stamp"><time>17:30</time></div>
+          </div>
+          <div class="reaction-strip"></div>
+        </article>
+        <article class="example out">
+          <div class="chat-note voice">
+            <div class="voice-controls">
+              <button id="play" class="play-button" type="button" aria-label="Play voice preview" aria-pressed="false"><i aria-hidden="true"></i></button>
+              <div>
+                <div class="wave" aria-hidden="true"></div>
+                <div class="duration"><span id="duration">0:07</span><span class="stamp"><time>17:31</time><span class="seen" role="img" aria-label="Seen"></span></span></div>
+              </div>
+            </div>
+          </div>
+          <div class="reaction-strip"></div>
+        </article>
+        <article class="example wide">
+          <div class="chat-note">
+            <p data-copy="long" dir="auto">I’ve reviewed the weekly sales chart. Let’s share it with the team at 15:30 tomorrow.</p>
+            <div class="stamp"><time>17:33</time></div>
+          </div>
+          <div class="reaction-strip" data-large-count></div>
+        </article>
+        <article class="example out">
+          <div class="chat-note">
+            <p data-copy="last" dir="auto">Sounds good.</p>
+            <div class="stamp"><time>17:34</time><span class="seen" role="img" aria-label="Seen"></span></div>
+          </div>
+          <div class="reaction-strip"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <script>
+    const root = document.documentElement;
+    const query = new URLSearchParams(location.search);
+    const select = (selector) => document.querySelector(selector);
+    const choices = [...document.querySelectorAll('[data-count]')];
+    const strips = [...document.querySelectorAll('.reaction-strip')];
+    const play = select('#play');
+    const duration = select('#duration');
+    const copy = {
+      en: { title: 'Chat reactions', count: 'Reactions per message', short: 'Got it.', long: 'I’ve reviewed the weekly sales chart. Let’s share it with the team at 15:30 tomorrow.', last: 'Sounds good.', light: 'Light', dark: 'Dark', play: 'Play voice preview', pause: 'Pause voice preview', seen: 'Seen' },
+      fa: { title: 'واکنش‌ها در گفتگو', count: 'واکنش در هر پیام', short: 'متوجه شدم.', long: 'نمودار فروش هفتگی را بررسی کردم. فردا ساعت ۱۵:۳۰ آن را با تیم به اشتراک بگذاریم.', last: 'موافقم.', light: 'روشن', dark: 'تیره', play: 'پخش نمونهٔ صوتی', pause: 'مکث نمونهٔ صوتی', seen: 'دیده شد' },
+    };
+    const emoji = ['👍', '❤️', '🎉', '😂', '👀'];
+    const counts = [12, 6, 3, 2, 1];
+    let lang = query.get('lang') === 'fa' ? 'fa' : 'en';
+    let shown = 5;
+    let frame = 0;
+    let start = 0;
+    let elapsed = 0;
+    let running = false;
+    root.dataset.theme = query.get('theme') === 'dark' ? 'dark' : 'light';
+    const samples = [4,6,9,13,7,6,16,19,10,7,13,11,5,10,14,9,6,4,7,13,17,20,13,10,6,11,17,10,11,8,7,12,8,5,8,9,14,10,5,3];
+    for (const amplitude of samples) {
+      const bar = document.createElement('span');
+      bar.style.setProperty('--amp', `${amplitude}px`);
+      select('.wave').append(bar);
+    }
+    const bars = [...document.querySelectorAll('.wave span')];
+
+    function updateClock() {
+      const digits = new Intl.NumberFormat(lang);
+      duration.textContent = `${digits.format(0)}:${digits.format(0)}${digits.format(Math.floor(elapsed ? elapsed / 1000 : 7))}`;
+      bars.forEach((bar, i) => bar.classList.toggle('played', i < bars.length * elapsed / 7000));
+      play.setAttribute('aria-pressed', String(running));
+      play.setAttribute('aria-label', copy[lang][running ? 'pause' : 'play']);
+    }
+    function tick(now) {
+      if (!start) start = now - elapsed;
+      elapsed = Math.min(now - start, 7000);
+      if (elapsed < 7000) frame = requestAnimationFrame(tick);
+      else {
+        start = 0;
+        elapsed = 0;
+        running = false;
+      }
+      updateClock();
+    }
+    function draw(count) {
+      shown = count;
+      const number = new Intl.NumberFormat(lang);
+      choices.forEach((button) => {
+        const value = Number(button.dataset.count);
+        button.textContent = number.format(value);
+        button.setAttribute('aria-pressed', String(value === shown));
+      });
+      for (const strip of strips) {
+        const pills = emoji.slice(0, shown).map((mark, index) => {
+          const count = index === 0 && strip.hasAttribute('data-large-count') ? 1204 : counts[index];
+          const pill = document.createElement('span');
+          pill.className = `reaction-pill${index === 0 ? ' selected' : ''}`;
+          const glyphAndCount = document.createElement('span');
+          glyphAndCount.className = 'reaction-glyph';
+          const glyph = document.createElement('span');
+          glyph.className = 'emoji';
+          glyph.textContent = mark;
+          glyphAndCount.append(glyph);
+          if (count > 1) {
+            const label = document.createElement('b');
+            label.textContent = count > 99 ? `+${number.format(99)}` : number.format(count);
+            glyphAndCount.append(label);
+          }
+          pill.append(glyphAndCount);
+          return pill;
+        });
+        strip.replaceChildren(...pills);
+      }
+    }
+    function placeTimes() {
+      document.querySelectorAll('.chat-note').forEach((note) => {
+        const text = note.querySelector('p, #duration');
+        const stamp = note.querySelector('.stamp');
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        const lines = [...range.getClientRects()];
+        if (!lines.length) return;
+        const last = lines.reduce((bottom, line) => line.bottom > bottom.bottom ? line : bottom);
+        const right = Math.max(...lines.filter((line) => Math.abs(line.bottom - last.bottom) < 1).map((line) => line.right));
+        const canShare = stamp.getBoundingClientRect().left - right >= 6;
+        note.classList.toggle('inline-time', canShare);
+        if (canShare) {
+          const center = (last.top + last.bottom) / 2;
+          note.style.setProperty('--stamp-top', `${center - note.getBoundingClientRect().top - stamp.offsetHeight / 2 + (note.matches('.voice') ? 0 : 1)}px`);
+        }
+      });
+    }
+    function translate() {
+      root.lang = lang;
+      root.dir = lang === 'fa' ? 'rtl' : 'ltr';
+      document.title = copy[lang].title;
+      document.querySelectorAll('[data-copy]').forEach((node) => node.textContent = copy[lang][node.dataset.copy]);
+      document.querySelectorAll('.seen').forEach((node) => node.setAttribute('aria-label', copy[lang].seen));
+      select('#language').textContent = lang === 'fa' ? 'English' : 'فارسی';
+      select('#language').lang = lang === 'fa' ? 'en' : 'fa';
+      select('#theme').textContent = copy[lang][root.dataset.theme === 'dark' ? 'light' : 'dark'];
+      updateClock();
+      draw(shown);
+      placeTimes();
+    }
+    choices.forEach((button) => button.onclick = () => draw(Number(button.dataset.count)));
+    select('#theme').onclick = () => {
+      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+      translate();
+    };
+    select('#language').onclick = () => {
+      lang = lang === 'fa' ? 'en' : 'fa';
+      translate();
+    };
+    play.onclick = () => {
+      running = !running;
+      if (running) frame = requestAnimationFrame(tick);
+      else {
+        cancelAnimationFrame(frame);
+        start = 0;
+      }
+      updateClock();
+    };
+    translate();
+    document.fonts.ready.then(placeTimes);
+    addEventListener('resize', placeTimes);
+  </script>
+</body>
+</html>
