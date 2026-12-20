@@ -744,4 +744,12 @@
     <string name="device_here">This device</string>
     <string name="device_ended">Ended</string>
     <string name="device_waiting">Waiting for the device list</string>
+    <string name="script_request">Script request</string>
+    <string name="script_approval">Approval needed</string>
+    <string name="script_completed">Completed</string>
+    <string name="script_declined">Declined</string>
+    <string name="script_stopped">Stopped</string>
+    <string name="script_failed">The script couldn’t finish</string>
+    <string name="script_list_preview">%1$s · %2$s</string>
+    <string name="script_sent_by_ai">Sent by AI</string>
 </resources>

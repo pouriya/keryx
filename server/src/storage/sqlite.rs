@@ -3120,13 +3120,13 @@ impl Storage for Sqlite {
                     "UPDATE conversation SET
                      last_content_seq = (
                          SELECT seq FROM message WHERE conversation_id = ?1
-                         AND (kind IN (4, 5) OR (kind = 0 AND content_kind IS NOT 14))
+                         AND (kind IN (4, 5) OR (kind = 0 AND COALESCE(content_kind, -1) NOT IN (14, 18, 19)))
                          AND thread_seq IS NULL
                          ORDER BY seq DESC LIMIT 1
                      ),
                      last_at = (
                          SELECT server_saved_at FROM message WHERE conversation_id = ?1
-                         AND kind IN (0, 4, 5) AND content_kind IS NOT 14 AND thread_seq IS NULL
+                         AND kind IN (0, 4, 5) AND COALESCE(content_kind, -1) NOT IN (14, 18, 19) AND thread_seq IS NULL
                          ORDER BY seq DESC LIMIT 1
                      )
                      WHERE id = ?1",
@@ -4358,8 +4358,11 @@ impl Storage for Sqlite {
             }
             match message.kind {
                 Kind::Content => {
-                    if message.content_kind == Some(ContentKind::Ack) {
-                        // An ack is quiet: it moves neither the chat's time nor its preview.
+                    if matches!(
+                        message.content_kind,
+                        Some(ContentKind::Ack | ContentKind::ScriptResult | ContentKind::ScriptCapability)
+                    ) {
+                        // Acks and script replies do not move the chat's time or preview.
                     } else if message.thread_seq.is_some() {
                         // A thread's reply counts under the message it answers, not in the list.
                     } else if message.content_kind == Some(ContentKind::Call) {
@@ -4381,13 +4384,13 @@ impl Storage for Sqlite {
                         "UPDATE conversation SET
                          last_content_seq = (
                              SELECT seq FROM message WHERE conversation_id = ?1
-                             AND (kind IN (4, 5) OR (kind = 0 AND content_kind IS NOT 14))
+                             AND (kind IN (4, 5) OR (kind = 0 AND COALESCE(content_kind, -1) NOT IN (14, 18, 19)))
                              AND thread_seq IS NULL
                              ORDER BY seq DESC LIMIT 1
                          ),
                          last_at = (
                              SELECT server_saved_at FROM message WHERE conversation_id = ?1
-                             AND kind IN (0, 4, 5) AND content_kind IS NOT 14 AND thread_seq IS NULL
+                             AND kind IN (0, 4, 5) AND COALESCE(content_kind, -1) NOT IN (14, 18, 19) AND thread_seq IS NULL
                              ORDER BY seq DESC LIMIT 1
                          )
                          WHERE id = ?1",

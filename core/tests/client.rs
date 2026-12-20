@@ -5875,6 +5875,74 @@ fn offline_previews_use_saved_edits_and_fall_back_after_deletion_or_hiding() {
 }
 
 #[test]
+fn offline_previews_skip_script_results_and_capability_messages() {
+    use keryx_core::client::{ScriptRequest, ScriptResult};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.advance(SECOND);
+    let at = world.now;
+    world.command(
+        omid,
+        Command::SendScriptRequest {
+            chat,
+            request: Box::new(ScriptRequest {
+                api_version: 1,
+                title: Secret("Find the invoice".to_string()),
+                preview: Secret("Search the archive".to_string()),
+                source: Secret("print(1)".to_string()),
+                previous_request: None,
+            }),
+            reply: None,
+        },
+    );
+    world.settle();
+    let request = world.phones[mina]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Message { message } if message.script_request.is_some() => Some(message.seq),
+            _ => None,
+        })
+        .expect("opened script request");
+    world.advance(SECOND);
+    world.command(
+        mina,
+        Command::SendScriptResult {
+            chat,
+            result: Box::new(ScriptResult {
+                request,
+                status: "declined".to_string(),
+                output: None,
+                action_list: vec![],
+            }),
+        },
+    );
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    assert!(
+        world.phones[mina]
+            .archive
+            .values()
+            .any(|row| row.content_kind == Some(ContentKind::ScriptResult))
+    );
+    assert!(
+        world.phones[mina]
+            .archive
+            .values()
+            .any(|row| row.content_kind == Some(ContentKind::ScriptCapability))
+    );
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    let (item, content) = stored_preview(&world, mina, chat);
+    assert_eq!(item.last_at, Some(at));
+    assert!(matches!(content, PreviewContent::Message { message }
+        if message.seq == request && message.script_request.as_ref().is_some_and(|script| script.title.0 == "Find the invoice")));
+}
+
+#[test]
 fn offline_previews_keep_unreadable_content_and_calls_leave_the_sort_time() {
     let (mut world, omid, mina, chat) = pair();
     let mina = world.reopen_with_event_store(mina, true);

@@ -106,7 +106,8 @@ internal class Archive private constructor(
         var call = false
         db.rawQuery(
             "SELECT seq, content_kind, topic FROM message WHERE chat = ? AND seq <= ? AND hidden = 0 " +
-                "AND thread IS NULL AND (kind IN ($NOTICE, $LINE) OR (kind = $CONTENT AND content_kind IS NOT $ACK)) ORDER BY seq DESC",
+                "AND thread IS NULL AND (kind IN ($NOTICE, $LINE) OR (kind = $CONTENT AND " +
+                "COALESCE(content_kind, -1) NOT IN ($ACK, $CONTENT_SCRIPT_RESULT, $CONTENT_SCRIPT_CAPABILITY))) ORDER BY seq DESC",
             arrayOf(scope.chat, scope.through_seq.toString()),
         ).use { cursor ->
             while (cursor.moveToNext()) {
@@ -496,10 +497,10 @@ internal class Archive private constructor(
             "INSERT INTO seen (chat, topic, thread, seen_seq) VALUES (?, ?, ?, ?) " +
                 "ON CONFLICT(chat, topic, thread) DO UPDATE SET seen_seq = excluded.seen_seq"
 
-        /** What counts: content but reactions, calls and acks, and membership lines. */
+        /** What counts: visible content and membership lines, except reactions and calls. */
         private const val COUNTS =
-            "((message.kind = $CONTENT AND message.content_kind IS NOT NULL AND message.content_kind != $REACTION " +
-                "AND message.content_kind != $CALL AND message.content_kind != $ACK) OR message.kind = $LINE)"
+            "((message.kind = $CONTENT AND message.content_kind NOT IN " +
+                "($REACTION, $CALL, $ACK, $CONTENT_SCRIPT_RESULT, $CONTENT_SCRIPT_CAPABILITY)) OR message.kind = $LINE)"
         private const val NOT_OWN = "NOT EXISTS (SELECT 1 FROM own_device WHERE own_device.device = message.device)"
 
         /** The main list's unread per chat and place: a topic's id, or empty for General and for a chat without topics. */

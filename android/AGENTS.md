@@ -331,6 +331,37 @@ from [root assets](../assets).
 - **The sketch for review is [tmp/design/calls.html](../tmp/design/calls.html), chosen by the
   author**, alongside the other local Android drawings.
 
+## Client script chat design review
+
+The author chose to review the agent direct chat in
+[one interactive HTML page](redesign/chat/scripts.html) before Android
+implementation. It compares English and Persian in light and dark with one
+shared state picker. It follows the chat redesign's fixed message sides,
+compact bubbles, time footer and bundled Vazir font.
+
+The author chose a persistent **Review action** button on the original
+request. A bottom sheet shows the agent's reason, the operation performed by
+Keryx, and its exact arguments or the exact result text. Dismissing it keeps
+the action pending so the user can keep chatting and return later. The source
+viewer opens full screen, is read-only and shows highlighted Starlark in the
+chat's theme. Back returns to the request in its place in the chat. Capability
+requests and responses run in the background without chat bubbles, chosen by
+the author. The review also covers an Auto follow-up, a completed run on
+another device and a declined run. The author chose to show a run's result
+inside the original request card. Declining a request updates the card to
+Declined in place. The result remains a separate protocol message for the
+agent. The author moved the mode control to the opposite end of the chat
+header from the agent's name. It follows the header's direction in Persian.
+
+The [Conversations script fixture](redesign/conversations/index.html?list=scripts)
+shows the preview chosen by the author. When the request is the latest message,
+show the code icon, its current status and its original title on one line.
+Use the request's original timestamp and count an incoming request as an
+ordinary unread message. Status updates do not add to the unread count or
+change the timestamp or sort order. A newer message takes over the preview as
+usual, and a pending approval remains in its original request inside the chat.
+The author approved moving to Android implementation from this drawing.
+
 ## Agents
 
 - **The author accepted [the Android agent drawing](../tmp/design/agents.html) as the implementation

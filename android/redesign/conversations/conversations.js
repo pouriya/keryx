@@ -12,6 +12,7 @@ const icons = {
   megaphone: '<path d="m3 9 5-1 11-4v16l-11-4-5-1zM8 16l2 5h3l-2-4m11-7v4"/>',
   channel: '<path d="M4.8 9h4l7.2-3.6a1.5 1.5 0 0 1 2.2 1.3v10.6a1.5 1.5 0 0 1-2.2 1.3L8.8 15h-4A1.8 1.8 0 0 1 3 13.2v-2.4A1.8 1.8 0 0 1 4.8 9Z"/><path d="m6.4 15 1.7 4.3a1.2 1.2 0 0 0 1.1.7h1.3l-1.6-4.9m11.6-5.8a3.7 3.7 0 0 1 0 5.4"/>',
   agent: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx=".5"/><path d="M2 9h4m-4 6h4m12-6h4m-4 6h4m-13-13v4m6-4v4M9 18v4m6-4v4"/>',
+  script: '<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/>',
   sent: '<path d="m4 12 4 4 8-8m-4 8 8-8"/>',
 };
 
@@ -27,6 +28,7 @@ const copy = {
     noPeople: "No people", noCalls: "No calls", account: "Account", name: "Name", username: "Username",
     addBio: "Add a bio", addLink: "Add a link", language: "Language", appearance: "Theme",
     devices: "Devices", accounts: "Accounts", pending: "Pending actions", logout: "Log out",
+    scriptRequest: "Script request", scriptApproval: "Approval needed", scriptCompleted: "Completed", scriptDeclined: "Declined",
   },
   fa: {
     dark: "تیره", light: "روشن", all: "همه", work: "کار", personal: "افراد",
@@ -39,6 +41,7 @@ const copy = {
     noPeople: "کسی نیست", noCalls: "تماسی نیست", account: "حساب", name: "نام", username: "نام کاربری",
     addBio: "افزودن درباره", addLink: "افزودن پیوند", language: "زبان", appearance: "پوسته",
     devices: "دستگاه‌ها", accounts: "حساب‌ها", pending: "کارهای در انتظار", logout: "خروج",
+    scriptRequest: "درخواست اسکریپت", scriptApproval: "نیاز به تأیید", scriptCompleted: "انجام شد", scriptDeclined: "رد شد",
   },
 };
 
@@ -72,6 +75,14 @@ const samples = [
   ["mina", "I can send the first draft this afternoon.", "direct", ["work", "personal"], 1],
   ["arash", "Thanks. I will check it after lunch.", "direct", ["personal"], 1],
 ].map(([name, preview, kind, folders, unread = 0]) => ({ name, preview, kind, folders, unread }));
+
+const scriptSamples = [
+  { name: "Sales assistant", preview: "Confirm the pickup with Ali", script: "scriptApproval", minute: 23 },
+  { name: "Office assistant", preview: "The meeting moved to 15:00.", minute: 18, unread: 2 },
+  { name: "Notes assistant", preview: "Find the latest planning notes", script: "scriptRequest", minute: 12, unread: 1 },
+  { name: "دستیار پروژه", preview: "باز کردن پیام تحویل", script: "scriptCompleted", minute: 8 },
+  { name: "Travel assistant", preview: "Update Friday’s airport pickup details", script: "scriptDeclined", minute: 3 },
+].map(row => ({ kind: "agent", folders: ["work", "agents"], incoming: true, ...row }));
 
 // Review states that the captured Android fixture does not have yet.
 const previewAttention = new Map([
@@ -120,7 +131,7 @@ const destinations = ["chats", "people", "calls", "settings"];
 let lang = query.get("lang") === "fa" ? "fa" : "en";
 let theme = query.get("theme") === "dark" ? "dark" : "light";
 let layout = query.get("layout") === "current" ? "current" : "redesign";
-let fixture = ["empty", "fresh"].includes(query.get("list")) ? query.get("list") : "populated";
+let fixture = ["empty", "fresh", "scripts"].includes(query.get("list")) ? query.get("list") : "populated";
 let activeDestination = "chats";
 let chatScroll = 0;
 let activeFolder = fixture === "empty" ? "emptyFolder" : "all";
@@ -156,7 +167,7 @@ function badge(value, mentioned = false) {
 function clock(row) {
   const saved = row.kind === "saved";
   const minute = saved ? 4 : row.kind === "agent" ? 59 : row.unread ? 57 : 58;
-  const time = new Date(2026, 11, 19, saved ? 13 : 12, minute);
+  const time = new Date(2026, 11, 19, row.minute !== undefined ? 14 : saved ? 13 : 12, row.minute ?? minute);
   return new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", hour12: false }).format(time);
 }
 
@@ -164,13 +175,18 @@ function attention(row) {
   return (layout === "redesign" && previewAttention.get(row.name)) || row;
 }
 
+function fixtureRows() {
+  if (fixture === "scripts") return scriptSamples;
+  return fixture === "populated" ? samples : [];
+}
+
 function updateTab(button, key) {
   button.setAttribute("aria-current", String(activeFolder === key));
   button.replaceChildren(textNode("span", "folder-name", copy[lang][key]));
-  const unread = fixture === "populated" ? samples
+  const unread = fixtureRows()
     .filter(row => key === "all" || row.folders.includes(key))
     .map(attention)
-    .filter(state => state.unread > 0) : [];
+    .filter(state => state.unread > 0);
   button.toggleAttribute("data-unread", unread.length > 0);
   if (unread.length) button.append(badge(unread.length, unread.some(state => state.mentioned)));
 }
@@ -246,9 +262,16 @@ function makeRow(row) {
   title.append(textNode("bdi", "row-name", name), textNode("time", "row-time", clock(row)));
 
   const detail = textNode("div", "row-detail", "");
-  if (row.kind === "agent" && !unread) detail.insertAdjacentHTML("beforeend", glyph("sent"));
+  if (row.kind === "agent" && !row.incoming && !unread) detail.insertAdjacentHTML("beforeend", glyph("sent"));
   const hiddenPreview = layout === "current" && (grouped || row.kind === "agent");
-  detail.append(textNode("bdi", "row-preview", hiddenPreview ? "" : preview));
+  if (row.script && !hiddenPreview) {
+    detail.insertAdjacentHTML("beforeend", glyph("script"));
+    const line = textNode("span", "row-preview", copy[lang][row.script] + " · ");
+    line.append(textNode("bdi", "", preview));
+    detail.append(line);
+  } else {
+    detail.append(textNode("bdi", "row-preview", hiddenPreview ? "" : preview));
+  }
   if (unread) detail.append(badge(unread, mentioned));
 
   const body = textNode("div", "row-body", "");
@@ -260,7 +283,7 @@ function makeRow(row) {
 function renderRows() {
   const words = copy[lang];
   const saved = { name: words.saved, preview: words.device, kind: "saved" };
-  const full = fixture === "populated" ? [saved, ...samples] : [saved];
+  const full = [saved, ...fixtureRows()];
   const term = searchBar.hidden ? "" : searchInput.value.trim().toLocaleLowerCase(lang);
   const rows = term ? full.filter(row => `${row.name} ${attention(row).preview ?? row.preview}`.toLocaleLowerCase(lang).includes(term)) :
     full.filter(row => activeFolder === "all" || row.folders?.includes(activeFolder));

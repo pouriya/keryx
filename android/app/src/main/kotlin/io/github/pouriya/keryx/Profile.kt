@@ -1830,6 +1830,7 @@ internal object Glyphs {
     val chevron = listOf("M9 6l6 6-6 6")
     val chat = listOf("M4 5h16v11H9l-5 4z")
     val xyGraph = listOf("M3 4v16h18M6 15l4-5 4 3 6-7")
+    val script = listOf("M8 6l-6 6 6 6m8-12 6 6-6 6m-2-15-4 18")
     val barGraph = listOf("M3 4v16h18M7 16v-4m5 4V7m5 9v-6")
     val pieGraph = listOf("M11 3a9 9 0 1 0 10 10H11V3Zm3 0v7h7a8 8 0 0 0-7-7Z")
     val graphWarning = listOf("M12 8v4m0 4h.01M10.3 4.8 2.5 18a1.5 1.5 0 0 0 1.3 2.2h16.4a1.5 1.5 0 0 0 1.3-2.2L13.7 4.8a2 2 0 0 0-3.4 0Z")

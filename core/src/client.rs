@@ -11412,7 +11412,14 @@ impl Client {
             let eligible = archived.iter().copied().filter(|row| {
                 row.thread_seq.is_none()
                     && match row.kind {
-                        Some(Kind::Content) => row.content_kind != Some(ContentKind::Ack),
+                        Some(Kind::Content) => !matches!(
+                            row.content_kind,
+                            Some(
+                                ContentKind::Ack
+                                    | ContentKind::ScriptResult
+                                    | ContentKind::ScriptCapability
+                            )
+                        ),
                         Some(Kind::Line | Kind::DeviceNotice) => true,
                         _ => false,
                     }

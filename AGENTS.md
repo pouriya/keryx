@@ -3024,8 +3024,8 @@ store their words. How `keryx-agent` itself works is in [agent/AGENTS.md](agent/
   sequence, `status` and `function_list` with a name, signature, docs and state per function.
   The signed message envelope identifies the replying device.
 - **The mode belongs to the direct chat on this device.** Restricted is the default. Anyone
-  can choose Restricted or Read-only. Only the agent's owner can choose Auto. The Android mode
-  control is beside the composer controls. The request has a preview, Run and Deny, and opens a
+  can choose Restricted or Read-only. Only the agent's owner can choose Auto. The Android mode control is at
+  the opposite end of the chat header from the agent name. The request has a preview, Run and Deny, and opens a
   syntax-highlighted read view in the chat's light or dark theme.
 - **The first request always needs Run.** A follow-up carries a separate encrypted pointer to
   the earlier script request and may also carry an ordinary reply. It uses the device that

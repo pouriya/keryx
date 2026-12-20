@@ -139,6 +139,8 @@ internal data class ChatRow(
     /** The preview says what a suggestion with no text suggests, drawn after a folder icon. */
     val suggests: Boolean = false,
     val graphKind: GraphKind? = null,
+    val scriptTitle: String? = null,
+    val scriptStatus: String? = null,
 )
 
 /** One account's folders, the whole arrangement in tab order, and the one to open on. */
@@ -382,6 +384,8 @@ internal class ChatRows {
                     lastIsCall = old != null && kept && old.lastIsCall,
                     suggests = old != null && kept && old.suggests,
                     graphKind = old?.takeIf { kept }?.graphKind,
+                    scriptTitle = old?.takeIf { kept }?.scriptTitle,
+                    scriptStatus = old?.takeIf { kept }?.scriptStatus,
                 ),
             )
         }
@@ -402,6 +406,8 @@ internal class ChatRows {
                 lastIsCall = message?.content_kind == CALL,
                 suggests = message?.content_kind == CONTENT_SUGGESTION && message.text.isNullOrBlank(),
                 graphKind = message?.graph.graphKind,
+                scriptTitle = message?.script_request?.title,
+                scriptStatus = rows[index].scriptStatus.takeIf { message?.script_request != null },
             )
     }
 
@@ -414,8 +420,9 @@ internal class ChatRows {
             showCall(message.chat, message.seq, message.saved_at, message.mine, preview)
             return
         }
-        // An ack is quiet: it moves neither the chat nor its preview.
-        if (kind == CONTENT_ACK) return
+        // These messages update existing content without taking over the conversation preview.
+        message.script_result?.let { result -> scriptStatus(message.chat, result.request, result.status) }
+        if (kind == CONTENT_ACK || kind == CONTENT_SCRIPT_RESULT || kind == CONTENT_SCRIPT_CAPABILITY) return
         val suggests = kind == CONTENT_SUGGESTION && message.text.isNullOrBlank()
         val index = rows.indexOfFirst { it.id == message.chat }
         if (index < 0) {
@@ -432,6 +439,7 @@ internal class ChatRows {
                     waiting = false,
                     suggests = suggests,
                     graphKind = message.graph.graphKind,
+                    scriptTitle = message.script_request?.title,
                 ),
             )
             return
@@ -448,6 +456,8 @@ internal class ChatRows {
                 lastIsCall = false,
                 suggests = suggests,
                 graphKind = message.graph.graphKind,
+                scriptTitle = message.script_request?.title,
+                scriptStatus = row.scriptStatus.takeIf { message.script_request != null && message.seq == row.lastSeq },
             )
         val newer = row.waiting || row.lastSeq == null || message.seq > row.lastSeq
         if (newer) {
@@ -473,6 +483,8 @@ internal class ChatRows {
                 lastIsCall = false,
                 suggests = false,
                 graphKind = null,
+                scriptTitle = null,
+                scriptStatus = null,
             )
         rows.removeAt(index)
         rows.add(0, next)
@@ -527,6 +539,8 @@ internal class ChatRows {
                 lastIsCall = true,
                 suggests = false,
                 graphKind = null,
+                scriptTitle = null,
+                scriptStatus = null,
             )
     }
 
@@ -550,6 +564,8 @@ internal class ChatRows {
                 lastIsCall = false,
                 suggests = false,
                 graphKind = null,
+                scriptTitle = null,
+                scriptStatus = null,
             )
         rows.removeAt(index)
         rows.add(0, next)
@@ -574,7 +590,18 @@ internal class ChatRows {
                 lastIsCall = false,
                 suggests = false,
                 graphKind = null,
+                scriptTitle = null,
+                scriptStatus = null,
             )
+    }
+
+    fun scriptStatus(
+        chat: String,
+        request: Long,
+        status: String?,
+    ) {
+        val index = rows.indexOfFirst { it.id == chat && it.lastSeq == request && it.scriptTitle != null }
+        if (index >= 0) rows[index] = rows[index].copy(scriptStatus = status)
     }
 
     /** The call's end names it missed or not, once that row is already the preview. */
@@ -625,6 +652,8 @@ internal class ChatRows {
                     lastIsCall = false,
                     suggests = false,
                     graphKind = null,
+                    scriptTitle = null,
+                    scriptStatus = null,
                 )
             } else {
                 row.copy(
@@ -635,6 +664,8 @@ internal class ChatRows {
                     lastIsCall = previous.kind == CALL,
                     suggests = previous.kind == CONTENT_SUGGESTION && previous.text.isNullOrBlank(),
                     graphKind = previous.graph.graphKind,
+                    scriptTitle = previous.script?.title,
+                    scriptStatus = null,
                 )
             }
     }
@@ -1642,6 +1673,7 @@ private fun Conversation(
                 if (row.suggests && row.preview.isNotEmpty()) {
                     Box(Modifier.padding(end = 4.dp)) { Glyph(Glyphs.folder, ink.muted, 16.dp) }
                 }
+                if (row.scriptTitle != null) Glyph(Glyphs.script, ink.muted, 16.dp)
                 row.graphKind?.let { kind ->
                     val paths =
                         when (kind) {
@@ -2513,6 +2545,18 @@ internal var groupLabel: (String) -> String? = { null }
 
 @Composable
 private fun previewText(row: ChatRow): String {
+    row.scriptTitle?.let { title ->
+        val label =
+            when (row.scriptStatus) {
+                null -> R.string.script_request
+                "approval" -> R.string.script_approval
+                "done" -> R.string.script_completed
+                "declined" -> R.string.script_declined
+                "stopped" -> R.string.script_stopped
+                else -> R.string.script_failed
+            }
+        return stringResource(R.string.script_list_preview, stringResource(label), firstLine(title).isolateName())
+    }
     if (row.preview.isNotEmpty()) return row.preview
     if (row.lastSeq == null && !row.waiting) return stringResource(R.string.no_messages)
     return ""

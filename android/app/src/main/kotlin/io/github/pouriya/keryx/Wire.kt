@@ -247,6 +247,29 @@ sealed interface Command {
         val mentions: List<String> = emptyList(),
     ) : Command
 
+    @Serializable
+    @SerialName("send_script_text")
+    data class SendScriptText(
+        val chat: String,
+        val text: String,
+        val reply: Pointer? = null,
+        val topic: String? = null,
+        val thread: Long? = null,
+        val mentions: List<String> = emptyList(),
+    ) : Command
+
+    @Serializable
+    @SerialName("send_script_result")
+    data class SendScriptResult(val chat: String, val result: ScriptResult) : Command
+
+    @Serializable
+    @SerialName("script_claim")
+    data class ClaimScript(val chat: String, val seq: Long, val action: ScriptClaimAction) : Command
+
+    @Serializable
+    @SerialName("script_claim_status")
+    data class ScriptClaimStatus(val chat: String, val seq: Long) : Command
+
     /** Keeps this chat's draft, or clears it with none. Best effort: nothing waits to be sent. */
     @Serializable
     @SerialName("draft")
@@ -1207,6 +1230,18 @@ sealed interface Input {
     data class StartStorage(val resume: Boolean, val token: String?) : Input
 
     @Serializable
+    @SerialName("set_script_policy")
+    data class SetScriptPolicy(val agent: String, val policy: ScriptPolicy?) : Input
+
+    @Serializable
+    @SerialName("save_script_run")
+    data class SaveScriptRun(val journal: String) : Input
+
+    @Serializable
+    @SerialName("read_script_runs")
+    data object ReadScriptRuns : Input
+
+    @Serializable
     @SerialName("retry_storage")
     data object RetryStorage : Input
 
@@ -1658,6 +1693,57 @@ data class Folder(
 )
 
 @Serializable
+enum class ScriptClaimAction {
+    @SerialName("run")
+    Run,
+
+    @SerialName("deny")
+    Deny,
+}
+
+@Serializable
+data class ScriptClaim(val device: String, val action: ScriptClaimAction, val at: Long)
+
+@Serializable
+data class ScriptRequest(
+    val api_version: Int,
+    val title: String,
+    val preview: String,
+    val source: String,
+    val previous_request: Long? = null,
+)
+
+@Serializable
+data class ScriptResult(
+    val request: Long,
+    val status: String,
+    val output: JsonElement? = null,
+    val action_list: List<JsonElement> = emptyList(),
+)
+
+@Serializable
+enum class ScriptMode {
+    @SerialName("read_only")
+    ReadOnly,
+
+    @SerialName("restricted")
+    Restricted,
+
+    @SerialName("auto")
+    Auto,
+}
+
+@Serializable
+data class ScriptPolicy(
+    val mode: ScriptMode = ScriptMode.Restricted,
+    val grants: Map<String, String> = emptyMap(),
+    val available: Set<String> = emptySet(),
+)
+
+@Serializable
+data class ScriptCompletion(val chat: String, val request: Long, val status: String, val result: Long)
+
+@Serializable
 data class Shown(
     val chat: String,
     val seq: Long,
@@ -1682,6 +1768,9 @@ data class Shown(
     val answer: Answer? = null,
     /** The validated chart payload passed back to core to render. Its caption is `text`. */
     val graph: JsonObject? = null,
+    val script_request: ScriptRequest? = null,
+    val script_result: ScriptResult? = null,
+    val ai_generated: Boolean = false,
     /** A suggestion's action. Its text is `text`. */
     val suggestion: Suggestion? = null,
     val ack: Ack? = null,
@@ -1797,6 +1886,22 @@ internal fun StorageError.code(): String =
 
 @Serializable
 sealed interface Event {
+    @Serializable
+    @SerialName("script_run_saved")
+    data class ScriptRunSaved(val chat: String, val request: Long, val revision: Long) : Event
+
+    @Serializable
+    @SerialName("script_runs")
+    data class ScriptRuns(
+        val policy_list: Map<String, ScriptPolicy>,
+        val completion_list: List<ScriptCompletion>,
+        val journal_list: List<String>,
+    ) : Event
+
+    @Serializable
+    @SerialName("script_claim_state")
+    data class ScriptClaimState(val chat: String, val seq: Long, val claim: ScriptClaim?) : Event
+
     @Serializable
     @SerialName("outbox")
     data class Outbox(

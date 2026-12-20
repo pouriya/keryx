@@ -1869,6 +1869,21 @@ private fun MessageRow(
                             )
                         }
                         Box(Modifier.layoutId(TIME_ID)) { stamp() }
+                        if (bubble.aiGenerated) {
+                            val description = stringResource(R.string.script_sent_by_ai)
+                            val tone = accentText()
+                            Text(
+                                "AI",
+                                Modifier.layoutId(AI_ID).semantics { contentDescription = description }
+                                    .background(tone.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                                color = tone,
+                                style = messageTimeStyle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
                         if (activityFooter != null) {
                             ActivityFoot(activityFooter, bubble.mine, onFill, !selecting)
                         } else if (replies != null) {
@@ -1883,6 +1898,7 @@ private fun MessageRow(
 
 internal const val TEXT_ID = "text"
 internal const val TIME_ID = "time"
+private const val AI_ID = "ai"
 internal const val FOOT_ID = "foot"
 
 private const val REACTION_LIMIT = 5
@@ -2005,13 +2021,16 @@ private fun messageLayout(
     val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
     val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
     val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
+    val aiAt = measurables.indexOfFirst { it.layoutId == AI_ID }
     val time = measurables.getOrNull(timeAt)?.measure(loose)
+    val ai = measurables.getOrNull(aiAt)?.measure(loose)
     val side = sidePadding.roundToPx()
     val placeables = arrayOfNulls<Placeable>(measurables.size)
-    var width = (time?.width ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
+    val footerWidth = (time?.width ?: 0) + if (ai == null) 0 else ai.width + 8.dp.roundToPx()
+    var width = footerWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
     var height = 0
     for ((index, measurable) in measurables.withIndex()) {
-        if (index == timeAt || index == footAt || index == textAt) continue
+        if (index == timeAt || index == footAt || index == textAt || index == aiAt) continue
         val child = measurable.measure(loose)
         placeables[index] = child
         width = maxOf(width, child.width)
@@ -2034,7 +2053,7 @@ private fun messageLayout(
     val lineBaseline = last?.get(lastMessageBaseline) ?: AlignmentLine.Unspecified
     val timeBaseline = time?.get(FirstBaseline) ?: AlignmentLine.Unspecified
     val sharesLine =
-        last != null && lineRight != AlignmentLine.Unspecified && lineBaseline != AlignmentLine.Unspecified &&
+        ai == null && last != null && lineRight != AlignmentLine.Unspecified && lineBaseline != AlignmentLine.Unspecified &&
             timeBaseline != AlignmentLine.Unspecified && lineRight + 6.dp.roundToPx() <= stampLeft
     val stampTop =
         if (sharesLine) {
@@ -2042,7 +2061,8 @@ private fun messageLayout(
         } else {
             height + 2.dp.roundToPx()
         }
-    val stampBottom = stampTop + (time?.height ?: 0)
+    val stampHeight = maxOf(time?.height ?: 0, ai?.height ?: 0)
+    val stampBottom = stampTop + stampHeight
     val linePadding = if (sharesLine) 10.dp.roundToPx() else 0
     height = maxOf(height + linePadding, stampBottom)
     val footTop = height + 7.dp.roundToPx()
@@ -2053,7 +2073,8 @@ private fun messageLayout(
             child.placeRelative(0, top)
             top += child.height
         }
-        time?.place(width + side - messageStampRight.roundToPx() - time.width, stampTop)
+        time?.place(width + side - messageStampRight.roundToPx() - time.width, stampTop + (stampHeight - time.height) / 2)
+        ai?.place(0, stampTop + (stampHeight - ai.height) / 2)
         foot?.place(-side, footTop)
     }
 }

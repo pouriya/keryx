@@ -9132,6 +9132,75 @@ fn script_capability_requests_receive_an_encrypted_answer_from_each_device() {
 }
 
 #[test]
+fn script_replies_leave_the_request_as_the_conversation_preview() {
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara", SARA_WORDS);
+    let (_, token, words) = make_agent(&mut owner, &server, "script_agent", &["direct.create"]);
+    let mut agent = run_agent(&server, &token, &words);
+    let chat = agent_chat(&mut agent, &mut owner, &server);
+    agent.command(
+        &server,
+        Command::SendScriptRequest {
+            chat,
+            request: Box::new(ScriptRequest {
+                api_version: 1,
+                title: Secret("Find the invoice".to_string()),
+                preview: Secret("Search this chat".to_string()),
+                source: Secret("print(1)".to_string()),
+                previous_request: None,
+            }),
+            reply: None,
+        },
+    );
+    let Event::Message { message } = owner.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.script_request.is_some()),
+    ) else {
+        unreachable!();
+    };
+    let request = message.seq;
+    let request_at = message.saved_at;
+    owner.command(
+        &server,
+        Command::ScriptClaim {
+            chat,
+            seq: request,
+            action: ScriptClaimAction::Deny,
+        },
+    );
+    owner.wait(&server, |event| matches!(event, Event::ScriptClaimState { seq, claim: Some(_), .. } if *seq == request));
+    owner.command(
+        &server,
+        Command::SendScriptResult {
+            chat,
+            result: Box::new(ScriptResult {
+                request,
+                status: "declined".to_string(),
+                output: None,
+                action_list: vec![],
+            }),
+        },
+    );
+    agent.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.script_result.is_some()),
+    );
+    agent.command(&server, Command::RequestScriptCapabilities { chat });
+    let Event::Message { message } = owner.wait(
+        &server,
+        |event| matches!(event, Event::Message { message } if message.script_capability.is_some()),
+    ) else {
+        unreachable!();
+    };
+
+    let mut socket = connect(&server, owner.token.as_deref().unwrap());
+    let item = chat_item(&mut socket, chat);
+    assert!(item.last_seq.is_some_and(|last| last >= message.seq));
+    assert_eq!(item.last_content_seq, Some(request));
+    assert_eq!(item.last_at, Some(request_at));
+}
+
+#[test]
 fn script_claims_bind_one_device_and_results_arrive_as_messages() {
     let server = agent_server("");
     let mut owner = App::sign_up(&server, "sara", SARA_WORDS);

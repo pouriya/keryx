@@ -743,4 +743,12 @@
     <string name="device_here">این دستگاه</string>
     <string name="device_ended">پایان یافته</string>
     <string name="device_waiting">در انتظار فهرست دستگاه‌ها</string>
+    <string name="script_request">درخواست اجرای اسکریپت</string>
+    <string name="script_approval">نیاز به تأیید</string>
+    <string name="script_completed">انجام شد</string>
+    <string name="script_declined">رد شد</string>
+    <string name="script_stopped">متوقف شد</string>
+    <string name="script_failed">اجرای اسکریپت کامل نشد</string>
+    <string name="script_list_preview">%1$s · %2$s</string>
+    <string name="script_sent_by_ai">ارسال‌شده توسط هوش مصنوعی</string>
 </resources>

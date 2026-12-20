@@ -995,3 +995,40 @@ with credentials cleared and keep setup tokens, passwords and recovery words
 out of the evidence, following [Android QA](../QA.md).
 
 The phone is back on the original saved account in English and dark mode.
+
+## Agent direct chat · client scripts
+
+**Design review.** The [interactive review](chat/scripts.html) shows the same
+chat state in English and Persian, light and dark. Choose a state for all four
+phones or walk through Run, action decisions and result sharing on any one.
+The geometry, palette, time footer and message alignment follow the approved
+chat redesign. Each request shows the agent's title and preview. The bottom
+sheet separates the agent's reason from Keryx's action, destination and exact
+text. Closing it returns to the chat, where the pending action stays on its
+original card even after later messages. The link to the earlier run is visible
+on the Auto follow-up. The AI badge is on the outgoing message in Ali's chat.
+The original request card shows the result in place, including the Declined
+state and any approved output. The conversation keeps the original message's
+position and time.
+
+Chromium checked all 14 states at 320, 384, 1150 and 1680 px. The checks
+covered Run through result, continuing the conversation with an approval
+pending, closing and reopening the source and decision views, the owner and
+non-owner mode choices, declined output sharing, and opening the exact
+message and jumping back to the earlier request in the Auto example.
+
+The author moved the mode control to the end of the agent chat header and
+chose status plus request title for the
+[Conversations preview](conversations/index.html?list=scripts). The fixture
+shows a new request, approval needed, completed, declined and a newer ordinary
+message taking over the row. The original request keeps its timestamp and
+unread count when the status changes.
+
+Android decodes script requests and results and renders the list preview and
+AI badge. Script results and capability messages stay out of Android's
+preview and unread counts. Server and core tests verify that the request's
+preview and timestamp survive result delivery and an offline reopen. The
+full core, server and agent gates passed with 232, 155 and 88 integration
+tests. Android's check passed for both native ABIs with active Kotlin and
+Android lint. The script worker, claim controls and action sheet still need
+the Android integration decisions before the first phone run.

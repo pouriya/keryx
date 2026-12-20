@@ -1518,6 +1518,7 @@ class MainActivity : ComponentActivity() {
             CONTENT_SUGGESTION -> text ?: suggestionPreview(message.suggestion)
             CONTENT_ACTIVITY -> text ?: getString(R.string.activity_label)
             CONTENT_GRAPH -> graphPreview(message.graph)
+            CONTENT_SCRIPT_REQUEST -> message.script_request?.title?.let(::firstLine) ?: getString(R.string.script_request)
             else -> text.orEmpty()
         }
     }
