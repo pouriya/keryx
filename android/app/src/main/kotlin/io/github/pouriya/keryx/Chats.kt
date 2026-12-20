@@ -1385,8 +1385,8 @@ private fun TitleRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            title,
+        BidiLabel(
+            bidiName(title),
             Modifier.weight(1f),
             color = if (connected) ink.text else ink.muted,
             fontSize = 20.sp,
@@ -1434,7 +1434,8 @@ private fun SearchRow(
                 value = query,
                 onValueChange = onQuery,
                 modifier = Modifier.weight(1f).focusRequester(focus),
-                textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
+                textStyle = TextStyle(color = ink.text, fontSize = 16.sp, textDirection = TextDirection.Content),
+                visualTransformation = BidiInput,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                 decorationBox = { inner ->
@@ -1473,8 +1474,8 @@ private fun PersonRow(
         Avatar(account.id, name, 48.dp, username = account.username)
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    name,
+                BidiLabel(
+                    bidiName(name),
                     Modifier.weight(1f, fill = false),
                     color = ink.text,
                     fontSize = 16.sp,
@@ -1610,15 +1611,15 @@ private fun Conversation(
                         Glyph(icon, ink.muted, 15.dp, width = 1.8f)
                     }
                 }
-                Text(
-                    name.ifBlank { fallbackName },
+                BidiLabel(
+                    bidiName(name.ifBlank { fallbackName }),
                     Modifier.weight(1f),
                     color = ink.text,
                     fontSize = 17.sp,
                     fontWeight = if (unread > 0) FontWeight.Bold else FontWeight.SemiBold,
                     lineHeight = 21.59.sp,
                     textAlign = TextAlign.Start,
-                    style = conversationTextStyle().copy(textDirection = TextDirection.Content),
+                    style = conversationTextStyle().copy(fontFamily = null, textDirection = TextDirection.Content),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1650,13 +1651,13 @@ private fun Conversation(
                         }
                     Box(Modifier.padding(end = 4.dp)) { Glyph(paths, ink.muted, 16.dp) }
                 }
-                Text(
-                    previewText(row),
+                BidiLabel(
+                    bidiName(previewText(row)),
                     Modifier.weight(1f),
                     color = ink.muted,
                     fontSize = 15.sp,
                     textAlign = TextAlign.Start,
-                    style = conversationTextStyle().copy(textDirection = TextDirection.Content),
+                    style = conversationTextStyle().copy(fontFamily = null, textDirection = TextDirection.Content),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1838,8 +1839,8 @@ private fun Tabs(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
-            Text(
-                folder.name ?: allName,
+            BidiLabel(
+                bidiName(folder.name ?: allName),
                 Modifier.weight(1f, fill = false),
                 color = if (chosen) accentText else ink.muted,
                 fontSize = 13.sp,
@@ -1967,8 +1968,8 @@ private fun Who(
     Row(modifier) {
         val style = TextStyle(color = color, fontSize = size, fontWeight = weight)
         if (names.isNotEmpty()) {
-            Text(
-                names[0],
+            BidiLabel(
+                bidiName(names[0]),
                 Modifier.weight(1f, fill = false),
                 style = style,
                 maxLines = 1,
@@ -1982,7 +1983,7 @@ private fun Who(
                 maxLines = 1,
                 softWrap = false,
             )
-            Text(names[1], Modifier.weight(1f, fill = false), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BidiLabel(bidiName(names[1]), Modifier.weight(1f, fill = false), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (names.size > 2) {
             val others = names.size - 2
@@ -2067,7 +2068,7 @@ private fun MoveSheet(
                 ) {
                     Glyph(Glyphs.folder, ink.text)
                     Column(Modifier.weight(1f)) {
-                        Text(name, color = ink.text, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        BidiLabel(bidiName(name), color = ink.text, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             pluralStringResource(R.plurals.folders_chats, list.size, list.size),
                             color = ink.muted,
@@ -2251,8 +2252,8 @@ private fun FolderSheet(
                                 },
                             contentAlignment = Alignment.Center,
                         ) { Glyph(Glyphs.handle, ink.muted, 20.dp) }
-                        Text(
-                            folder.name ?: allName,
+                        BidiLabel(
+                            bidiName(folder.name ?: allName),
                             Modifier.weight(1f).padding(start = 4.dp),
                             color = ink.text,
                             fontSize = 15.sp,
@@ -2398,7 +2399,8 @@ private fun NameBox(
                     .focusRequester(focus)
                     .border(1.5.dp, accent, RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 12.dp),
-            textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
+            textStyle = TextStyle(color = ink.text, fontSize = 16.sp, textDirection = TextDirection.Content),
+            visualTransformation = BidiInput,
             cursorBrush = SolidColor(accent),
             singleLine = true,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = true),
@@ -2575,8 +2577,9 @@ private fun Tick(
 internal fun Checks(
     color: Color,
     two: Boolean,
+    endPadding: Dp = 4.dp,
 ) {
-    Canvas(Modifier.padding(end = 4.dp).width(if (two) 20.dp else 16.dp).height(16.dp)) {
+    Canvas(Modifier.padding(end = endPadding).width(if (two) 20.dp else 16.dp).height(16.dp)) {
         val unit = 16.dp.toPx() / 24f
         val stroke = Stroke(width = 2f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
@@ -3053,8 +3056,8 @@ private fun HitRow(
         Avatar(person, name, 44.dp)
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    name,
+                BidiLabel(
+                    bidiName(name),
                     Modifier.weight(1f),
                     color = ink.text,
                     fontSize = 15.5.sp,
@@ -3064,7 +3067,14 @@ private fun HitRow(
                 )
                 Text(chatWhen(hit.saved_at), color = ink.muted, fontSize = 12.sp)
             }
-            Text(text, Modifier.padding(top = 1.dp), color = ink.muted, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            BidiLabel(
+                bidiName(text),
+                Modifier.padding(top = 1.dp),
+                color = ink.muted,
+                fontSize = 14.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -3088,8 +3098,8 @@ private fun WaitingRow(
         GroupAvatar(chat, host.state, host.engine, name, 54.dp, blurhash = blurhash)
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    name,
+                BidiLabel(
+                    bidiName(name),
                     Modifier.weight(1f),
                     color = ink.text,
                     fontSize = 17.sp,

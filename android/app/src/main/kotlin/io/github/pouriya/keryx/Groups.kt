@@ -605,9 +605,9 @@ internal fun lineText(
     people: Map<String, AccountBrief>,
 ): String {
     val you = stringResource(R.string.group_you_object)
-    val targets = namesText(accountList.map { if (it == me) you else personName(it, people) })
+    val targets = namesText(accountList.map { if (it == me) you else personName(it, people).isolateName() })
     val mine = actor == me
-    val who = personName(actor, people)
+    val who = personName(actor, people).isolateName()
     return when (action) {
         "created" -> if (mine) stringResource(R.string.line_created_you) else stringResource(R.string.line_created, who)
         "added" -> if (mine) stringResource(R.string.line_added_you, targets) else stringResource(R.string.line_added, who, targets)
@@ -640,7 +640,7 @@ internal fun lineWords(
     people: Map<String, AccountBrief>,
 ): String {
     val you = context.getString(R.string.group_you_object)
-    val names = accountList.map { if (it == me) you else personName(it, people) }
+    val names = accountList.map { if (it == me) you else personName(it, people).isolateName() }
     val targets =
         when (names.size) {
             0 -> ""
@@ -653,7 +653,7 @@ internal fun lineWords(
                 )
         }
     val mine = actor == me
-    val who = personName(actor, people)
+    val who = personName(actor, people).isolateName()
 
     fun pick(
         yours: Int,
@@ -1063,13 +1063,15 @@ internal fun PageBar(
     Row(Modifier.fillMaxWidth().height(64.dp).padding(start = 4.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(stringResource(R.string.back), onBack, 44.dp) { BackMark(ink.text, rtl) }
         Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-            Text(
-                buildAnnotatedString {
-                    append(title)
-                    if (count != null) {
-                        withStyle(SpanStyle(color = ink.muted, fontWeight = FontWeight.Medium)) { append(" $count") }
-                    }
-                },
+            BidiLabel(
+                bidiName(
+                    buildAnnotatedString {
+                        append(title)
+                        if (count != null) {
+                            withStyle(SpanStyle(color = ink.muted, fontWeight = FontWeight.Medium)) { append(" $count") }
+                        }
+                    },
+                ),
                 color = ink.text,
                 fontSize = if (sub != null) 17.sp else 19.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1157,7 +1159,7 @@ internal fun Field(
         ) {
             if (lead != null) Glyph(lead, ink.muted, 18.dp)
             Box(Modifier.weight(1f)) {
-                if (value.isEmpty()) Text(hint, color = ink.muted, fontSize = 16.sp)
+                if (value.isEmpty()) BidiLabel(bidiName(hint), color = ink.muted, fontSize = 16.sp)
                 BasicTextField(
                     value,
                     { next -> onValue(if (max != null) next.take(max) else next) },
@@ -1167,6 +1169,7 @@ internal fun Field(
                     enabled = enabled,
                     keyboardOptions = keyboardOptions,
                     textStyle = TextStyle(color = ink.text, fontSize = 16.sp, textDirection = TextDirection.Content),
+                    visualTransformation = BidiInput,
                     cursorBrush = SolidColor(accent),
                     interactionSource = interaction,
                 )
@@ -1258,10 +1261,10 @@ internal fun ValueLine(
     ) {
         if (icon != null) Glyph(icon, tone ?: kit().accent, 20.dp)
         Column(Modifier.weight(1f)) {
-            Text(title, color = tone ?: ink.text, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+            BidiLabel(bidiName(title), color = tone ?: ink.text, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
             if (help != null) Text(help, color = ink.muted, fontSize = 12.5.sp, lineHeight = 17.sp)
         }
-        if (value != null) Text(value, color = ink.muted, fontSize = 14.sp)
+        if (value != null) BidiLabel(bidiName(value), color = ink.muted, fontSize = 14.sp)
         if (badge != null && badge > 0) CountPill(badge.toInt(), false)
         trailing?.invoke()
         if (chevron) Glyph(chevronGlyph(), ink.muted, 18.dp)
@@ -1286,8 +1289,8 @@ internal fun GroupCard(
 ) {
     Column(modifier.fillMaxWidth()) {
         if (title != null) {
-            Text(
-                title,
+            BidiLabel(
+                bidiName(title),
                 Modifier.padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 10.dp),
                 color = ink.muted,
                 fontSize = 12.5.sp,
@@ -1851,8 +1854,8 @@ internal fun PeoplePicker(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            people[account]?.let { personName(account, people) } ?: names[account].orEmpty(),
+                        BidiLabel(
+                            bidiName(people[account]?.let { personName(account, people) } ?: names[account].orEmpty()),
                             color = ink.text,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1935,15 +1938,15 @@ private fun PickRow(
     ) {
         Avatar(account, name, 40.dp, username = username)
         Column(Modifier.weight(1f)) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = ink.text,
                 fontSize = 15.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (username != null) Text("@$username", color = ink.muted, fontSize = 12.5.sp, maxLines = 1)
+            if (username != null) BidiLabel(bidiName("@$username"), color = ink.muted, fontSize = 12.5.sp, maxLines = 1)
         }
         Box(
             Modifier
@@ -2349,8 +2352,8 @@ private fun OwnerPicker(
                     }.padding(vertical = 10.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        personName(member.account, people),
+                    BidiLabel(
+                        bidiName(personName(member.account, people)),
                         Modifier.weight(1f),
                         color = ink.text,
                         fontSize = 16.sp,
@@ -2425,8 +2428,8 @@ private fun GroupCover(
             if (onEdit != null) IconButton(stringResource(R.string.group_edit), onEdit, 44.dp) { Glyph(GroupGlyphs.pencil, Color.White) }
         }
         Column(Modifier.align(Alignment.BottomStart).padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = Color.White,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2477,8 +2480,8 @@ private fun MemberRow(
             PresenceDot(presence?.state, 7.dp, 2.dp, fill, Modifier.align(Alignment.BottomEnd))
         }
         Column(Modifier.weight(1f)) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = ink.text,
                 fontSize = 15.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2520,7 +2523,7 @@ private fun MemberSheet(
         ) {
             Avatar(member.account, name, 48.dp)
             Column(Modifier.padding(start = 12.dp)) {
-                Text(name, color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                BidiLabel(bidiName(name), color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 val sub = listOfNotNull(people[member.account]?.username?.let { "@$it" }, presenceLine(presence)).joinToString(" · ")
                 if (sub.isNotEmpty()) Text(sub, color = ink.muted, fontSize = 13.sp)
             }
@@ -2603,7 +2606,7 @@ private fun RequestsPage(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Avatar(request.account, name, 44.dp)
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                            Text(name, color = ink.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            BidiLabel(bidiName(name), color = ink.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                             Text(
                                 listOfNotNull(people[request.account]?.username?.let { "@$it" }, shortTime(request.at)).joinToString(" · "),
                                 color = ink.muted,
@@ -3094,8 +3097,8 @@ internal fun TopicsSheet(
                     },
                     contentAlignment = Alignment.Center,
                 ) { Glyph(Glyphs.handle, ink.muted, 20.dp) }
-                Text(
-                    topic.name,
+                BidiLabel(
+                    bidiName(topic.name),
                     Modifier.weight(1f).padding(horizontal = 6.dp),
                     color = ink.text,
                     fontSize = 15.5.sp,
@@ -3178,7 +3181,14 @@ private fun CardBar(
         IconButton(stringResource(R.string.back), onBack, 44.dp) { BackMark(ink.text, rtl) }
         Box(Modifier.padding(start = 2.dp, end = 10.dp)) { GroupAvatar(chat, host.state, host.engine, name, 44.dp, blurhash = blurhash) }
         Column(Modifier.weight(1f)) {
-            Text(name, color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BidiLabel(
+                bidiName(name),
+                color = ink.text,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(sub, color = ink.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -3208,8 +3218,8 @@ private fun MiddleCard(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             GroupAvatar(chat, host.state, host.engine, name, 72.dp, blurhash = blurhash)
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 Modifier.padding(top = 10.dp),
                 color = ink.text,
                 fontSize = 18.sp,
@@ -3265,7 +3275,11 @@ internal fun InvitationPage(
             MiddleCard(
                 chat,
                 name,
-                stringResource(if (channel) R.string.channel_invited_to else R.string.group_invited_to, inviter, name),
+                stringResource(
+                    if (channel) R.string.channel_invited_to else R.string.group_invited_to,
+                    inviter.isolateName(),
+                    name.isolateName(),
+                ),
                 ink,
                 invitation.blurhash,
             ) {
@@ -3593,7 +3607,7 @@ internal fun RulesSheet(
             Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text(title, color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            BidiLabel(bidiName(title), color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Text(rules, color = ink.text, fontSize = 15.sp, lineHeight = 22.sp, style = TextStyle(textDirection = TextDirection.Content))
             WideButton(stringResource(R.string.chat_ok), ink, big = true, onClick = onOk)
         }
@@ -3686,8 +3700,8 @@ internal fun TopicRows(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                             ChatTypeMark(groups.infos[chat]?.type, ink, 15.dp)
-                            Text(
-                                name,
+                            BidiLabel(
+                                bidiName(name),
                                 Modifier.weight(1f, fill = false),
                                 color = ink.text,
                                 fontSize = 16.sp,
@@ -3708,13 +3722,13 @@ internal fun TopicRows(
                                 buildAnnotatedString {
                                     if (last.line == null) {
                                         val who = if (last.mine) stringResource(R.string.chat_you) else personName(last.account, people)
-                                        if (who.isNotEmpty()) withStyle(SpanStyle(color = ink.text)) { append("$who: ") }
+                                        if (who.isNotEmpty()) withStyle(SpanStyle(color = ink.text)) { append("${who.isolateName()}: ") }
                                     }
                                     append(preview(last))
                                 }
                             }
-                        Text(
-                            line,
+                        BidiLabel(
+                            bidiName(line),
                             Modifier.weight(1f),
                             color = ink.muted,
                             fontSize = 14.5.sp,
@@ -3864,8 +3878,8 @@ internal fun TopicPage(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(stringResource(R.string.back), onBack, 44.dp) { BackMark(ink.text, rtl) }
-                    Text(
-                        name,
+                    BidiLabel(
+                        bidiName(name),
                         Modifier.weight(1f).padding(horizontal = 6.dp),
                         color = ink.text,
                         fontSize = 19.sp,
@@ -3960,8 +3974,8 @@ private fun TopicCover(
             if (onEdit != null) IconButton(stringResource(R.string.topic_edit), onEdit, 44.dp) { Glyph(GroupGlyphs.pencil, Color.White) }
         }
         Column(Modifier.align(Alignment.BottomStart).padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = Color.White,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -4269,8 +4283,8 @@ private fun PersonLine(
     ) {
         Avatar(account, name, 40.dp)
         Column(Modifier.weight(1f).padding(start = 12.dp)) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = ink.text,
                 fontSize = 15.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -4388,8 +4402,8 @@ private fun TopicEditPage(
                         count = true,
                     )
                 } else {
-                    Text(
-                        name,
+                    BidiLabel(
+                        bidiName(name),
                         Modifier.padding(start = 12.dp).weight(1f),
                         color = ink.text,
                         fontSize = 18.sp,

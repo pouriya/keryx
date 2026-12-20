@@ -773,8 +773,8 @@ internal fun ProfileSettings(
                             Line(Glyphs.out, stringResource(R.string.log_out), null, ink, tone = Tone.Danger, onClick = onLogOut)
                         }),
                     )
-                    Text(
-                        server,
+                    BidiLabel(
+                        bidiName(server),
                         Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
                         color = ink.muted,
                         fontSize = 12.5.sp,
@@ -833,8 +833,8 @@ internal fun ProfileBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(stringResource(R.string.back), onBack, 48.dp) { BackMark(mark, rtl) }
-        Text(
-            name,
+        BidiLabel(
+            bidiName(name),
             Modifier.weight(1f).padding(horizontal = 4.dp).alpha(fade),
             color = ink.text,
             fontSize = 18.sp,
@@ -987,8 +987,8 @@ internal fun Hero(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .padding(start = 18.dp, end = if (agent) 58.dp else 18.dp, bottom = 14.dp),
         ) {
-            Text(
-                name,
+            BidiLabel(
+                bidiName(name),
                 color = Color.White,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
@@ -1116,10 +1116,10 @@ private fun Line(
         }
         Column(Modifier.weight(1f)) {
             Text(
-                value,
+                if (ltr) AnnotatedString(value) else bidiName(value),
                 color = strong,
                 fontSize = 16.sp,
-                style = if (ltr) TextStyle(textDirection = TextDirection.Ltr) else TextStyle.Default,
+                style = TextStyle(textDirection = if (ltr) TextDirection.Ltr else TextDirection.Content),
             )
             if (label != null) Text(label, Modifier.padding(top = 1.dp), color = ink.muted, fontSize = 13.sp)
         }
@@ -1520,7 +1520,12 @@ private fun Field(
                 .onFocusChanged { focused = it.isFocused },
         textStyle = style,
         singleLine = !tall,
-        visualTransformation = if (hidden) PasswordVisualTransformation() else VisualTransformation.None,
+        visualTransformation =
+            when {
+                hidden -> PasswordVisualTransformation()
+                ltr -> VisualTransformation.None
+                else -> BidiInput
+            },
         keyboardOptions =
             KeyboardOptions(
                 capitalization = if (capitalize) KeyboardCapitalization.Sentences else KeyboardCapitalization.None,

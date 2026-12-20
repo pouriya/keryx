@@ -32,6 +32,23 @@ the result on the phone in English and Persian in both light and dark.
 Persian uses bundled Vazir in the HTML and in the approved Android screens.
 The [redesign progress log](redesign/PROGRESS.md) links to the current review.
 
+For the [Chat window HTML review](redesign/chat/index.html), the author chose
+outgoing messages on the right and incoming messages on the left in both
+languages, so changing the interface language leaves the conversation in place.
+The author chose a dedicated footer for time and delivery marks in every
+bubble so the metadata stays in the same corner. They chose compact rounded
+bubbles with a tighter corner on the sender's side for the first draft.
+The author approved the draft for Android on 2026-12-20. Each paragraph
+keeps its own reading direction, with Vazir for Persian and isolated runs
+for URLs and numeric expressions. Time stays at the physical lower right.
+The author chose brighter blue (`#1261C5`) for seen checks in light mode,
+with both delivered and seen checks keeping the same shape and spacing.
+The author asked to restore the previous chat text sizes. Editing follows
+each paragraph's content direction in the composer and in name fields.
+Names beside avatars stay on the avatar's side of the row in chats and
+Conversations, in either interface language. The name's own text controls
+its reading order. Keep the entered name and message intact when saving.
+
 For the [Log in and Sign up review](redesign/login/index.html), the author
 chose to remove the logo, align the title to the left in English and the
 right in Persian, and start with a blank server address. The author limited

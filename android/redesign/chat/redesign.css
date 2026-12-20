@@ -1,0 +1,214 @@
+@font-face {
+  font-family: VazirChat;
+  src: url("../welcome/fonts/Vazir-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+FB50-FDFF, U+FE70-FEFF;
+}
+
+[data-layout="redesign"] .phone {
+  font-family: VazirChat, Roboto, sans-serif;
+  grid-template-columns: minmax(0, 1fr);
+  --message-edge: #d3dce9;
+  --message-link: #245594;
+  --message-meta: #556578;
+  --outgoing-meta: #345780;
+  --receipt-seen: #1261c5;
+}
+
+[data-layout="redesign"] .app {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-layout="redesign"][data-theme="dark"] .phone {
+  --message-edge: #304050;
+  --message-link: #a9ccff;
+  --message-meta: #a6b3c3;
+  --outgoing-meta: #c3d1e4;
+  --receipt-seen: #8bc4ff;
+}
+
+[data-layout="redesign"][data-theme="dark"] .phone :is(.answer, .mic) {
+  background: var(--message-link);
+  color: #141b24;
+}
+
+[data-layout="redesign"] .messages {
+  padding: 14px 12px 10px;
+}
+
+[data-layout="redesign"] .day {
+  margin-block-end: 8px;
+  padding-inline: 12px;
+}
+
+[data-layout="redesign"] .bubble {
+  width: fit-content;
+  max-width: min(78cqw, 100%);
+  min-height: 0;
+  margin-block-start: 7px;
+  padding: 7px 11px 3px;
+  border-radius: 18px 18px 18px 6px;
+  box-shadow: inset 0 0 0 1px var(--message-edge);
+}
+
+[data-layout="redesign"] .bubble.continues {
+  margin-block-start: 3px;
+}
+
+[data-layout="redesign"] .bubble.mine {
+  border-radius: 18px 18px 6px 18px;
+  box-shadow: none;
+}
+
+[data-layout="redesign"] .phone[dir="rtl"] .bubble {
+  align-self: flex-end;
+}
+
+[data-layout="redesign"] .phone[dir="rtl"] .bubble.mine {
+  align-self: flex-start;
+}
+
+[data-layout="redesign"] .message-copy {
+  font-size: 13.5px;
+  line-height: 18px;
+  letter-spacing: 0;
+}
+
+[data-layout="redesign"] .message-line {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  text-align: start;
+}
+
+[data-layout="redesign"] .message-line a,
+[data-layout="redesign"] .message-line .copy {
+  text-decoration-thickness: 1px;
+  text-underline-offset: .15em;
+}
+
+[data-layout="redesign"] .message-line a {
+  display: inline-block;
+  max-inline-size: 100%;
+  color: var(--message-link);
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+[data-layout="redesign"] .message-line .copy {
+  text-decoration-color: var(--message-meta);
+}
+
+[data-layout="redesign"] .number {
+  display: inline-block;
+  max-inline-size: 100%;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+[data-layout="redesign"] .bubble-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 24px;
+  margin-block-start: 2px;
+}
+
+[data-layout="redesign"] .meta {
+  position: static;
+  gap: 2px;
+  color: var(--message-meta);
+  min-height: 24px;
+}
+
+[data-layout="redesign"] .mine .meta {
+  color: var(--outgoing-meta);
+}
+
+[data-layout="redesign"] .meta button {
+  min-width: 35px;
+  min-height: 24px;
+  padding: 0 2px;
+  font: 500 9.9px/1 Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+[data-layout="redesign"] .meta button:disabled {
+  cursor: default;
+}
+
+[data-layout="redesign"] .meta .mark {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 24px;
+}
+
+[data-layout="redesign"] .meta .mark svg {
+  margin: 0;
+}
+
+[data-layout="redesign"] .meta .seen {
+  color: var(--receipt-seen);
+}
+
+[data-layout="redesign"][data-theme="light"] .meta .mark:not(.seen) {
+  color: var(--message-meta);
+}
+
+[data-layout="redesign"] .reaction-chip {
+  position: static;
+  margin-right: auto;
+  padding-block: 2px;
+}
+
+[data-layout="redesign"] :is(.graph, .question) {
+  width: min(78cqw, 100%);
+}
+
+[data-layout="redesign"] :is(.question-title, .question-prompt, .graph-title, .graph-caption) {
+  text-align: start;
+}
+
+[data-layout="redesign"] .bubble.sticker {
+  width: min(148px, 78cqw);
+  padding: 0;
+  box-shadow: none;
+}
+
+[data-layout="redesign"] .sticker .meta {
+  padding-inline: 4px;
+  background: var(--day);
+}
+
+[data-layout="redesign"] .sticker .meta button {
+  cursor: pointer;
+}
+
+[data-layout="redesign"] .times-panel {
+  max-height: 100%;
+  align-self: center;
+  overflow: auto;
+}
+
+[data-layout="redesign"] .times-panel h3 {
+  padding: 16px 16px 6px;
+  line-height: 24px;
+}
+
+[data-layout="redesign"] .quote {
+  max-height: 108px;
+  overflow: auto;
+  margin: 6px 14px 4px;
+  line-height: 18px;
+  font-size: 11.7px;
+}
+
+[data-layout="redesign"] .times-panel dd {
+  font-variant-numeric: tabular-nums;
+}
+
+[data-layout="redesign"] .actions button {
+  min-height: 40px;
+}

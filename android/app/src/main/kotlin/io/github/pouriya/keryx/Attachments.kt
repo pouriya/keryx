@@ -111,6 +111,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
@@ -260,13 +261,14 @@ internal fun CaptionPreview(
     var overflow by remember(body) { mutableStateOf(false) }
     Column(modifier) {
         Text(
-            body,
+            AnnotatedString(body).withPersianFont(),
+            Modifier.fillMaxWidth(),
             color = color,
             fontSize = fontSize.sp,
             lineHeight = (fontSize + 5).sp,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
-            style = TextStyle(textDirection = TextDirection.Content),
+            style = TextStyle(textDirection = TextDirection.ContentOrLtr, letterSpacing = 0.sp),
             onTextLayout = { overflow = it.hasVisualOverflow },
         )
         if (onRead != null && (overflow || parts.size > 1)) {
@@ -598,8 +600,8 @@ internal fun AttachmentReview(
                             contentAlignment = Alignment.Center,
                         ) { Glyph(fileGlyph(item.spec?.kind), attachmentLink()) }
                         Column(Modifier.weight(1f)) {
-                            Text(
-                                item.name,
+                            BidiLabel(
+                                bidiName(item.name),
                                 color = ink.text,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -796,6 +798,7 @@ private fun AttachmentField(
         Modifier.fillMaxWidth().heightIn(min = 48.dp, max = 132.dp).clip(shape).background(ink.field)
             .border(1.dp, ink.line, shape).padding(horizontal = 12.dp, vertical = 8.dp),
         textStyle = TextStyle(color = ink.text, fontSize = 16.sp, lineHeight = 22.sp, textDirection = TextDirection.Content),
+        visualTransformation = BidiInput,
         cursorBrush = SolidColor(attachmentBlue),
         decorationBox = { field ->
             Box(contentAlignment = Alignment.CenterStart) {
@@ -1024,13 +1027,11 @@ internal fun AttachmentBubble(
     selecting: Boolean,
     access: AttachmentAccess,
     onRead: (List<CaptionPart>) -> Unit,
-    stamp: @Composable (Color) -> Unit,
 ) {
     val files = media.files
     val first = files.first()
     val visuals = files.all { it.kind == 3 || it.kind == 5 }
     val parts = listOfNotNull(media.caption?.takeIf(String::isNotBlank)?.let { CaptionPart(it) })
-    val bare = parts.isEmpty()
     val link = attachmentLink()
     if (visuals) {
         Column(Modifier.fillMaxWidth()) {
@@ -1115,15 +1116,8 @@ internal fun AttachmentBubble(
                         }
                     }
                 }
-                if (bare) {
-                    Box(
-                        Modifier.align(Alignment.BottomEnd).padding(5.dp)
-                            .background(viewerBackground.copy(alpha = .79f), RoundedCornerShape(7.dp))
-                            .padding(horizontal = 3.dp, vertical = 1.dp),
-                    ) { stamp(Color.White) }
-                }
             }
-            if (!bare) AttachmentCaption(parts, color, quiet, link, onRead.takeUnless { selecting }, stamp)
+            if (parts.isNotEmpty()) AttachmentCaption(parts, color, link, onRead.takeUnless { selecting })
         }
         return
     }
@@ -1191,7 +1185,6 @@ internal fun AttachmentBubble(
             wave = wave,
             progress = progress.takeIf { (current && player.duration > 0 && audio) || wave != null },
             seek = seek,
-            stamp = if (bare) stamp else null,
         ) {
             val action =
                 Modifier.clickable(enabled = !selecting, role = Role.Button) {
@@ -1211,7 +1204,7 @@ internal fun AttachmentBubble(
                 tone = if (audio && ready != null) Color.White else attachmentLink(),
             )
         }
-        if (!bare) AttachmentCaption(parts, color, quiet, link, onRead.takeUnless { selecting }, stamp)
+        if (parts.isNotEmpty()) AttachmentCaption(parts, color, link, onRead.takeUnless { selecting })
     }
 }
 
@@ -1235,8 +1228,8 @@ private fun AttachmentContentRow(
         indicator()
         Column(Modifier.weight(1f)) {
             if (title != null) {
-                Text(
-                    title,
+                BidiLabel(
+                    bidiName(title),
                     color = color,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1266,19 +1259,10 @@ private fun AttachmentContentRow(
 private fun AttachmentCaption(
     parts: List<CaptionPart>,
     color: Color,
-    quiet: Color,
     link: Color,
     onRead: ((List<CaptionPart>) -> Unit)?,
-    stamp: @Composable (Color) -> Unit,
 ) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).padding(top = 6.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        CaptionPreview(parts, color, onRead, Modifier.weight(1f), link)
-        stamp(quiet)
-    }
+    CaptionPreview(parts, color, onRead, Modifier.fillMaxWidth().padding(horizontal = 11.dp).padding(top = 6.dp), link)
 }
 
 @Composable
@@ -1472,8 +1456,8 @@ internal fun AttachmentViewer(
                     Glyph(if (rtl) AttachmentGlyphs.next else AttachmentGlyphs.previous, text, width = 1.7f)
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        media.title,
+                    BidiLabel(
+                        bidiName(media.title),
                         color = text,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -2254,6 +2238,8 @@ internal fun AttachmentMic(
     enabled: Boolean,
     send: () -> Unit,
     modifier: Modifier,
+    fill: Color,
+    tone: Color,
 ) {
     val context = LocalContext.current
     val label = stringResource(R.string.attachment_mic)
@@ -2272,7 +2258,7 @@ internal fun AttachmentMic(
         }
     }
     Box(
-        modifier.background(attachmentBlue.copy(alpha = if (enabled) 1f else .45f))
+        modifier.background(fill.copy(alpha = if (enabled) 1f else .45f))
             .semantics {
                 role = Role.Button
                 contentDescription = label
@@ -2311,7 +2297,7 @@ internal fun AttachmentMic(
                 }
             },
         contentAlignment = Alignment.Center,
-    ) { Glyph(AttachmentGlyphs.mic, Color.White, 20.dp) }
+    ) { Glyph(AttachmentGlyphs.mic, tone, 20.dp) }
 }
 
 @Composable

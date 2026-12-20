@@ -1126,7 +1126,7 @@ internal fun IncomingCall(
             ) {
                 Avatar(peer, name, 50.dp)
                 Column {
-                    Text(name, color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    BidiLabel(bidiName(name), color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     Text(stringResource(R.string.call_incoming), color = colors.muted, fontSize = 13.sp)
                 }
             }
@@ -1291,7 +1291,7 @@ internal fun CallScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
                 ) {
                     Avatar(peer, name, 84.dp)
-                    Text(name, color = colors.text, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    BidiLabel(bidiName(name), color = colors.text, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Text(
                         stringResource(if (session.ready) R.string.call_ringing else R.string.connecting),
                         color = colors.muted,
@@ -1917,8 +1917,8 @@ private fun CallDetailText(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (line.mine) stringResource(R.string.call_you) else peerName,
+                BidiLabel(
+                    bidiName(if (line.mine) stringResource(R.string.call_you) else peerName),
                     color = if (ownOnDark) Color.White else accentText(),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1958,7 +1958,14 @@ private fun CallHeader(
             Avatar(peer, if (onBack != null) subtitle else title, 44.dp)
         }
         Column(Modifier.weight(1f).padding(start = if (peer == null) 4.dp else 8.dp)) {
-            Text(title, color = colors.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BidiLabel(
+                bidiName(title),
+                color = colors.text,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (subtitle.isNotEmpty()) {
                 Text(
                     subtitle,
@@ -2148,7 +2155,8 @@ private fun CallComposer(
             text,
             onText,
             Modifier.weight(1f).padding(vertical = 10.dp),
-            textStyle = TextStyle(color = colors.text, fontSize = 16.sp),
+            textStyle = TextStyle(color = colors.text, fontSize = 16.sp, textDirection = TextDirection.Content),
+            visualTransformation = BidiInput,
             cursorBrush = SolidColor(accent),
             maxLines = 3,
             decorationBox = { field ->

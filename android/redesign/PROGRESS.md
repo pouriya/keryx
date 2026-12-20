@@ -1,6 +1,141 @@
 # Android redesign progress
 
-## Current review · Conversations
+## Current review · Chat window
+
+**2026-12-20.** Capture the existing Android chat before proposing changes
+to mixed LTR and RTL text, links, numbers, bubble sizes, the Message times
+window and delivery marks. The [HTML reference](chat/index.html) recreates the
+Galaxy A54 layout with the phone's 384 dp width and 0.9 font scale. The fixture
+selector switches between mixed text and other message types. Tap a timestamp
+to open the current timing window. The adjacent 25% capture follows the
+language, theme and selected reference state.
+
+The isolated QA accounts exchanged short and long English and Persian text,
+mixed-script sentences, a URL with query digits, bare and inline numbers in
+both scripts, a reacted message, a sticker, a question card and a chart. The
+captures record the difference in message sides and wrapping between English
+and Persian. They also show a single server check, two received checks and
+the blue seen checks. An outbound message queued with the isolated server
+disconnected captured the [pending clock](reference/chat-qa/en-dark-clock.png).
+Android's current chat uses the platform's Persian
+fallback font. The baseline uses the matching font files already in the
+repository for comparison.
+
+| Galaxy A54 captures at 25% | English | Persian |
+| --- | --- | --- |
+| Mixed text, dark | [Chat](reference/chat-qa/en-dark.png) · [Times](reference/chat-qa/en-dark-times.png) · [Seen](reference/chat-qa/en-dark-seen.png) | [Chat](reference/chat-qa/fa-dark.png) · [Times](reference/chat-qa/fa-dark-times.png) · [Seen](reference/chat-qa/fa-dark-seen.png) |
+| Mixed text, light | [Chat](reference/chat-qa/en-light.png) · [Times](reference/chat-qa/en-light-times.png) | [Chat](reference/chat-qa/fa-light.png) · [Times](reference/chat-qa/fa-light-times.png) |
+| Other message types, dark | [Latest](reference/chat-qa/media-en-dark.png) | [Latest](reference/chat-qa/media-fa-dark.png) · [Scrolled to earlier](reference/chat-qa/media-fa-dark-earlier.png) |
+| Other message types, light | [Latest](reference/chat-qa/media-en-light.png) | [Latest](reference/chat-qa/media-fa-light.png) |
+
+The native layout is in [ChatScreen.kt](../app/src/main/kotlin/io/github/pouriya/keryx/ChatScreen.kt#L1538).
+`MessageRow`, `CopyText`, `floatTime`, `Ticks` and `TimesModal` cover bubble
+geometry, wrapped text, timestamps, checkmarks and the timing window.
+[Talk.kt](../app/src/main/kotlin/io/github/pouriya/keryx/Talk.kt#L649) identifies
+links and copyable numbers. [Chats.kt](../app/src/main/kotlin/io/github/pouriya/keryx/Chats.kt#L2576)
+draws the checkmarks and clock.
+
+Chromium verified both fixtures in all four language and theme combinations,
+the timestamp dialog, the controls and a 320 px viewport. The HTML follows
+the measured A54 bubble positions. Font rasterization and graph text remain
+slightly different in Chromium.
+
+**2026-12-20 · Chat redesign draft.** The author chose incoming messages on
+the left and outgoing on the right in English and Persian, compact rounded
+bubbles with a smaller corner on the sender's side, and a dedicated footer so
+the timestamp and delivery marks keep their position. The [redesign review](chat/index.html)
+opens on the draft. The Layout selector returns to the measured Android
+baseline and the nearby capture shows the original phone screen.
+
+Each paragraph now takes its reading direction from its own text. The preview
+isolates URLs and number expressions, keeps authored digits and punctuation,
+and wraps long links inside a content-sized bubble. The Bidi edge cases
+fixture includes adjacent punctuation, dates, times, a signed amount, a
+phone number, mixed-script paragraphs and a long query string. The draft
+uses bundled Vazir for Persian, keeps time and marks in the lower-right
+footer, and preserves a fixed-width space for the outgoing delivery mark.
+[W3C guidance on inline bidi markup](https://www.w3.org/International/articles/inline-bidi-markup/)
+
+Chromium verified the draft at 320 px, 384 px and desktop widths in English
+and Persian in both themes. Bubble widths and message sides matched across
+language changes. Timestamps stayed below the content at the same insets,
+and the outgoing footer kept its width for the clock, one check and two
+checks. The original Android layout also passed its comparison checks. The
+draft is ready for HTML review before Android implementation.
+
+**2026-12-20 · Light-mode seen marks.** The author found that the seen and
+delivered checks looked too similar and chose color alone to distinguish them.
+The author then asked for a brighter blue. Seen checks use `#1261C5` in light
+mode and delivered checks use muted gray. Both use the same stroke and spacing.
+The opening sample shows both states together.
+
+**2026-12-20 · Android chat redesign.** The author approved applying the
+HTML to Android. [ChatScreen.kt](../app/src/main/kotlin/io/github/pouriya/keryx/ChatScreen.kt)
+uses the preview’s sender corners and lower-right time and receipt footer.
+Text, stickers, questions, graphs, attachments, and suggestions use the
+same time control. The time dialog shows a scrollable excerpt and retains
+the server-saved, received, and seen times.
+
+The message renderer uses Vazir for Persian in either interface language.
+It isolates links and numbers from surrounding text, keeps punctuation
+outside link taps where appropriate, and copies the original digits and
+separators. The reference font sizes match the Galaxy A54’s 0.9 font-scale
+setting, and Android still respects the system font scale.
+
+On the Galaxy A54, the text and timestamp bounds for eight messages matched
+to the pixel across English, Persian, light and dark. The sampled outgoing
+bubble heights differed from Chromium by up to 2.2 dp because of font
+metrics, and very long URLs can wrap at different points. The light checks
+sampled at `#1261C5` for seen and `#556578` for delivered, with identical stroke
+geometry and the same outgoing bubble fill behind both.
+
+| Galaxy A54 redesign at 25% | English | Persian |
+| --- | --- | --- |
+| Light | [Chat](reference/chat-android/en-light.png) · [Times](reference/chat-android/en-light-times.png) · [Mixed text](reference/chat-android/bidi-en-light.png) · [Media](reference/chat-android/media-en-light.png) | [Chat](reference/chat-android/fa-light.png) · [Times](reference/chat-android/fa-light-times.png) · [Mixed text](reference/chat-android/bidi-fa-light.png) · [Media](reference/chat-android/media-fa-light.png) |
+| Dark | [Chat](reference/chat-android/en-dark.png) · [Times](reference/chat-android/en-dark-times.png) · [Mixed text](reference/chat-android/bidi-en-dark.png) · [Media](reference/chat-android/media-en-dark.png) | [Chat](reference/chat-android/fa-dark.png) · [Times](reference/chat-android/fa-dark-times.png) · [Mixed text](reference/chat-android/bidi-fa-dark.png) · [Media](reference/chat-android/media-fa-dark.png) |
+
+On the isolated `http://127.0.0.1:5995` server, the QA app signed in as
+`qa_phone` and exchanged messages with `qa_chat_layout`. A send made while
+disconnected occupied the same 56 × 68 physical-pixel receipt slot as the
+server-saved and seen states. [Pending capture](reference/chat-android/en-dark-pending.png)
+The phone copied and pasted Persian digits unchanged and handed the full
+example URL, including its query string, to Android's link handler.
+The phone sent a QA document to `qa_chat_bidi`, the peer received it, and
+its time stayed below the document at the physical right in both languages.
+[English attachment](reference/chat-android/attachment-en-dark.png) · [Persian attachment](reference/chat-android/attachment-fa-dark.png)
+`make -C android all` passed, and the APK contains arm64-v8a and x86_64.
+Chromium passed the reference checks at 320 px, 384 px, and desktop width.
+
+**2026-12-20 · Chat typography and mixed-script names.** The author asked
+to restore the previous chat text sizes and to fix reading direction in
+the composer and in names. Android uses 15 sp text with a 20 sp line height
+and 11 sp timestamps again. The HTML preview uses the corresponding size
+at the QA phone’s 0.9 font scale.
+
+[Bidi.kt](../app/src/main/kotlin/io/github/pouriya/keryx/Bidi.kt) applies
+Vazir to Persian runs and keeps links, numbers and handles readable while
+typing or editing. The editor keeps the original text for sending, saving,
+copying and searching. Name labels use content direction for glyph order
+and screen direction to stay beside their avatar. The conversation HTML uses
+the same avatar-facing alignment.
+
+On the Galaxy A54, a pasted Persian paragraph and a typed English paragraph
+kept their reading directions and blank line. The sent message contained
+the original text. The phone verified English, Persian and mixed names
+beside their avatars in the conversation list and chat headers. The name
+glyphs started within four physical pixels of the avatar-facing text edge
+in all 16 checks.
+[English list](reference/bidi-fields/list-en.png) · [Persian list](reference/bidi-fields/list-fa.png) · [English header](reference/bidi-fields/header-1-en.png) · [Persian header](reference/bidi-fields/header-1-fa.png)
+
+[English composer](reference/bidi-fields/composer-en-light.png) · [Persian composer](reference/bidi-fields/composer-fa-dark.png)
+A mixed-script name pasted into the profile editor saved and appeared in
+both languages. [Profile editor](reference/bidi-fields/profile-editor-fa.png) · [English profile](reference/bidi-fields/profile-en.png) · [Persian profile](reference/bidi-fields/profile-fa.png)
+
+`make -C android all` passed. Chromium kept the prototype’s name spacing
+consistent for both UI languages and all three name directions, and its chat
+layout passed the 320 px, 384 px, and desktop checks.
+
+## Conversations
 
 **2026-12-19.** The author wants the server name and folder tabs at the top,
 with a bottom navigation bar in place of the hamburger. The phone review

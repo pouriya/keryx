@@ -416,7 +416,14 @@ private fun AgentListRow(
             PresenceDot(presence?.state, 10.dp, 2.dp, ink.page, Modifier.align(Alignment.BottomEnd))
         }
         Column(Modifier.weight(1f)) {
-            Text(name, color = ink.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            BidiLabel(
+                bidiName(name),
+                color = ink.text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 agentStatus(agent, presence),
                 color = if (presence?.state == "trouble") troubleTone(isDark()) else ink.muted,

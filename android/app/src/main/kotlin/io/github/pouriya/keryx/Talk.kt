@@ -635,38 +635,76 @@ private const val KIND_CONTENT = 0
 private const val KIND_EDIT = 1
 private const val KIND_DELETE = 2
 
-/** A link, a run of 5 digits or more, or a mention, inside a message's text. A link opens, a number copies and a
- * mention, whose `account` is set, opens that person's profile, chosen by the author. */
-internal data class Copyable(
+/** A directional run in a message. The displayed text keeps the original characters for each action. */
+internal data class MessageRun(
     val start: Int,
     val end: Int,
-    val link: Boolean = false,
+    val kind: Kind,
     val account: String? = null,
-)
-
-private val LINK = Regex("""https?://[^\s]+""", RegexOption.IGNORE_CASE)
-private val NUMBER = Regex("""\d{5,}""")
-
-private val MENTION = Regex("""@([a-z_][a-z0-9_]*)""")
-
-/** `mentioned` is each mentioned account by its username: only those are drawn as mentions. */
-internal fun copyables(
-    text: String,
-    mentioned: Map<String, String> = emptyMap(),
-): List<Copyable> {
-    val found = ArrayList<Copyable>()
-    for (match in LINK.findAll(text)) found.add(Copyable(match.range.first, match.range.last + 1, link = true))
-    for (match in MENTION.findAll(text)) {
-        val start = match.range.first
-        val account = mentioned[match.groupValues[1]] ?: continue
-        if (found.none { start >= it.start && start < it.end }) found.add(Copyable(start, match.range.last + 1, account = account))
-    }
-    for (match in NUMBER.findAll(text)) {
-        val start = match.range.first
-        if (found.none { start >= it.start && start < it.end }) found.add(Copyable(start, match.range.last + 1))
-    }
-    return found.sortedBy { it.start }
+) {
+    enum class Kind { Link, Number, CopyNumber, Mention }
 }
+
+private val MESSAGE_TOKEN =
+    Regex(
+        """https?://[^\s\p{Z}<>«»“”]+""" +
+            """|\+\p{Nd}{1,3}(?:[ \u00a0]\(?\p{Nd}{2,4}\)?){2,4}(?!\p{Nd})""" +
+            """|[+−-]?\p{Nd}+(?:[.,:/٬٫–-]\p{Nd}+)*(?:[%٪])?|@[a-z_][a-z0-9_]*""",
+        RegexOption.IGNORE_CASE,
+    )
+
+/** Keep balanced brackets in links, and leave punctuation from the sentence outside the link. */
+private fun linkEnd(value: String): Int {
+    val opening = "([{"
+    val closing = ")]}"
+    val balance = IntArray(opening.length)
+    for (character in value) {
+        val open = opening.indexOf(character)
+        val close = closing.indexOf(character)
+        if (open >= 0) balance[open]++
+        if (close >= 0) balance[close]--
+    }
+    var end = value.length
+    while (end > 0) {
+        val tail = value[end - 1]
+        val close = closing.indexOf(tail)
+        when {
+            tail in ".,!?;:،؛؟…»”’" -> end--
+            close >= 0 && balance[close] < 0 -> {
+                balance[close]++
+                end--
+            }
+            else -> break
+        }
+    }
+    return end
+}
+
+/** Links and numbers are read left to right. Only actual mentions open a profile. */
+internal fun messageRuns(
+    text: String,
+    mentioned: Map<String, String>,
+    isolateMentions: Boolean = false,
+): List<MessageRun> =
+    MESSAGE_TOKEN.findAll(text).mapNotNull { match ->
+        val value = match.value
+        val start = match.range.first
+        val end = match.range.last + 1
+        when {
+            value.startsWith("http", ignoreCase = true) -> {
+                val length = linkEnd(value)
+                val uri = android.net.Uri.parse(value.take(length))
+                if (uri.host.isNullOrBlank()) null else MessageRun(start, start + length, MessageRun.Kind.Link)
+            }
+            value.startsWith('@') -> {
+                val account = mentioned[value.drop(1)]
+                if (account == null && !isolateMentions) return@mapNotNull null
+                MessageRun(start, end, MessageRun.Kind.Mention, account)
+            }
+            value.codePoints().filter(Character::isDigit).limit(5).count() >= 5 -> MessageRun(start, end, MessageRun.Kind.CopyNumber)
+            else -> MessageRun(start, end, MessageRun.Kind.Number)
+        }
+    }.toList()
 
 /** A question message's first question, its preview when it has no intro. */
 internal fun firstQuestion(question: Question): String = question.nodes.firstOrNull { it.id == question.first }?.text.orEmpty()

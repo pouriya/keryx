@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Keryx chat window review</title>
+  <link rel="stylesheet" href="chat.css">
+  <link rel="stylesheet" href="redesign.css">
+  <script src="chat.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="review">
+      <h1>Chat window</h1>
+      <div class="controls">
+        <label>Layout <select id="layout"><option value="redesign">Redesign</option><option value="current">Current Android</option></select></label>
+        <label>Conversation <select id="fixture"><option value="text">Mixed text</option><option value="media">Other message types</option><option value="stress">Bidi edge cases</option></select></label>
+        <button type="button" id="language">FA</button>
+        <button type="button" id="theme">Light</button>
+      </div>
+    </header>
+    <div class="comparison">
+      <section aria-labelledby="html-label">
+        <h2 id="html-label">Redesign</h2>
+        <div class="phone" lang="en" dir="ltr">
+          <div class="status-bar" aria-hidden="true"></div>
+          <section class="app" aria-label="Chat">
+            <header class="top">
+              <span class="nav-back" aria-hidden="true"></span>
+              <span class="avatar" aria-hidden="true">Q</span>
+              <div class="person">
+                <h3 id="peer" dir="auto">qa_chat_sample</h3>
+                <div id="handle" dir="ltr">@qa_chat_sample</div>
+              </div>
+            </header>
+            <div class="timeline" tabindex="0">
+              <div class="messages" id="messages"></div>
+            </div>
+            <div class="composer">
+              <span class="attach" aria-hidden="true"></span>
+              <div class="field">
+                <span class="stickers" aria-hidden="true"></span>
+                <input id="draft" dir="auto" aria-label="Message" placeholder="Message" autocomplete="off">
+                <span class="mic" aria-hidden="true"></span>
+              </div>
+            </div>
+            <dialog id="times" aria-labelledby="times-title">
+              <div class="times-panel" tabindex="-1">
+                <h3 id="times-title"></h3>
+                <p id="quote" class="quote" dir="auto"></p>
+                <dl id="time-rows"></dl>
+                <div class="actions"><button type="button" id="close"></button></div>
+              </div>
+            </dialog>
+          </section>
+          <div class="navigation-bar" aria-hidden="true"></div>
+          <span class="edge-handle" aria-hidden="true"></span>
+        </div>
+      </section>
+      <figure class="reference">
+        <figcaption>Galaxy A54 · 25% capture</figcaption>
+        <img id="native" width="270" height="585" src="../reference/chat-qa/en-dark.png" alt="Current Android chat">
+        <div class="reference-actions" aria-label="Phone reference state">
+          <button type="button" data-capture="chat" aria-pressed="true">Chat</button>
+          <button type="button" data-capture="times" aria-pressed="false">Message times</button>
+          <button type="button" data-capture="seen" aria-pressed="false">Seen marks</button>
+          <button type="button" data-capture="clock" aria-pressed="false">Queued message</button>
+        </div>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>

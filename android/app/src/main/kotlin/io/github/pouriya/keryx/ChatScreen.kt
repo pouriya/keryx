@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,6 +56,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -80,6 +83,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -118,9 +122,11 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
@@ -134,7 +140,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
-import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
@@ -146,7 +151,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -158,12 +162,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import java.text.BreakIterator
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
-import kotlin.math.ceil
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val tile = Color(0xFF2A436B)
@@ -171,7 +176,34 @@ private val lightSentTile = Color(0xFFD6E2F4)
 private val lightMessageAccent = Color(0xFF315E9C)
 private val accent = Color(0xFF4576C4)
 private val onAccent = Color(0xFFFFFFFF)
-private val SEEN = Color(0xFF6CB0FF)
+private val lightChatMeta = Color(0xFF556578)
+private val darkChatAction = Color(0xFFA9CCFF)
+private val messageTextStyle =
+    TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        textDirection = TextDirection.ContentOrLtr,
+        letterSpacing = 0.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+        lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+    )
+private val messageTimeStyle =
+    messageTextStyle.copy(textDirection = TextDirection.Ltr, fontFeatureSettings = "tnum")
+
+private fun chatLink(dark: Boolean) = if (dark) darkChatAction else Color(0xFF245594)
+
+private fun chatMeta(
+    dark: Boolean,
+    mine: Boolean,
+) = when {
+    dark && mine -> Color(0xFFC3D1E4)
+    dark -> Color(0xFFA6B3C3)
+    mine -> Color(0xFF345780)
+    else -> lightChatMeta
+}
+
+private fun chatBubbleShape(mine: Boolean) = AbsoluteRoundedCornerShape(18.dp, 18.dp, if (mine) 6.dp else 18.dp, if (mine) 18.dp else 6.dp)
+
+private fun chatIncomingEdge(dark: Boolean) = if (dark) Color(0xFF304050) else Color(0xFFD3DCE9)
 
 internal fun sentMessageFill(dark: Boolean): Color = if (dark) tile else lightSentTile
 
@@ -788,7 +820,7 @@ internal fun ChatScreen(
                 Modifier.weight(1f).fillMaxWidth().background(if (dark) Color(0xFF10161D) else Color(0xFFEEEFF2)),
                 state = state,
                 reverseLayout = true,
-                contentPadding = PaddingValues(bottom = if (chatUploads.isEmpty()) 7.dp else 0.dp),
+                contentPadding = PaddingValues(top = 14.dp, bottom = if (chatUploads.isEmpty()) 10.dp else 0.dp),
             ) {
                 itemsIndexed(rows, key = { _, row -> rowKey(row) }) { index, row ->
                     CompositionLocalProvider(LocalMention provides (people to onProfile)) {
@@ -1120,6 +1152,7 @@ internal fun ChatScreen(
                 ink,
                 dark,
                 onDismiss = { modal = null },
+                scrollable = shown is Modal.Times,
                 below =
                     reactable?.let { bubble ->
                         {
@@ -1427,8 +1460,8 @@ private fun TopBar(
                 PresenceDot(state, 9.dp, 2.dp, ink.page, Modifier.align(Alignment.BottomEnd))
             }
             Column(Modifier.weight(1f)) {
-                Text(
-                    title,
+                BidiLabel(
+                    bidiName(title),
                     color = ink.text,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
@@ -1520,15 +1553,18 @@ private fun DayRow(
             day == today.minusDays(1) -> stringResource(R.string.yesterday)
             else -> DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(day)
         }
-    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxWidth().padding(bottom = 8.dp), contentAlignment = Alignment.Center) {
         Text(
             label,
             Modifier
                 .clip(RoundedCornerShape(10.dp))
                 .background(if (dark) Color(0xFF1E2833) else Color(0xFFF1F3F6))
-                .padding(horizontal = 10.dp, vertical = 3.dp),
+                .padding(horizontal = 12.dp, vertical = 5.dp),
             color = ink.muted,
             fontSize = 12.sp,
+            lineHeight = 17.sp,
+            style = messageTextStyle,
+            fontFamily = if (LocalLayoutDirection.current == LayoutDirection.Rtl) keryxVazir else FontFamily.SansSerif,
             fontWeight = FontWeight.SemiBold,
         )
     }
@@ -1589,8 +1625,8 @@ private fun MessageRow(
     val maxWidth = (LocalConfiguration.current.screenWidthDp * 0.78f).dp
     val hasFiles = bubble.files.isNotEmpty() && !bubble.locked
     val attachedWidth = if (hasFiles) attachmentBubbleWidth(bubble.files.first().kind) else null
-    val side = if (hasFiles) 0.dp else 10.dp
-    val bottom = if (hasFiles) 0.dp else 6.dp
+    val side = if (hasFiles) 0.dp else 11.dp
+    val bottom = 3.dp
     val fill =
         if (bubble.mine) {
             sentMessageFill(dark)
@@ -1600,34 +1636,17 @@ private fun MessageRow(
         } else {
             incomingMessageFill(dark)
         }
-    val shape =
-        if (hasFiles) {
-            RoundedCornerShape(14.dp, 14.dp, if (bubble.mine) 5.dp else 14.dp, if (bubble.mine) 14.dp else 5.dp)
-        } else {
-            RoundedCornerShape(16.dp)
-        }
+    val shape = chatBubbleShape(bubble.mine)
     val onFill = if (bubble.mine && dark) Color.White else ink.text
-    val quiet =
-        if (hasFiles) {
-            if (!dark && bubble.mine) {
-                Color(0xFF315E9C)
-            } else if (bubble.mine) {
-                Color(0xFFC5D4E8)
-            } else if (dark) {
-                Color(0xFFA2B1C1)
-            } else {
-                ink.muted
-            }
-        } else if (bubble.mine) {
-            sentMessageQuiet(dark)
-        } else {
-            ink.muted
-        }
+    val quiet = chatMeta(dark, bubble.mine)
+    val stamp: @Composable () -> Unit = {
+        MessageStamp(bubble, type, me, marks, dark, quiet, selecting, onTime, showDate)
+    }
     Box(
         Modifier
             .fillMaxWidth()
             .background(tint)
-            .padding(top = if (joined && !hasFiles) 3.dp else 5.dp)
+            .padding(top = if (joined) 3.dp else 7.dp)
             .pointerInput(bubble.key, selecting) {
                 detectTapGestures(
                     onTap = { if (selecting) onSelect() else onOpen() },
@@ -1659,9 +1678,9 @@ private fun MessageRow(
             ) { ReplyMark(accent) }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 10.dp).offset { IntOffset(drag.roundToInt(), 0) },
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp).absoluteOffset { IntOffset(drag.roundToInt(), 0) },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = if (bubble.mine) Arrangement.End else Arrangement.Start,
+            horizontalArrangement = if (bubble.mine) Arrangement.Absolute.Right else Arrangement.Absolute.Left,
         ) {
             if (selecting) {
                 Box(
@@ -1679,7 +1698,7 @@ private fun MessageRow(
             }
             val sticker = bubble.sticker
             if (sticker != null && !bubble.locked) {
-                StickerBubble(bubble, sticker, type, me, people, marks, talk, selecting, stickers, ink, {}, onSelect, onJump) {
+                StickerBubble(bubble, sticker, me, people, talk, selecting, stickers, ink, {}, onSelect, onJump, stamp) {
                     Chips(chips, onBubble = false, mine = false, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
                 }
                 return@Row
@@ -1687,47 +1706,12 @@ private fun MessageRow(
             val suggestion = bubble.suggestion
             if (suggestion != null && !bubble.locked) {
                 SuggestionBubble(
-                    bubble, suggestion, type, me, people, marks, talk, selecting, dark, ink, fill, onFill, quiet,
-                    {}, onSelect, onCopy, onTime, onJump, onAccept, onDecline, onFolder,
+                    bubble, suggestion, talk, me, people, selecting, dark, ink, fill, onFill, quiet,
+                    {}, onSelect, onCopy, onJump, onAccept, onDecline, onFolder, stamp,
                 ) {
                     Chips(chips, onBubble = true, mine = bubble.mine, dark = dark, ink = ink, enabled = !selecting, onChip = onChip)
                 }
                 return@Row
-            }
-            val last = remember(bubble.key) { LastLine() }
-            val stamp: @Composable (Color) -> Unit = { tone ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (bubble.failed) {
-                        Text(
-                            stringResource(R.string.chat_not_sent),
-                            color = if (dark) Color(0xFFFF8A8A) else ink.danger,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    } else {
-                        val time = timeOf(bubble.at)
-                        val label =
-                            if (showDate) {
-                                "${DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(dayOf(bubble.at))} $time"
-                            } else {
-                                time
-                            }
-                        if (bubble.edited) {
-                            Text(stringResource(R.string.chat_edited), Modifier.padding(end = 4.dp), color = tone, fontSize = 11.sp)
-                        }
-                        Text(
-                            label,
-                            Modifier.clip(RoundedCornerShape(8.dp))
-                                .clickable(enabled = !selecting && bubble.seq != null, role = Role.Button, onClick = onTime)
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                            color = tone,
-                            fontSize = 11.sp,
-                            lineHeight = if (hasFiles) 14.sp else TextUnit.Unspecified,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        if (bubble.mine) Ticks(bubble, type, me, marks, tone, seen = if (dark || hasFiles) SEEN else lightMessageAccent)
-                    }
-                }
             }
             Layout(
                 modifier =
@@ -1744,8 +1728,8 @@ private fun MessageRow(
                         .clip(shape)
                         .background(fill)
                         .then(
-                            if (!dark && !bubble.mine && !mentioned && !hasFiles) {
-                                Modifier.border(1.dp, lightIncomingMessageLine, shape)
+                            if (!bubble.mine && !mentioned) {
+                                Modifier.border(1.dp, chatIncomingEdge(dark), shape)
                             } else {
                                 Modifier
                             },
@@ -1777,11 +1761,11 @@ private fun MessageRow(
                                 Modifier
                             },
                         ).padding(horizontal = side).padding(top = if (hasFiles) 0.dp else 7.dp, bottom = bottom),
-                measurePolicy = floatTime(last, side, bottom, besideContent = bubble.kind == CONTENT_CALL && !bubble.locked),
+                measurePolicy = messageLayout(side, bottom),
                 content = {
                     if (name != null) {
-                        Text(
-                            name,
+                        BidiLabel(
+                            bidiName(name),
                             Modifier
                                 .padding(
                                     start = if (hasFiles) 8.dp else 0.dp,
@@ -1818,41 +1802,35 @@ private fun MessageRow(
                     }
                     val answerable = !bubble.mine && bubble.seq != null && talk.answerTo(bubble.seq, mine = true) == null
                     val open = if (bubble.locked) onOpen else ({})
-                    Column(Modifier.layoutId(TEXT_ID)) {
-                        if (hasFiles) {
-                            val sender = if (bubble.mine) stringResource(R.string.chat_you) else nameOf(bubble, me, people)
-                            AttachmentBubble(
-                                AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
-                                onFill,
-                                quiet,
-                                selecting,
-                                attachments,
-                                onReadCaption,
-                                stamp,
-                            )
-                        } else if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
+                    if (hasFiles) {
+                        val sender = if (bubble.mine) stringResource(R.string.chat_you) else nameOf(bubble, me, people)
+                        AttachmentBubble(
+                            AttachmentMedia(bubble.files, sender, timeOf(bubble.at), bubble.text),
+                            onFill,
+                            quiet,
+                            selecting,
+                            attachments,
+                            onReadCaption,
+                        )
+                    } else if (bubble.kind == CONTENT_GRAPH && !bubble.locked) {
+                        Column {
                             GraphContent(bubble, dark, quiet, onFill, selecting, onSelect, onReadCaption, onGraph, onViewGraph)
-                        } else {
-                            CompositionLocalProvider(LocalLastLine provides last) {
-                                Content(
-                                    bubble,
-                                    quiet,
-                                    onFill,
-                                    selecting,
-                                    open,
-                                    onSelect,
-                                    onCopy,
-                                    talk,
-                                    answerable,
-                                    onAnswer,
-                                    onJump,
-                                    onPlayCall,
-                                )
-                            }
                         }
-                    }
-                    if (!hasFiles) {
-                        Box(Modifier.layoutId(TIME_ID)) { stamp(quiet) }
+                    } else {
+                        Content(
+                            bubble,
+                            quiet,
+                            onFill,
+                            selecting,
+                            open,
+                            onSelect,
+                            onCopy,
+                            talk,
+                            answerable,
+                            onAnswer,
+                            onJump,
+                            onPlayCall,
+                        )
                     }
                     Chips(
                         chips,
@@ -1862,8 +1840,10 @@ private fun MessageRow(
                         ink = ink,
                         enabled = !selecting,
                         onChip = onChip,
-                        modifier = if (hasFiles) Modifier.padding(start = 10.dp, end = 10.dp, bottom = 6.dp) else Modifier,
+                        modifier = Modifier.layoutId(REACTIONS_ID).then(if (hasFiles) Modifier.absolutePadding(left = 11.dp) else Modifier),
+                        inFooter = true,
                     )
+                    Box(Modifier.layoutId(TIME_ID).then(if (hasFiles) Modifier.absolutePadding(right = 11.dp) else Modifier)) { stamp() }
                     if (activityFooter != null) {
                         ActivityFoot(activityFooter, bubble.mine, onFill, !selecting)
                     } else if (replies != null) {
@@ -1878,6 +1858,61 @@ private fun MessageRow(
 internal const val TEXT_ID = "text"
 internal const val TIME_ID = "time"
 internal const val FOOT_ID = "foot"
+private const val REACTIONS_ID = "reactions"
+
+/** Keep the footer's time at the physical right, with reactions to its left when they fit. */
+private fun messageLayout(
+    sidePadding: Dp,
+    bottomPadding: Dp,
+) = MeasurePolicy { measurables, constraints ->
+    val loose = constraints.copy(minWidth = 0, minHeight = 0)
+    val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
+    val reactionsAt = measurables.indexOfFirst { it.layoutId == REACTIONS_ID }
+    val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
+    val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
+    val time = measurables[timeAt].measure(loose)
+    val reactions = measurables.getOrNull(reactionsAt)?.measure(loose)
+    val side = sidePadding.roundToPx()
+    val gap = 8.dp.roundToPx()
+    val footerWidth = time.width + (reactions?.let { it.width + gap } ?: 0)
+    val placeables = arrayOfNulls<Placeable>(measurables.size)
+    var width = footerWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+    var height = 0
+    for ((index, measurable) in measurables.withIndex()) {
+        if (index == timeAt || index == reactionsAt || index == footAt || index == textAt) continue
+        val child = measurable.measure(loose)
+        placeables[index] = child
+        width = maxOf(width, child.width)
+        height += child.height
+    }
+    measurables.getOrNull(textAt)?.let {
+        val text = it.measure(loose.copy(minWidth = width))
+        placeables[textAt] = text
+        width = text.width
+        height += text.height
+    }
+    val split = reactions != null && footerWidth > width
+    val footerHeight = if (split) time.height + reactions.height else maxOf(time.height, reactions?.height ?: 0)
+    val footerTop = height + 2.dp.roundToPx()
+    height = footerTop + footerHeight
+    val foot =
+        measurables.getOrNull(footAt)?.let {
+            width = maxOf(width, it.maxIntrinsicWidth(Constraints.Infinity) - 2 * side).coerceAtMost(constraints.maxWidth)
+            it.measure(Constraints.fixedWidth(width + 2 * side))
+        }
+    val footTop = height + 7.dp.roundToPx()
+    if (foot != null) height = footTop + foot.height - bottomPadding.roundToPx()
+    layout(width, height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+        var top = 0
+        for (child in placeables.filterNotNull()) {
+            child.placeRelative(0, top)
+            top += child.height
+        }
+        reactions?.place(0, footerTop + if (split) 0 else (footerHeight - reactions.height) / 2)
+        time.place(width - time.width, footerTop + if (split) footerHeight - time.height else (footerHeight - time.height) / 2)
+        foot?.place(-side, footTop)
+    }
+}
 
 private data class ActivityFooter(
     val count: Int,
@@ -1921,8 +1956,6 @@ internal class LastLine {
     var width: Int? = null
 }
 
-private val LocalLastLine = staticCompositionLocalOf<LastLine?> { null }
-
 /**
  * A bubble's parts stacked as a column, except its time, which sits at the end of the last text line
  * when it fits there and on a line of its own when it does not, as `tmp/design/chat-screen.html` and
@@ -1933,17 +1966,12 @@ internal fun floatTime(
     last: LastLine,
     sidePadding: Dp,
     bottomPadding: Dp,
-    besideContent: Boolean = false,
 ) = MeasurePolicy { measurables, constraints ->
     val loose = constraints.copy(minWidth = 0, minHeight = 0)
     val footAt = measurables.indexOfFirst { it.layoutId == FOOT_ID }
     val timeAt = measurables.indexOfFirst { it.layoutId == TIME_ID }
-    val textAt = measurables.indexOfFirst { it.layoutId == TEXT_ID }
     val time = measurables.getOrNull(timeAt)?.measure(loose)
     val gap = 8.dp.roundToPx()
-    val beside =
-        besideContent && time != null && textAt >= 0 &&
-            constraints.maxWidth - time.width - gap >= 124.dp.roundToPx()
     // The thread's foot runs past the bubble's padding to its edges and foot, as drawn.
     val side = sidePadding.roundToPx()
     val below = bottomPadding.roundToPx()
@@ -1953,18 +1981,10 @@ internal fun floatTime(
             when {
                 index == timeAt -> time
                 index == footAt -> null
-                beside && index == textAt -> measurable.measure(loose.copy(maxWidth = loose.maxWidth - time!!.width - gap))
                 else -> measurable.measure(loose)
             }
     }
-    val line =
-        if (beside) {
-            placeables[textAt]?.width
-        } else if (textAt >= 0) {
-            last.width
-        } else {
-            null
-        }
+    val line = last.width
     val shares = time != null && line != null && line + gap + time.width <= constraints.maxWidth
     var width = placeables.filterIndexed { index, _ -> index != timeAt }.maxOfOrNull { it?.width ?: 0 } ?: 0
     if (time != null) width = maxOf(width, if (shares) line!! + gap + time.width else time.width)
@@ -1978,8 +1998,7 @@ internal fun floatTime(
         when (index) {
             timeAt ->
                 if (shares) {
-                    // The call stamp sits beside its icon and labels, at the bubble's foot.
-                    val low = if (beside) 0 else 3.dp.roundToPx()
+                    val low = 3.dp.roundToPx()
                     tops[index] = y - placeable.height + low
                     y += low
                 } else {
@@ -2047,30 +2066,96 @@ internal fun CallChatBubble(message: ShownCallEvent) {
 }
 
 @Composable
-private fun Ticks(
+private fun MessageStamp(
     bubble: Bubble,
     type: Int,
     me: String?,
     marks: List<MarkItem>,
-    quiet: Color,
-    seen: Color = SEEN,
+    dark: Boolean,
+    tone: Color,
+    selecting: Boolean,
+    onTime: () -> Unit,
+    showDate: Boolean,
 ) {
-    val seq = bubble.seq
-    if (seq == null) {
-        Clock(quiet)
-        return
+    val edited = stringResource(R.string.chat_edited)
+    val failed = stringResource(R.string.chat_not_sent)
+    val uiRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            Modifier.heightIn(min = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (bubble.failed) {
+                Text(
+                    failed,
+                    color = if (dark) Color(0xFFFF8A8A) else ink().danger,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = if (uiRtl) keryxVazir else FontFamily.SansSerif,
+                )
+                return@Row
+            }
+            if (bubble.edited) {
+                Text(
+                    edited,
+                    Modifier.weight(1f, fill = false).padding(end = 2.dp),
+                    color = tone,
+                    fontSize = 11.sp,
+                    fontFamily = if (uiRtl) keryxVazir else FontFamily.SansSerif,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val time = timeOf(bubble.at)
+            val label = if (showDate) "${DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).format(dayOf(bubble.at))} $time" else time
+            Box(
+                Modifier.widthIn(min = 35.dp).heightIn(min = 24.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !selecting && bubble.seq != null, role = Role.Button, onClick = onTime)
+                    .padding(horizontal = 2.dp)
+                    .then(if (showDate) Modifier.weight(1f, fill = false) else Modifier),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Text(label, color = tone, fontSize = 11.sp, fontWeight = FontWeight.Medium, style = messageTimeStyle)
+            }
+            if (bubble.mine) MessageReceipt(bubble.seq, type, me, marks, dark, tone)
+        }
     }
-    // A direct chat and a group alike, chosen by the author: two at the first member's received, the
-    // seen colour at the first seen. A channel's one mark says the server has it.
-    if (type != 1 && type != 2) {
-        Checks(quiet, two = false)
-        return
-    }
-    val them = marks.filter { it.account != me }
-    when {
-        them.any { (it.seen_seq ?: 0) >= seq } -> Checks(seen, two = true)
-        them.any { it.received_seq >= seq } -> Checks(quiet, two = true)
-        else -> Checks(quiet, two = false)
+}
+
+@Composable
+private fun MessageReceipt(
+    seq: Long?,
+    type: Int,
+    me: String?,
+    marks: List<MarkItem>,
+    dark: Boolean,
+    tone: Color,
+) {
+    // Direct chats and groups count the first recipient. Channels show server acceptance.
+    val seen = seq != null && (type == 1 || type == 2) && marks.any { it.account != me && (it.seen_seq ?: 0) >= seq }
+    val received = seq != null && (type == 1 || type == 2) && marks.any { it.account != me && it.received_seq >= seq }
+    val description =
+        stringResource(
+            when {
+                seq == null -> R.string.chat_not_yet
+                seen -> R.string.chat_seen
+                received -> R.string.chat_received
+                else -> R.string.chat_saved
+            },
+        )
+    val color =
+        when {
+            seen -> if (dark) Color(0xFF8BC4FF) else Color(0xFF1261C5)
+            dark -> tone
+            else -> lightChatMeta
+        }
+    Box(
+        Modifier.size(20.dp, 24.dp).semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (seq == null) Clock(color) else Checks(color, two = received || seen, endPadding = 0.dp)
     }
 }
 
@@ -2113,8 +2198,8 @@ private fun Quote(
                 Text(stringResource(R.string.chat_earlier), color = quiet, fontSize = 13.sp, fontStyle = FontStyle.Italic)
             else -> {
                 if (target.line == null) {
-                    Text(
-                        nameOf(target, me, people),
+                    BidiLabel(
+                        bidiName(nameOf(target, me, people)),
                         color = onFill,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -2216,12 +2301,13 @@ private fun GraphContent(
     }
     if (title != null) {
         Text(
-            title,
-            Modifier.padding(bottom = 6.dp),
+            AnnotatedString(title).withPersianFont(),
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
             color = onFill,
-            fontSize = 15.sp,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
             fontWeight = FontWeight.Bold,
-            style = TextStyle(textDirection = TextDirection.Content),
+            style = messageTextStyle,
         )
     }
     val picture = image
@@ -2264,7 +2350,7 @@ private fun GraphContent(
             onFill,
             onReadCaption.takeUnless { selecting },
             Modifier.fillMaxWidth().padding(top = 6.dp),
-            link = actionLinkColor(if (bubble.mine) Color(0xFFC5D4E8) else lightMessageAccent),
+            link = chatLink(dark),
         )
     }
 }
@@ -2285,8 +2371,8 @@ private fun GraphViewer(
         Column(Modifier.fillMaxSize().coveredByModal(reading != null)) {
             Row(Modifier.height(56.dp).padding(start = 4.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(stringResource(R.string.back), onBack, 48.dp) { BackMark(Color.White, rtl) }
-                Text(
-                    picture.title,
+                BidiLabel(
+                    bidiName(picture.title),
                     color = Color.White,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -2426,27 +2512,52 @@ private fun Content(
                 }
             }
         }
-        question != null -> {
-            val first = firstQuestion(question)
-            val intro = bubble.text?.takeIf { it.isNotBlank() }
-            Text(intro ?: first, color = onFill, fontSize = 15.sp, fontWeight = FontWeight.Bold, lineHeight = 20.sp)
-            if (intro != null) Text(first, color = quiet, fontSize = 13.sp, lineHeight = 18.sp)
-            if (answerable) {
-                Box(
-                    Modifier
-                        .padding(top = 8.dp, bottom = 2.dp)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(accent)
-                        .clickable(enabled = !selecting, role = Role.Button, onClick = onAnswer)
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(stringResource(R.string.question_answer), color = onAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        question != null ->
+            Column {
+                val first = firstQuestion(question)
+                val intro = bubble.text?.takeIf { it.isNotBlank() }
+                Text(
+                    AnnotatedString(intro ?: first).withPersianFont(),
+                    Modifier.fillMaxWidth(),
+                    color = onFill,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    lineHeight = 18.sp,
+                    style = messageTextStyle,
+                )
+                if (intro != null) {
+                    Text(
+                        AnnotatedString(first).withPersianFont(),
+                        Modifier.fillMaxWidth(),
+                        color = quiet,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        style = messageTextStyle,
+                    )
+                }
+                if (answerable) {
+                    val dark = isDark()
+                    Box(
+                        Modifier
+                            .padding(top = 8.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (dark) darkChatAction else accent)
+                            .clickable(enabled = !selecting, role = Role.Button, onClick = onAnswer)
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            stringResource(R.string.question_answer),
+                            color = if (dark) Color(0xFF141B24) else onAccent,
+                            fontSize = 14.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
-        }
-        answer != null -> AnswerLines(answer, talk, bubble.mine, onFill, quiet, selecting, onJump)
+        answer != null -> Column { AnswerLines(answer, talk, bubble.mine, onFill, quiet, selecting, onJump) }
         bubble.kind == CONTENT_ACTIVITY -> {
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.Top) {
                 Box(Modifier.padding(top = 2.dp)) { Glyph(Glyphs.bolt, if (bubble.mine) onFill else kit().accent, 16.dp) }
@@ -2461,9 +2572,76 @@ private fun Content(
         }
         else -> {
             val text = bubble.text
-            if (!text.isNullOrEmpty()) CopyText(text, bubble.mentions, onFill, selecting, onOpen, onSelect, onCopy)
+            if (!text.isNullOrEmpty()) {
+                CopyText(text, bubble.mentions, onFill, selecting, onOpen, onSelect, onCopy, Modifier.layoutId(TEXT_ID))
+            }
         }
     }
+}
+
+private data class MessageTap(
+    val start: Int,
+    val end: Int,
+    val run: MessageRun,
+    val value: String,
+)
+
+// Removing the usual break opportunities keeps a short URL or phone number together.
+// Android can still break an oversized run to fit the line.
+private fun AnnotatedString.Builder.appendRun(
+    value: String,
+    breaks: BreakIterator,
+) {
+    breaks.setText(value)
+    var from = breaks.first()
+    var to = breaks.next()
+    while (to != BreakIterator.DONE) {
+        append(value, from, to)
+        if (to < value.length) append('\u2060')
+        from = to
+        to = breaks.next()
+    }
+}
+
+private fun messageDisplay(
+    text: String,
+    mentioned: Map<String, String>,
+    linkColor: Color,
+): Pair<AnnotatedString, List<MessageTap>> {
+    val taps = mutableListOf<MessageTap>()
+    val breaks = BreakIterator.getLineInstance(Locale.ROOT)
+    val display =
+        buildAnnotatedString {
+            for ((line, paragraph) in text.lineSequence().withIndex()) {
+                if (line > 0) append('\n')
+                if (paragraph.isEmpty()) continue
+                val runs = messageRuns(paragraph, mentioned)
+                // The first strong character outside a run sets the paragraph's reading direction.
+                append(paragraphDirection(paragraph, runs))
+                var at = 0
+                for (run in runs) {
+                    append(paragraph.substring(at, run.start))
+                    val value = paragraph.substring(run.start, run.end)
+                    append('\u2066')
+                    val start = length
+                    val blue = run.kind == MessageRun.Kind.Link || run.kind == MessageRun.Kind.Mention
+                    if (run.kind == MessageRun.Kind.Number) {
+                        appendRun(value, breaks)
+                    } else {
+                        withStyle(
+                            SpanStyle(color = if (blue) linkColor else Color.Unspecified, textDecoration = TextDecoration.Underline),
+                        ) {
+                            appendRun(value, breaks)
+                        }
+                        taps.add(MessageTap(start, length, run, value))
+                    }
+                    append('\u2069')
+                    at = run.end
+                }
+                append(paragraph.substring(at))
+            }
+        }
+    return display.withPersianFont() to taps
 }
 
 @Composable
@@ -2475,68 +2653,51 @@ private fun CopyText(
     onOpen: () -> Unit,
     onSelect: () -> Unit,
     onCopy: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val (people, onProfile) = LocalMention.current
     val uri = LocalUriHandler.current
-    val last = LocalLastLine.current
-    val layoutDirection = LocalLayoutDirection.current
-    val linkColor = actionLinkColor(lightMessageAccent)
-    val spans =
-        remember(text, mentions, people) {
-            copyables(text, mentions.mapNotNull { account -> people[account]?.let { it.username to account } }.toMap())
+    val link = chatLink(isDark())
+    val (styled, taps) =
+        remember(text, mentions, people, link) {
+            messageDisplay(text, mentions.mapNotNull { id -> people[id]?.let { it.username to id } }.toMap(), link)
         }
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val styled =
-        remember(text, spans, linkColor) {
-            buildAnnotatedString {
-                var at = 0
-                for (span in spans) {
-                    append(text.substring(at, span.start))
-                    // The accent identifies links and mentions. A number is only underlined.
-                    val blue = span.link || span.account != null
-                    withStyle(SpanStyle(color = if (blue) linkColor else Color.Unspecified, textDecoration = TextDecoration.Underline)) {
-                        append(text.substring(span.start, span.end))
-                    }
-                    at = span.end
-                }
-                append(text.substring(at))
-            }
-        }
+    val currentOpen by rememberUpdatedState(onOpen)
+    val currentSelect by rememberUpdatedState(onSelect)
+    val currentProfile by rememberUpdatedState(onProfile)
+    val currentCopy by rememberUpdatedState(onCopy)
     Text(
         styled,
-        Modifier.pointerInput(text, selecting) {
-            detectTapGestures(
-                onTap = { point ->
-                    val hit =
-                        layout?.let { result ->
-                            val offset = result.getOffsetForPosition(point)
-                            spans.firstOrNull { offset >= it.start && offset < it.end }
+        modifier.clearAndSetSemantics { this.text = AnnotatedString(text) }
+            .pointerInput(taps, selecting, uri) {
+                detectTapGestures(
+                    onTap = { point ->
+                        val hit =
+                            layout?.let { result ->
+                                val offset = result.getOffsetForPosition(point)
+                                taps.firstOrNull { tap ->
+                                    (offset in tap.start until tap.end && result.getBoundingBox(offset).contains(point)) ||
+                                        (offset - 1 in tap.start until tap.end && result.getBoundingBox(offset - 1).contains(point))
+                                }
+                            }
+                        when {
+                            selecting -> currentSelect()
+                            hit?.run?.kind == MessageRun.Kind.Link -> runCatching { uri.openUri(hit.value) }
+                            hit?.run?.account != null -> currentProfile(hit.run.account)
+                            hit != null -> currentCopy(hit.value)
+                            else -> currentOpen()
                         }
-                    when {
-                        selecting -> onSelect()
-                        // A link opens, a mention opens its profile and a number copies, chosen by the author.
-                        hit?.link == true -> runCatching { uri.openUri(text.substring(hit.start, hit.end)) }
-                        hit?.account != null -> onProfile(hit.account)
-                        hit != null -> onCopy(text.substring(hit.start, hit.end))
-                        else -> onOpen()
-                    }
-                },
-                onLongPress = { if (!selecting) onSelect() },
-            )
-        },
+                    },
+                    onLongPress = { if (!selecting) currentSelect() },
+                )
+            },
         color = color,
         fontSize = 15.sp,
         lineHeight = 20.sp,
-        onTextLayout = { result ->
-            layout = result
-            if (last != null) {
-                val end = result.lineCount - 1
-                val direction = result.getParagraphDirection(result.getLineStart(end))
-                val along = (direction == ResolvedTextDirection.Rtl) == (layoutDirection == LayoutDirection.Rtl)
-                // The time can follow the last line only when that line runs the same way as the screen.
-                last.width = if (along) ceil(result.getLineRight(end) - result.getLineLeft(end)).toInt() else null
-            }
-        },
+        style = messageTextStyle,
+        textAlign = TextAlign.Start,
+        onTextLayout = { layout = it },
     )
 }
 
@@ -2556,7 +2717,7 @@ private fun NoteBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            BidiLabel(bidiName(title), color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Text(line, color = ink.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         IconButton(stringResource(R.string.chat_cancel), onClose) { Cross(ink.muted) }
@@ -2615,12 +2776,15 @@ private fun Composer(
                             .padding(vertical = 10.dp)
                             .focusRequester(focus)
                             .onFocusChanged { if (it.isFocused) onFocused() },
-                    textStyle = TextStyle(color = ink.text, fontSize = 16.sp),
+                    textStyle = TextStyle(color = ink.text, fontSize = 16.sp, textDirection = TextDirection.Content),
+                    visualTransformation = BidiInput,
                     cursorBrush = SolidColor(accent),
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = true),
                     decorationBox = { inner ->
-                        if (draft.isEmpty()) Text(hint, color = ink.muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (draft.isEmpty()) {
+                            BidiLabel(bidiName(hint), color = ink.muted, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                         inner()
                     },
                 )
@@ -2637,7 +2801,15 @@ private fun Composer(
                     contentAlignment = Alignment.Center,
                 ) { TrashMark(Color.White) }
             } else if (mic != null) {
-                AttachmentMic(mic, !blocked, onVoice, Modifier.size(44.dp).clip(CircleShape))
+                val dark = isDark()
+                AttachmentMic(
+                    mic,
+                    !blocked,
+                    onVoice,
+                    Modifier.size(44.dp).clip(CircleShape),
+                    fill = if (dark) darkChatAction else accent,
+                    tone = if (dark) Color(0xFF141B24) else onAccent,
+                )
             } else {
                 Box(
                     Modifier.size(44.dp).clip(CircleShape)
@@ -2657,6 +2829,7 @@ private fun Overlay(
     ink: Ink,
     dark: Boolean,
     onDismiss: () -> Unit,
+    scrollable: Boolean,
     below: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
@@ -2674,7 +2847,8 @@ private fun Overlay(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(22.dp))
                     .background(if (dark) Color(0xFF1E2833) else Color.White)
-                    .modalSurfaceInput(),
+                    .modalSurfaceInput()
+                    .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier),
             ) { content() }
             if (below != null) {
                 Box(
@@ -2945,11 +3119,38 @@ private fun TimesModal(
     onMore: () -> Unit,
     onClose: () -> Unit,
 ) {
-    ModalTitle(stringResource(R.string.chat_times), ink.text)
-    QuoteBox(quoteLine(bubble), ink)
+    val fa = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val font = if (fa) keryxVazir else FontFamily.SansSerif
+    Text(
+        stringResource(R.string.chat_times),
+        Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
+        color = ink.text,
+        fontSize = 17.sp,
+        lineHeight = 24.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = font,
+    )
+    val excerpt = bubble.text?.takeIf { it.isNotBlank() } ?: quoteLine(bubble)
+    Box(
+        Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 4.dp)
+            .fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .background(if (isDark()) Color(0xFF222E3B) else Color(0xFFEDF0F5))
+            .heightIn(max = 108.dp).verticalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(
+            AnnotatedString(excerpt).withPersianFont(),
+            Modifier.fillMaxWidth(),
+            color = ink.muted,
+            fontSize = 13.sp,
+            lineHeight = 20.sp,
+            style = messageTextStyle,
+        )
+    }
+    val closeColor = chatLink(isDark())
     if (people != null) {
         GroupTimes(bubble, answer, people, ink, onMore)
-        ModalButtons(Triple(stringResource(R.string.chat_close), accent, onClose))
+        TimesClose(font, closeColor, onClose)
         return
     }
     val member = answer?.member_list?.firstOrNull { if (bubble.mine) it.account != me else it.account == me }
@@ -2967,13 +3168,54 @@ private fun TimesModal(
     Column(Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
         rows.forEachIndexed { index, (name, value) ->
             if (index > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(ink.line))
-            Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(name, color = ink.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text(value, color = if (value == notYet || value == wait) ink.muted else ink.text, fontSize = 14.sp)
+            Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BidiLabel(
+                    bidiName(name),
+                    Modifier.weight(1f),
+                    color = ink.text,
+                    fontSize = 14.sp,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = font,
+                )
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    Text(
+                        value,
+                        color = if (value == notYet || value == wait) ink.muted else ink.text,
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp,
+                        fontFamily = if (value == notYet || value == wait) font else FontFamily.SansSerif,
+                        style = messageTimeStyle,
+                        textAlign = if (fa) TextAlign.Left else TextAlign.Right,
+                    )
+                }
             }
         }
     }
-    ModalButtons(Triple(stringResource(R.string.chat_close), accent, onClose))
+    TimesClose(font, closeColor, onClose)
+}
+
+@Composable
+private fun TimesClose(
+    font: FontFamily,
+    color: Color,
+    onClose: () -> Unit,
+) {
+    Box(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 12.dp)) {
+        Box(
+            Modifier.align(Alignment.CenterEnd).heightIn(min = 40.dp).clip(RoundedCornerShape(18.dp))
+                .clickable(role = Role.Button, onClick = onClose).padding(horizontal = 16.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                stringResource(R.string.chat_close),
+                color = color,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = font,
+            )
+        }
+    }
 }
 
 /** A group's or channel's times, one row per member, chosen by the author: Received and Seen side by side. */
@@ -3012,8 +3254,8 @@ private fun GroupTimes(
                 Row(Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                     Avatar(member.account, name, 36.dp)
                     Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                        Text(
-                            name,
+                        BidiLabel(
+                            bidiName(name),
                             color = ink.text,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -3214,7 +3456,7 @@ private fun DownMark(color: Color) {
 private const val PANEL_HEIGHT = 280
 
 /** A sticker in the chat, and the picker's cells. */
-private const val STICKER_SIDE = 160
+private const val STICKER_SIDE = 148
 private const val CELL_SIDE = 72
 
 /** The server's stickers as the screen needs them: the packs once asked for, a sticker's kept file, and whether it is gone. */
@@ -3299,11 +3541,9 @@ private val pillText =
 private fun SuggestionBubble(
     bubble: Bubble,
     suggestion: Suggestion,
-    type: Int,
+    talk: Talk,
     me: String?,
     people: Map<String, AccountBrief>,
-    marks: List<MarkItem>,
-    talk: Talk,
     selecting: Boolean,
     dark: Boolean,
     ink: Ink,
@@ -3313,11 +3553,11 @@ private fun SuggestionBubble(
     onOpen: () -> Unit,
     onSelect: () -> Unit,
     onCopy: (String) -> Unit,
-    onTime: () -> Unit,
     onJump: (Long) -> Unit,
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onFolder: (String) -> Unit,
+    stamp: @Composable () -> Unit,
     chips: @Composable () -> Unit,
 ) {
     val own = bubble.mine
@@ -3351,14 +3591,15 @@ private fun SuggestionBubble(
     Column(
         Modifier
             .width(width)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(chatBubbleShape(own))
             .background(fill)
+            .then(if (own) Modifier else Modifier.border(1.dp, chatIncomingEdge(dark), chatBubbleShape(false)))
             .pointerInput(bubble.key, selecting) {
                 detectTapGestures(
                     onTap = { if (selecting) onSelect() else onOpen() },
                     onLongPress = { if (!selecting) onSelect() },
                 )
-            }.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 12.dp),
+            }.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 3.dp),
     ) {
         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(28.dp).clip(CircleShape).background(badge), contentAlignment = Alignment.Center) {
@@ -3373,17 +3614,6 @@ private fun SuggestionBubble(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                timeOf(bubble.at),
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = !selecting && seq != null, role = Role.Button, onClick = onTime)
-                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                color = quiet,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            if (own) Ticks(bubble, type, me, marks, quiet, seen = if (dark) SEEN else lightMessageAccent)
         }
         if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
             Box(Modifier.padding(top = 8.dp)) { Quote(bubble, talk, me, people, own, ink, onJump) }
@@ -3418,8 +3648,8 @@ private fun SuggestionBubble(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Glyph(Glyphs.folder, onFill, 16.dp)
-                Text(
-                    name,
+                BidiLabel(
+                    bidiName(name),
                     Modifier.padding(horizontal = 8.dp).weight(1f),
                     color = onFill,
                     fontSize = 15.sp,
@@ -3549,6 +3779,7 @@ private fun SuggestionBubble(
             }
         }
         chips()
+        Box(Modifier.align(AbsoluteAlignment.Right).padding(top = 2.dp)) { stamp() }
     }
 }
 
@@ -3588,10 +3819,8 @@ private fun SuggestionState(
 private fun StickerBubble(
     bubble: Bubble,
     sticker: String,
-    type: Int,
     me: String?,
     people: Map<String, AccountBrief>,
-    marks: List<MarkItem>,
     talk: Talk,
     selecting: Boolean,
     stickers: Stickers,
@@ -3599,11 +3828,13 @@ private fun StickerBubble(
     onOpen: () -> Unit,
     onSelect: () -> Unit,
     onJump: (Long) -> Unit,
+    stamp: @Composable () -> Unit,
     chips: @Composable () -> Unit,
 ) {
+    val side = minOf(STICKER_SIDE.dp, (LocalConfiguration.current.screenWidthDp * 0.78f).dp)
     Column(
         Modifier
-            .width(STICKER_SIDE.dp)
+            .width(side)
             .pointerInput(bubble.key, selecting) {
                 detectTapGestures(
                     onTap = { if (selecting) onSelect() else onOpen() },
@@ -3614,7 +3845,7 @@ private fun StickerBubble(
         if (bubble.reply != null || bubble.replyLocal != null || bubble.replyQueued != null) {
             Quote(bubble, talk, me, people, false, ink, onJump)
         }
-        Box(Modifier.size(STICKER_SIDE.dp)) {
+        Box(Modifier.size(side)) {
             if (stickers.gone(sticker)) {
                 val line = ink.muted
                 Box(
@@ -3638,31 +3869,15 @@ private fun StickerBubble(
                     )
                 }
             } else {
-                StickerArt(stickers.file(sticker), STICKER_SIDE.dp)
-            }
-            Row(
-                Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(4.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black.copy(alpha = 0.42f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (bubble.failed) {
-                    Text(
-                        stringResource(R.string.chat_not_sent),
-                        color = Color(0xFFFF8A8A),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                } else {
-                    Text(timeOf(bubble.at), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    if (bubble.mine) Ticks(bubble, type, me, marks, Color.White.copy(alpha = 0.85f))
-                }
+                StickerArt(stickers.file(sticker), side)
             }
         }
         chips()
+        Box(
+            Modifier.align(AbsoluteAlignment.Right).padding(top = 2.dp)
+                .background(if (isDark()) Color(0xFF1E2833) else Color(0xFFF1F3F6), RoundedCornerShape(16.dp))
+                .padding(horizontal = 4.dp),
+        ) { stamp() }
     }
 }
 
@@ -3734,8 +3949,8 @@ private fun StickerPanel(
         ) {
             for ((key, name, shown) in sections) {
                 item(key = key, span = { GridItemSpan(maxLineSpan) }) {
-                    Text(
-                        name,
+                    BidiLabel(
+                        bidiName(name),
                         Modifier.padding(start = 4.dp, top = 10.dp, bottom = 4.dp),
                         color = ink.muted,
                         fontSize = 12.sp,
@@ -3847,10 +4062,11 @@ private fun Chips(
     enabled: Boolean,
     onChip: (Chip) -> Unit,
     modifier: Modifier = Modifier,
+    inFooter: Boolean = false,
 ) {
     if (list.isEmpty()) return
     FlowRow(
-        modifier.padding(top = 6.dp, bottom = 2.dp),
+        modifier.then(if (inFooter) Modifier else Modifier.padding(top = 6.dp, bottom = 2.dp)),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -4805,8 +5021,8 @@ internal fun GroupBar(
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ChatTypeMark(host.state.infos[chat]?.type, ink, 16.dp)
-                    Text(
-                        title,
+                    BidiLabel(
+                        bidiName(title),
                         color = ink.text,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
@@ -4854,7 +5070,7 @@ private fun ThreadBar(
         )
         Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(title, color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                BidiLabel(bidiName(title), color = ink.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 when {
                     typing != null -> Text(typing, color = accentText(), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     count != null -> Text(count, color = ink.muted, fontSize = 13.sp, maxLines = 1)
@@ -4980,8 +5196,8 @@ private fun MentionList(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Avatar(brief.id, name, 32.dp)
-                Text(name, Modifier.padding(start = 10.dp), color = ink.text, fontSize = 15.sp, maxLines = 1)
-                Text("@${brief.username}", Modifier.padding(start = 8.dp), color = ink.muted, fontSize = 13.sp, maxLines = 1)
+                BidiLabel(bidiName(name), Modifier.padding(start = 10.dp), color = ink.text, fontSize = 15.sp, maxLines = 1)
+                BidiLabel(bidiName("@${brief.username}"), Modifier.padding(start = 8.dp), color = ink.muted, fontSize = 13.sp, maxLines = 1)
             }
         }
     }
