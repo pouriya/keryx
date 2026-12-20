@@ -50,6 +50,15 @@ jobs:
 
       - name: Set up Android
         run: |
+          # Lint compares targetSdk with the newest platform in the SDK directory.
+          sdk="$RUNNER_TEMP/keryx-android-sdk"
+          mkdir -p "$sdk/platforms" "$sdk/build-tools" "$sdk/ndk"
+          ln -s "$ANDROID_HOME/platforms/android-35" "$sdk/platforms/android-35"
+          ln -s "$ANDROID_HOME/build-tools/35.0.0" "$sdk/build-tools/35.0.0"
+          ln -s "$ANDROID_HOME/ndk/30.0.16248370" "$sdk/ndk/30.0.16248370"
+          ln -s "$ANDROID_HOME/platform-tools" "$sdk/platform-tools"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk" "$sdk" >> "$GITHUB_ENV"
+
           rustup component add clippy rustfmt
           rustup target add aarch64-linux-android x86_64-linux-android
           cargo install --locked cargo-ndk@4.1.2
