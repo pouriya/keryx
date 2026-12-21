@@ -65,7 +65,10 @@ CREATE TABLE account (
     -- [Agents] Kept after revocation so replacing a token always changes its issue time.
     token_last_at       INTEGER,
     -- [Admin] when the account was made.
-    created_at          INTEGER NOT NULL
+    created_at          INTEGER NOT NULL,
+    -- [Usernames] the final suffix is reserved for its account or conversation type.
+    CHECK (substr(username, -6) != '_group' AND substr(username, -8) != '_channel'),
+    CHECK ((substr(username, -6) = '_agent') = (owner_id IS NOT NULL))
 ) WITHOUT ROWID, STRICT;
 
 -- [Agents] counting an owner's agents, and listing them.

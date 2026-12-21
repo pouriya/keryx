@@ -167,6 +167,36 @@ fn usernames_are_lowercase_handles_not_starting_with_a_digit() {
 }
 
 #[test]
+fn account_rows_require_the_username_suffix_of_their_account_type() {
+    let connection = database();
+    account(&connection, 1, "sara_x");
+    for username in ["sara_agent", "sara_group", "sara_channel"] {
+        assert!(
+            connection
+                .execute(
+                    "UPDATE account SET username = ?1 WHERE id = ?2",
+                    params![username, id(1)],
+                )
+                .is_err()
+        );
+    }
+    for username in ["helper_x", "helper_group", "helper_channel"] {
+        assert!(connection
+            .execute(
+                "INSERT INTO account (id, username, owner_id, created_at) VALUES (?1, ?2, ?3, 1)",
+                params![id(2), username, id(1)],
+            )
+            .is_err());
+    }
+    connection
+        .execute(
+            "INSERT INTO account (id, username, owner_id, created_at) VALUES (?1, ?2, ?3, 1)",
+            params![id(2), "helper_group_agent", id(1)],
+        )
+        .unwrap();
+}
+
+#[test]
 fn a_pair_gets_one_chat_and_their_order_is_fixed() {
     let connection = world();
     assert!(direct(&connection, 31, 1, 2).is_err());

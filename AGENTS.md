@@ -2904,9 +2904,11 @@ store their words. How `keryx-agent` itself works is in [agent/AGENTS.md](agent/
 - **keryx-agent asks its device-login challenge by account, chosen by the author:** it reads `sub` from
   its JWT, and `POST /api/v1/challenge` takes `account` in place of `username`. Asking by username already
   answers with the account id, so this reveals nothing more.
-- **An agent's username ends in `_agent`, and a person's never does, chosen by the author**, such as
-  `helper_agent`, so a name always tells whether an account is an agent. Sign-up, `keryx user add` and
-  renames refuse a person's username ending in `_agent`, and every other sign-up rule applies to agents.
+- **Username suffixes are reserved by type, chosen by the author.** An agent's username ends in
+  `_agent`, a group's in `_group`, and a channel's in `_channel`. Sign-up, `keryx user add` and
+  renames refuse all three suffixes on personal usernames. Only the final suffix determines the
+  type, so a name like `helper_group_agent` is an agent username. Every other sign-up rule applies
+  to agents.
   **Making an agent needs only `agent.create`, chosen by the author**, even with `[registration] allow =
   false`.
 - **The owner's app makes 12 words for an agent, as for people, chosen by the author.**

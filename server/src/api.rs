@@ -330,6 +330,8 @@ const PRESENCE_TEXT_BYTES: usize = 1024;
 
 /// An agent's username ends in this, and a person's never does.
 const AGENT_SUFFIX: &str = "_agent";
+const GROUP_SUFFIX: &str = "_group";
+const CHANNEL_SUFFIX: &str = "_channel";
 
 /// Every agent token's header, so a token naming another algorithm is refused.
 const JWT_HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
@@ -1002,10 +1004,24 @@ fn stored_key<const N: usize>(bytes: &[u8]) -> Result<[u8; N], Refused> {
     }
 }
 
-/// An agent's username ends in `_agent`, and a person's never does, chosen by the author, so a name
-/// always tells whether an account is an agent.
+/// A username's final suffix reserves it for its account or chat type.
 fn check_username(username: &str, min_length: Option<usize>, agent: bool) -> Result<(), Refused> {
-    let mut valid = !username.is_empty() && username.ends_with(AGENT_SUFFIX) == agent;
+    let valid_suffix = if agent {
+        username.ends_with(AGENT_SUFFIX)
+    } else {
+        [AGENT_SUFFIX, GROUP_SUFFIX, CHANNEL_SUFFIX]
+            .iter()
+            .all(|suffix| !username.ends_with(suffix))
+    };
+    if !valid_suffix {
+        let message = if agent {
+            "An agent username must end in _agent"
+        } else {
+            "A personal username cannot end in _agent, _group, or _channel"
+        };
+        return Err(refused(400, "bad_username", message));
+    }
+    let mut valid = !username.is_empty();
     for (index, character) in username.chars().enumerate() {
         let allowed = character.is_ascii_lowercase()
             || character == '_'

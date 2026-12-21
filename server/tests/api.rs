@@ -271,6 +271,45 @@ fn usernames_and_passwords_follow_the_rules() {
 }
 
 #[test]
+fn personal_username_suffixes_are_rejected_on_signup_provisioning_and_rename() {
+    let server = open_server();
+    let sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let names = format!("/api/v1/accounts/{}/names", sara.id);
+    for username in [
+        "sara_agent",
+        "sara_group",
+        "sara_channel",
+        "sara_group_channel",
+    ] {
+        for (method, route, token) in [
+            ("POST", "/api/v1/register", None),
+            ("POST", "/api/v1/accounts", Some(OPERATOR_TOKEN)),
+            ("PUT", names.as_str(), Some(sara.token.as_str())),
+            ("PUT", names.as_str(), Some(OPERATOR_TOKEN)),
+        ] {
+            let reply = server.call(
+                method,
+                route,
+                token,
+                Some(&json!({"username": username, "password": PASSWORD})),
+            );
+            assert_eq!(
+                reply.1["message"],
+                "A personal username cannot end in _agent, _group, or _channel"
+            );
+            refused(reply, 400, "bad_username");
+        }
+    }
+    let rename = json!({"username": "sara_agent_private", "password": PASSWORD});
+    assert_eq!(
+        server
+            .call("PUT", &names, Some(&sara.token), Some(&rename))
+            .0,
+        200
+    );
+}
+
+#[test]
 fn the_two_login_routes_differ_and_sessions_can_be_seen_and_ended() {
     let server = open_server();
     let sara = sign_up(&server, "sara_x", SARA_WORDS);
