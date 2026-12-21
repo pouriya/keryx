@@ -1275,9 +1275,10 @@ fn groups_are_made_and_run_from_scripts() {
     let mut world = World::start_with(
         scripted(some(&[
             r#"
-made = keryx.create("group", "Team", person_list=["owner"], bio="Our team")
+made = keryx.create("group", "team_group", name="Team", bio="Our team")
 show(made)
 g = made[0]["chat"]
+keryx.add(g, ["owner"])
 show(keryx.send(g, "hello team"))
 show(keryx.member_list(g))
 show(keryx.role(g, "owner", "moderator"))

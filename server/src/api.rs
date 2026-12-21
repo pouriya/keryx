@@ -33,8 +33,9 @@ use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use hmac::{Hmac, KeyInit, Mac};
 use keryx_core::mls::{
-    verify_account_key, verify_device_login, verify_device_stamp, verify_invite, verify_invite_key,
-    verify_logout, verify_password_reset, verify_revocation,
+    verify_account_key, verify_chat_profile, verify_device_login, verify_device_stamp,
+    verify_group_start, verify_invite, verify_invite_key, verify_logout, verify_password_reset,
+    verify_revocation,
 };
 use keryx_core::protocol::{
     AccountInfo, AccountKeysBody, AccountListReply, AccountReply, AgentCapabilities, AgentClaims,
@@ -42,17 +43,18 @@ use keryx_core::protocol::{
     ChallengeBody, ChallengeReply, ChatAction, ChatDeviceListReply, ChatEvent, ChatFolders,
     ChatOptions, ChatProfileBody, ChatProfileItem, ChatReply, ChatRole, ChatType, ClaimBody,
     ClientFrame, ContentKind, CountReply, CreateAccountBody, CreateAgentBody, CreateChatBody,
-    CreateFileBody, CreatePackBody, CreatedAccountReply, CreatedAgentReply, DeviceListReply,
-    DeviceProof, DeviceReply, DevicesReply, DraftBody, DraftRequest, EmptyReply, FeaturesReply,
-    FileReply, FileStatusReply, FindableBody, FindableItem, FolderReply, GENERAL_TOPIC,
-    GroupInfoReply, InvitationItem, InviteAnswerBody, InviteBody, KeyPackageListReply,
-    KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply, MemberItem, MemberListReply,
-    NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem, PresenceListReply, ProfileReply,
-    PutProfileBody, ReducedDeviceItem, ReducedDeviceListReply, RegisterBody, RegisterDeviceBody,
-    RequestBody, RequestItem, RequestListReply, RequestState, ResetBody, RoleBody,
-    ScriptClaimAction, SelfChatReply, ServerFrame, SessionListReply, SetupBody, SetupReply,
-    SignedBody, StickerItem, StickerListReply, StickerReply, TimesReply, TopicItem,
-    TopicOptionsBody, TopicReply, TopicsBody, UpdateAgentBody, VersionReply, WrapListReply,
+    CreateFileBody, CreateGroupBody, CreatePackBody, CreatedAccountReply, CreatedAgentReply,
+    DeviceListReply, DeviceProof, DeviceReply, DevicesReply, DraftBody, DraftRequest, EmptyReply,
+    FeaturesReply, FileReply, FileStatusReply, FindableBody, FindableItem, FolderReply,
+    GENERAL_TOPIC, GroupInfoReply, InvitationItem, InviteAnswerBody, InviteBody,
+    KeyPackageListReply, KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply, MemberItem,
+    MemberListReply, NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem,
+    PresenceListReply, ProfileReply, PutProfileBody, ReducedDeviceItem, ReducedDeviceListReply,
+    RegisterBody, RegisterDeviceBody, RequestBody, RequestItem, RequestListReply, RequestState,
+    ResetBody, RoleBody, ScriptClaimAction, SelfChatReply, ServerFrame, SessionListReply,
+    SetupBody, SetupReply, SignedBody, StickerItem, StickerListReply, StickerReply, TimesReply,
+    TopicItem, TopicOptionsBody, TopicReply, TopicsBody, UpdateAgentBody, VersionReply,
+    WrapListReply,
 };
 use keryx_core::ulid::Ulid;
 use serde::de::DeserializeOwned;
@@ -75,11 +77,11 @@ use crate::moq;
 use crate::storage::sqlite::Sqlite;
 use crate::storage::{
     self, AgentChange, AgentCreated, Answered, Asked, BuiltInRole, ChatAccess, ChatProfileSaved,
-    KvChanged, Left, NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions,
-    NewChatProfile, NewDevice, NewFile, NewGroup, NewInvitation, NewNames, NewPhoto, NewProfile,
-    NewSession, NewSticker, NewTopicOptions, NewTopicProfile, ProfileSaved, Registered, Removed,
-    RoleSet, Session, Storage, StoredFile, SyncFrom, TimesShown, TopicAccess, TopicSaved,
-    TopicsPut,
+    GroupCreated, KvChanged, Left, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
+    NewChatOptions, NewChatProfile, NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation,
+    NewNames, NewPhoto, NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile,
+    ProfileSaved, Registered, Removed, RoleSet, Session, Storage, StoredFile, SyncFrom, TimesShown,
+    TopicAccess, TopicSaved, TopicsPut,
 };
 
 pub const DIRECT_CREATE: &str = "direct.create";
@@ -2421,8 +2423,7 @@ fn check_findable(name: Option<String>, bio: Option<String>) -> Result<FindableI
     Ok(FindableItem { name, bio })
 }
 
-/// A direct chat with the pair, made if it is new, or a new group or channel with this account its
-/// owner, alone in it until it adds people. If two people start a direct chat at once they get the
+/// A direct chat with the pair, made if it is new. If two people start it at once they get the
 /// same id, and the first to upload epoch 0's group info wins, while the other waits for its
 /// Welcome.
 pub async fn run_create_chat(
@@ -2435,50 +2436,11 @@ pub async fn run_create_chat(
     if let Some(chat_type) = input.chat_type
         && matches!(chat_type, ChatType::Group | ChatType::Channel)
     {
-        let permission = if chat_type == ChatType::Group {
-            GROUP_CREATE
-        } else {
-            CHANNEL_CREATE
-        };
-        check(app, caller, Need::Server(permission)).await?;
-        if input.account.is_some() {
-            return Err(refused(
-                400,
-                "bad_body",
-                "A group or channel starts with its owner alone",
-            ));
-        }
-        let mut findable = None;
-        if let Some(item) = input.findable {
-            findable = Some(check_findable(Some(item.name), item.bio)?);
-        }
-        let topics_on = match input.topics {
-            Some(on) => on,
-            None => app.settings.chat.topics,
-        };
-        let chat = new_id()?;
-        let (event, line) = app
-            .storage
-            .create_group(NewGroup {
-                id: chat,
-                chat_type,
-                owner: session.account,
-                device: session.device()?,
-                topics_on,
-                findable,
-                now: Ulid::now(),
-            })
-            .await?;
-        app.hub.deliver(
-            &[session.account],
-            session.device,
-            &ServerFrame::ChatEvent(Box::new(event)),
-        );
-        push_lines(app, &[session.account], line.into_iter().collect());
-        return Ok(ChatReply {
-            chat,
-            created: true,
-        });
+        return Err(refused(
+            400,
+            "bad_body",
+            "Create a group or channel on the chat connection",
+        ));
     }
     check(app, caller, Need::Server(DIRECT_CREATE)).await?;
     if input.topics.is_some() || input.findable.is_some() {
@@ -2546,6 +2508,167 @@ pub async fn run_create_chat(
         }
     }
     Ok(ChatReply { chat, created })
+}
+
+/// Publishes a fully initialized group or channel in one write.
+async fn run_create_group(
+    app: &App,
+    caller: &Caller,
+    input: CreateGroupBody,
+) -> Result<(), Refused> {
+    check(app, caller, Need::Device).await?;
+    let session = caller.session()?;
+    let device = session.device()?;
+    let Some(base) = input.chat_type.username_base(&input.username) else {
+        return Err(refused(
+            400,
+            "bad_username",
+            "Enter a valid username with the suffix for this chat",
+        ));
+    };
+    if input.chat == Ulid::ZERO || input.profile.photo.is_some() {
+        return Err(refused(
+            400,
+            "bad_body",
+            "A new chat needs its own ID and starts without a photo",
+        ));
+    }
+    let hash = sha256(
+        &serde_json::to_vec(&input)
+            .map_err(|_| refused(400, "bad_body", "The chat creation could not be read"))?,
+    );
+    let conflict = || {
+        refused(
+            409,
+            "creation_conflict",
+            "This creation ID was used for a different request",
+        )
+    };
+    match app
+        .storage
+        .group_receipt(input.chat, session.account, device, hash)
+        .await?
+    {
+        Some(true) => return Ok(()),
+        Some(false) => return Err(conflict()),
+        None => {}
+    }
+    let permission = if input.chat_type == ChatType::Group {
+        GROUP_CREATE
+    } else {
+        CHANNEL_CREATE
+    };
+    check(app, caller, Need::Server(permission)).await?;
+    let findable = input
+        .findable
+        .map(|item| check_findable(Some(item.name), item.bio))
+        .transpose()?;
+    let options = input
+        .options
+        .as_ref()
+        .map(|options| new_chat_options(input.chat_type, options))
+        .transpose()?;
+    let [wrap] = input.wrap_list.as_slice() else {
+        return Err(refused(
+            400,
+            "bad_body",
+            "A new chat needs one wrapped key for its owner",
+        ));
+    };
+    if wrap.account != session.account || wrap.wrapped.0.is_empty() || input.chat_key.0.is_empty() {
+        return Err(refused(
+            400,
+            "bad_body",
+            "A new chat needs a wrapped key for its owner and a profile key",
+        ));
+    }
+    let Some(key) = app.storage.device_key(device).await? else {
+        return Err(refused(403, "no_device", "This session has no device"));
+    };
+    if key.ended || key.account != session.account {
+        return Err(refused(403, "device_ended", "That device has ended"));
+    }
+    let public = stored_key(&key.public_key)?;
+    let signature = fixed(&input.profile.signature, "signature")?;
+    if verify_chat_profile(
+        &public,
+        &input.chat,
+        None,
+        &input.profile.sealed.0,
+        &signature,
+    )
+    .is_err()
+    {
+        return Err(refused(
+            403,
+            "bad_signature",
+            "The initial profile is not signed by this device",
+        ));
+    }
+    let chat = input.chat;
+    let account = session.account;
+    let group_info = input.group_info.0;
+    let group_info_check = group_info.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        verify_group_start(chat, &group_info_check, account, device, public)
+    })
+    .await;
+    let Ok(Ok(public_group)) = checked else {
+        return Err(refused(
+            400,
+            "bad_body",
+            "The initial encrypted group does not match this chat and device",
+        ));
+    };
+    let now = app.storage.saved_now();
+    let mut profile = new_chat_profile(app, &session, chat, input.profile)?;
+    profile.now = now;
+    match app
+        .storage
+        .create_group(NewGroup {
+            id: chat,
+            chat_type: input.chat_type,
+            username_base: base.to_string(),
+            owner: account,
+            device,
+            topics_on: input.topics.unwrap_or(app.settings.chat.topics),
+            findable,
+            request_hash: hash,
+            group_info,
+            public_group,
+            start: NewGroupStart {
+                profile,
+                key: input.chat_key.0,
+                options,
+            },
+            wrap: wrap.wrapped.0.clone(),
+            now,
+        })
+        .await?
+    {
+        GroupCreated::Saved {
+            event,
+            line,
+            profile,
+        } => {
+            let members = [account];
+            app.hub
+                .deliver(&members, Some(device), &ServerFrame::ChatEvent(event));
+            chat_profile_kept(app, chat, &members, Some(device), *profile, Vec::new()).await;
+            push_lines(
+                app,
+                &members,
+                line.into_iter().map(|message| *message).collect(),
+            );
+            Ok(())
+        }
+        GroupCreated::Replay => Ok(()),
+        GroupCreated::IdConflict => Err(conflict()),
+        GroupCreated::UsernameTaken => {
+            Err(refused(409, "username_taken", "That username is taken"))
+        }
+        GroupCreated::DeviceEnded => Err(refused(403, "device_ended", "That device has ended")),
+    }
 }
 
 /// How long an invitation or a join request lasts, from `[limits] invitation_lifetime`.
@@ -4890,7 +5013,18 @@ pub async fn run_frame(
     frame: ClientFrame,
 ) -> Option<ServerFrame> {
     let caller = Caller::Session(session);
+    if let ClientFrame::CreateGroup { reference, group } = frame {
+        let result = operation!("CreateGroup", "create_group", async {
+            if *app.stopping.borrow() {
+                return Err(refused(503, "shutting_down", "The server is shutting down"));
+            }
+            run_create_group(app, &caller, *group).await?;
+            Ok(ServerFrame::Done { reference })
+        });
+        return Some(answer_of(reference, result));
+    }
     let (chat, reference) = match &frame {
+        ClientFrame::CreateGroup { .. } => unreachable!(),
         ClientFrame::ScriptClaim {
             reference,
             chat,

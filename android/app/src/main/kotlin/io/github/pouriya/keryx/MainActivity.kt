@@ -928,13 +928,14 @@ class MainActivity : ComponentActivity() {
             CreateSheet(
                 type = type,
                 topicsDefault = false,
-                me = me.value,
-                people = people,
-                known = known,
-                found = found,
-                onSearch = ::searchPeople,
-                onClose = { creatingType.value = null },
-            ) { made, picked -> create(made, picked) }
+                creating = groups.creating != null,
+                failure = groups.creationFailure,
+                onClose = {
+                    creatingType.value = null
+                    groups.creationFailure = null
+                },
+                onCreate = ::create,
+            )
         }
         groupOpen.value?.let { (chat, start) ->
             GroupPage(
@@ -958,39 +959,31 @@ class MainActivity : ComponentActivity() {
                 chat.chat,
                 chat.type,
                 groups.name(chat.chat) ?: chat.name,
+                chat.username,
                 chat.bio,
             ) { foundOpen.value = null }
         }
     }
 
     /**
-     * Makes a group or channel: the photo encoded first, then core does the rest. The list shows the
-     * new chat on top with nothing opened, chosen by the author.
+     * Makes a group or channel. The list shows the new chat on top with nothing opened.
      */
-    private fun create(
-        made: NewChat,
-        picked: List<String>,
-    ) {
-        creatingType.value = null
-        groups.creating = made.name.trim()
-        val photo =
-            made.photo?.let { square ->
-                val (jpeg, thumbnail) = encode(square)
-                jpeg?.let { PhotoInput(it, thumbnail) }
-            }
-        engine.send(
-            Command.CreateChat(
-                chat_type = made.type,
-                name = made.name.trim(),
-                bio = made.bio.trim().ifEmpty { null },
-                link_list = usable(made.links),
-                account_list = picked,
-                topics = made.topics,
-                findable = made.findable,
-                options = made.switches.options(made.type),
-                photo = photo,
-            ),
-        )
+    private fun create(made: NewChat) {
+        groups.creationFailure = null
+        groups.creating =
+            engine.submit(
+                Command.CreateChat(
+                    chat_type = made.type,
+                    username = made.username,
+                    name = made.name.trim().ifEmpty { null },
+                    bio = made.bio.trim().ifEmpty { null },
+                    link_list = usable(made.links),
+                    rules = made.rules.trim().ifEmpty { null },
+                    topics = made.topics,
+                    findable = made.findable,
+                    options = made.switches.options(made.type),
+                ),
+            )
     }
 
     /** The accounts a text names as `@username` among the chat's members, kept inside the encryption. */
@@ -2016,6 +2009,11 @@ class MainActivity : ComponentActivity() {
         }
         when (event) {
             is Event.Outbox -> {
+                val creating = groups.creating == event.id
+                if (creating && (event.status.state == "unsaved" || event.failureCode() != null)) {
+                    groups.creating = null
+                    groups.creationFailure = event
+                }
                 if (event.status.state == "needs_password" && queuePassword.value == null) {
                     queuePassword.value = engine to event.id
                 }
@@ -2025,7 +2023,9 @@ class MainActivity : ComponentActivity() {
                     val code = event.failureCode() ?: "storage_io"
                     val message = statusLine(event)
                     talk.refused(code)
-                    if (place.value == Place.Chats && profileOf.value == null && !agentsOpen.value) {
+                    if (place.value == Place.Chats && profileOf.value == null && !agentsOpen.value &&
+                        (!creating || creatingType.value == null)
+                    ) {
                         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
                     }
                 }
@@ -2299,8 +2299,9 @@ class MainActivity : ComponentActivity() {
             }
             is Event.Started -> {
                 // A group or channel made here shows on top of the list with nothing opened, chosen by the author.
-                if (groups.creating != null) {
+                if (groups.creating == event.chat) {
                     groups.creating = null
+                    creatingType.value = null
                     groups.fresh = event.chat
                 } else if (place.value == Place.Chats) {
                     openChat(event.chat)

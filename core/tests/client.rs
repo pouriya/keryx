@@ -14,9 +14,9 @@ use keryx_core::file::{self, FileInfo};
 use keryx_core::mls::{AccountKey, Device, sign_revocation, stamp_account_key};
 use keryx_core::protocol::{
     AccountKeysBody, Bytes, CallBody, CallEvent, CallEventKind, CaptchaAnswer, ChatEvent, ChatItem,
-    ChatOptions, ChatProfileItem, ChatProfilePlain, ChatType, ClientFrame, ContentKind, DraftItem,
-    Kind, KvItem, MarkItem, MessageFrame, SendFrame, ServerFrame, SyncPosition, TopicItem,
-    TopicOptionsBody, TopicProfileItem, TopicsBody, WrapEntry,
+    ChatOptions, ChatProfileItem, ChatProfilePlain, ChatType, ClientFrame, ContentKind,
+    CreateGroupBody, DraftItem, Kind, KvItem, MarkItem, MessageFrame, SendFrame, ServerFrame,
+    SyncPosition, TopicItem, TopicOptionsBody, TopicProfileItem, TopicsBody, WrapEntry,
 };
 use keryx_core::queue::{InboxPriority, InboxRecord, OutboxRecord};
 use keryx_core::seed::derive;
@@ -1549,6 +1549,7 @@ struct World {
     issued: Vec<(Ulid, Ulid)>,
     packages: Vec<(Ulid, Vec<u8>)>,
     chats: Vec<HubChat>,
+    group_attempts: Vec<CreateGroupBody>,
     welcomes: Vec<(Ulid, Ulid, Ulid, Vec<u8>)>,
     max_devices: Option<usize>,
     /// Every Welcome is stored as garbage.
@@ -1595,6 +1596,7 @@ fn parse(text: &str) -> Ulid {
 
 fn kind_of(frame: &ClientFrame) -> &'static str {
     match frame {
+        ClientFrame::CreateGroup { .. } => "create_group",
         ClientFrame::Send(send) if send.kind == Kind::Commit => "commit",
         ClientFrame::Send(_) => "send",
         ClientFrame::WelcomeReceived { .. } => "welcome_received",
@@ -1641,7 +1643,8 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
 fn reference_of(frame: &ClientFrame) -> Ulid {
     match frame {
         ClientFrame::Send(send) => send.reference,
-        ClientFrame::Seen { reference, .. }
+        ClientFrame::CreateGroup { reference, .. }
+        | ClientFrame::Seen { reference, .. }
         | ClientFrame::Received { reference, .. }
         | ClientFrame::Sync { reference, .. }
         | ClientFrame::MessageRange { reference, .. }
@@ -2080,6 +2083,7 @@ impl World {
             issued: Vec::new(),
             packages: Vec::new(),
             chats: Vec::new(),
+            group_attempts: Vec::new(),
             welcomes: Vec::new(),
             max_devices: None,
             garble_welcomes: false,
@@ -3432,6 +3436,10 @@ impl World {
         let me = self.phones[p].account.unwrap();
         let device = self.phones[p].device.unwrap();
         match frame {
+            ClientFrame::CreateGroup { reference, group } => {
+                self.group_attempts.push(*group);
+                Some(ServerFrame::Done { reference })
+            }
             ClientFrame::Send(send) => Some(self.send(me, device, *send)),
             ClientFrame::Seen {
                 reference,
@@ -3933,6 +3941,7 @@ impl World {
                 }
             }
             chat_list.push(ChatItem {
+                username: None,
                 chat: chat.id,
                 chat_type: chat.chat_type,
                 role: None,
@@ -5332,6 +5341,75 @@ fn the_outbox_waits_for_intent_and_attempt_storage_and_recovers_a_lost_send() {
     );
     assert_eq!(world.sent_frames(omid, "send"), 0);
     assert_eq!(world.texts(mina, chat), [text]);
+}
+
+#[test]
+fn group_creation_saves_the_initial_state_before_sending_and_retries_the_same_frame_after_restart()
+{
+    let (mut world, omid, _, _) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let job = id();
+    let command = Command::CreateChat {
+        chat_type: ChatType::Group,
+        username: "release_group".to_string(),
+        name: None,
+        bio: None,
+        link_list: Vec::new(),
+        rules: Some("Discuss the release here.".to_string()),
+        topics: Some(true),
+        findable: true,
+        options: ChatOptions::default(),
+    };
+    world.phones[omid].stall_event_store = true;
+    world.submit(omid, job, command.clone(), Vec::new());
+    let (request, insert) = world.take_event_commit(omid);
+    assert_eq!(insert.outbox_insert.as_ref().unwrap().id, job);
+    assert_eq!(world.sent_frames(omid, "create_group"), 0);
+    let result = world.phones[omid].commit_events(insert);
+    world.input(omid, storage_reply(request, result));
+    let (request, attempt) = world.take_event_commit(omid);
+    assert_eq!(attempt.outbox_update[0].id, job);
+    assert!(attempt.snapshot.is_some());
+    assert_eq!(world.sent_frames(omid, "create_group"), 0);
+    world.phones[omid]
+        .frame_faults
+        .push(("create_group", Fault::Lose));
+    let result = world.phones[omid].commit_events(attempt);
+    world.input(omid, storage_reply(request, result));
+    world.phones[omid].stall_event_store = false;
+    world.settle();
+    assert_eq!(world.group_attempts.len(), 1);
+    let first = world.group_attempts[0].clone();
+    assert_eq!(first.chat, job);
+    assert_eq!(first.findable.as_ref().unwrap().name, "release");
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Attempting)
+    );
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    assert_eq!(world.group_attempts, [first.clone(), first]);
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert!(
+        world.phones[omid]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Started { chat, .. } if *chat == job))
+    );
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.submit(omid, job, command, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(omid, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert_eq!(world.group_attempts.len(), 2);
 }
 
 #[test]

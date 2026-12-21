@@ -517,7 +517,7 @@ use the same red Busy presence.
 - **Writes wait for the server, or queue, chosen by the author.** Keryx writes take `timeout="10s"`
   and `enqueue=True`. The result depends on the operation. For example, `keryx.send` returns a `seq`
   when stored and `{"queued": id}` when pending. The later `sent` event can report either acceptance
-  or refusal. `keryx.direct`, `keryx.create` and `keryx.seen` have no durable queue. With
+  or refusal. `keryx.create` uses its durable action ID as the new chat ID. With
   `enqueue=False`, a timeout reports that the response did not arrive in time. Check state before
   retrying a timed-out write.
 - **`seen` is sent when events are shown to the loop, chosen by the author**, up to their seq, since
@@ -621,8 +621,8 @@ keryx.decline_suggestion(chat, seq)
 
 # keryx: groups and channels
 keryx.direct(person) -> {chat}
-keryx.create(type, name, person_list=[], bio=None, link_list=[], rules=None, topics=False,
-             findable=False, options={}, photo=None, note=None) -> {chat}
+keryx.create(type, username, name=None, bio=None, link_list=[], rules=None, topics=False,
+             findable=False, options={}) -> {chat}
 keryx.add(chat, person_list, note=None)
 keryx.remove(chat, person_list)
 keryx.role(chat, person, role)                           owner | moderator | member
@@ -692,7 +692,9 @@ CONNECTED    ME {id, username, display_name}    OWNER {id, username, display_nam
 `not_group`. The model can check the chat type in `keryx.chat(chat)` before calling.
 
 **`keryx.create` waits for the new group or channel to appear in the agent's chat view, chosen by the
-author.** The next command can use it immediately. Topic edits use the acknowledged topics switch.
+author.** Supply the full username, such as `team_group`, and the base is the default display name.
+The next command can use it immediately. Adding people and setting a photo are separate commands.
+Topic edits use the acknowledged topics switch.
 
 ## `agent.toml`, approved by the author
 

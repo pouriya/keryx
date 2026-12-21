@@ -417,7 +417,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     write("keryx.decline_suggestion(chat, seq)", "{seq}"),
     write("keryx.direct(person)", "{chat}"),
     write(
-        "keryx.create(type, name, person_list=[], bio=None, link_list=[], rules=None, topics=False, findable=False, options={}, photo=None, note=None)",
+        "keryx.create(type, username, name=None, bio=None, link_list=[], rules=None, topics=False, findable=False, options={})",
         "{chat}",
     ),
     write("keryx.add(chat, person_list, note=None)", "{seq}"),
@@ -3584,25 +3584,23 @@ fn create(context: &Context, args: &Args) -> Result<Value, Fail> {
         _ => return Err(bad("options is a dict")),
     };
     let options = options_with(ChatOptions::default(), &Args { map: options_given })?;
-    let photo = match args.opt_string("photo")? {
-        Some(path) => Some(photo(context, &path)?),
-        None => None,
-    };
-    let name = args.string("name")?;
-    let bio = args.opt_string("bio")?;
-    let link_list = args.links("link_list")?;
+    let username = args.string("username")?;
+    if chat_type.username_base(&username).is_none() {
+        return Err(bad(
+            "username must have a valid base and the suffix for this chat type",
+        ));
+    }
     let account = context.view().account;
     let command = Command::CreateChat {
         chat_type,
-        name: name.clone(),
-        bio: bio.clone(),
-        link_list: link_list.clone(),
-        account_list: context.people(&args.list("person_list")?)?,
+        username,
+        name: args.opt_string("name")?,
+        bio: args.opt_string("bio")?,
+        link_list: args.links("link_list")?,
+        rules: args.opt_string("rules")?,
         topics: Some(args.bool("topics")?),
         findable: args.bool("findable")?,
         options,
-        photo,
-        note: args.opt_string("note")?,
     };
     let answer = context.write("keryx.create", args, None, command, Vec::new())?;
     let mut chat = None;
@@ -3642,16 +3640,6 @@ fn create(context: &Context, args: &Args) -> Result<Value, Fail> {
             "timeout",
             "the new chat did not show on the chat list in time",
         ));
-    }
-    if let Some(rules) = args.opt_string("rules")? {
-        let command = Command::ChatProfile {
-            chat,
-            name,
-            bio,
-            link_list,
-            rules: Some(rules),
-        };
-        context.write("keryx.chat_profile", args, Some(chat), command, Vec::new())?;
     }
     Ok(json!({"chat": chat.to_string()}))
 }

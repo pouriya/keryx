@@ -140,6 +140,12 @@ registration transaction. A refused registration leaves its issued ID available 
 expires. Successful registration consumes that ID and saves the device, session binding,
 and self-chat notice together.
 
+**Atomic group and channel creation, chosen by the author.** An authenticated WebSocket frame
+carries the device-generated chat ID and the already prepared epoch 0 state. SQLite checks the
+shared username base and saves the chat, owner, General, group info, wraps, initial encrypted
+profile, options, history, and creation receipt in one transaction. The receipt belongs to the
+creating account and device and survives chat removal.
+
 The trait in `storage.rs` is what the rest of the server sees, so that a Postgres
 implementation can be added later beside `storage/sqlite.rs`.
 

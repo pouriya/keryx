@@ -427,8 +427,10 @@
     <string name="group_new_menu">New group or channel</string>
     <string name="group_new">New group</string>
     <string name="channel_new">New channel</string>
-    <string name="group_next">Next</string>
     <string name="group_create">Create</string>
+    <string name="group_username">Username</string>
+    <string name="group_username_help">Use up to 24 lowercase letters, numbers, or underscores. Start with a letter or underscore.</string>
+    <string name="group_optional_display_name">Display name (optional)</string>
     <string name="group_name">Group name</string>
     <string name="channel_name">Channel name</string>
     <string name="group_bio">Bio (optional)</string>
@@ -454,7 +456,6 @@
     <string name="group_hours">%1$d h</string>
     <string name="group_add_people">Add people</string>
     <string name="group_add">Add</string>
-    <string name="group_just_you">Just you for now</string>
     <string name="group_your_chats">Your chats</string>
     <string name="group_on_server">On this server</string>
     <string name="group_requests">Requests</string>

@@ -373,8 +373,10 @@
     <string name="group_new_menu">گروه یا کانال جدید</string>
     <string name="group_new">گروه جدید</string>
     <string name="channel_new">کانال جدید</string>
-    <string name="group_next">بعدی</string>
     <string name="group_create">ساختن</string>
+    <string name="group_username">نام کاربری</string>
+    <string name="group_username_help">تا ۲۴ حرف کوچک انگلیسی، عدد یا زیرخط وارد کنید. با حرف یا زیرخط شروع کنید.</string>
+    <string name="group_optional_display_name">نام نمایشی (اختیاری)</string>
     <string name="group_name">نام گروه</string>
     <string name="channel_name">نام کانال</string>
     <string name="group_bio">معرفی (اختیاری)</string>
@@ -400,7 +402,6 @@
     <string name="group_hours">%1$d ساعت</string>
     <string name="group_add_people">افزودن افراد</string>
     <string name="group_add">افزودن</string>
-    <string name="group_just_you">فعلاً فقط شما</string>
     <string name="group_your_chats">گفتگوهای شما</string>
     <string name="group_on_server">در این سرور</string>
     <string name="group_requests">درخواست‌ها</string>

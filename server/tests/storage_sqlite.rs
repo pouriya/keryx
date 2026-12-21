@@ -227,7 +227,7 @@ fn a_pair_gets_one_chat_and_their_order_is_fixed() {
     );
     connection
         .execute(
-            "INSERT INTO conversation (id, type, created_at) VALUES (?1, 2, 1)",
+            "INSERT INTO conversation (id, type, username_base, created_at) VALUES (?1, 2, 'group1', 1)",
             params![id(33)],
         )
         .unwrap();
@@ -756,7 +756,8 @@ async fn times_come_in_pages_seen_then_received_then_neither_and_hidden_times_do
     let topic = id(90);
     connection
         .execute(
-            "INSERT INTO conversation (id, type, topics_on, created_at) VALUES (?1, 2, 1, 1)",
+            "INSERT INTO conversation (id, type, username_base, topics_on, created_at)
+             VALUES (?1, 2, 'group1', 1, 1)",
             params![id(40)],
         )
         .unwrap();

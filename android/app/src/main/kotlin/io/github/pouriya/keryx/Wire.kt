@@ -650,15 +650,14 @@ sealed interface Command {
     @SerialName("create_chat")
     data class CreateChat(
         val chat_type: Int,
-        val name: String,
+        val username: String,
+        val name: String? = null,
         val bio: String? = null,
         val link_list: List<ProfileLink> = emptyList(),
-        val account_list: List<String> = emptyList(),
+        val rules: String? = null,
         val topics: Boolean? = null,
         val findable: Boolean = false,
         val options: ChatOptions = ChatOptions(),
-        val photo: PhotoInput? = null,
-        val note: String? = null,
     ) : Command
 
     /** A group's or channel's new photo. */
@@ -945,6 +944,7 @@ data class FoundChat(
     val name: String,
     val bio: String? = null,
     val member_count: Long,
+    val username: String? = null,
 )
 
 @Serializable
@@ -1645,6 +1645,7 @@ data class CallRow(
 data class ChatItem(
     val chat: String,
     val type: Int,
+    val username: String? = null,
     val last_seq: Long? = null,
     val last_kind: Int? = null,
     val last_at: Long? = null,

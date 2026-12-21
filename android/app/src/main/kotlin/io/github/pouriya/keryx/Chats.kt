@@ -2956,7 +2956,7 @@ private fun SearchBody(
     val empty =
         when (part) {
             SearchPart.All -> nothing
-            SearchPart.Accounts -> chats.isEmpty() && strangers.isEmpty() && !asking
+            SearchPart.Accounts -> chats.isEmpty() && strangers.isEmpty() && foundChats.isEmpty() && !asking
             SearchPart.Messages -> hits.isEmpty() && !scanning
         }
     if (empty) {
@@ -3024,7 +3024,9 @@ private fun SearchBody(
                 PersonRow(account, ink, if (all) newTag else null) { onPerson(account) }
             }
             items(if (all) foundChats.take(ALL_SHOWS) else foundChats, key = { "found-${it.chat}" }) { found ->
-                WaitingRow(found.chat, found.name, memberCountText(found.type, found.member_count), null, null, ink) { onFound(found) }
+                val count = memberCountText(found.type, found.member_count)
+                val detail = found.username?.let { "@$it · $count" } ?: count
+                WaitingRow(found.chat, found.name, detail, null, null, ink) { onFound(found) }
             }
             if (!all && asking && strangers.isEmpty()) {
                 item(key = "asking") {

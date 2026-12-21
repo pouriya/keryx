@@ -7,7 +7,7 @@
 //! `suggest move|copy <folder> [text]`, `pump <ms>` and `quit`.
 //!
 //! Groups and channels, on the chat in use, which `group`, `channel` and `use` set:
-//! `group <name> [username ...] [-- note]`, `channel <name> [username ...] [-- note]`, `use <chat id>`,
+//! `group <username> [display name]`, `channel <username> [display name]`, `use <chat id>`,
 //! `add <username ...> [-- note]`, `remove <username ...>`, `role <username> owner|moderator|member`, `leave`,
 //! `removechat`, `findchat <text>`, `ask <chat id> [note]`, `cancelask <chat id>`, `requests`,
 //! `letin <username>`, `decline <username>`, `invite yes|no`, `topics on|off`, `topic <name>`,
@@ -491,7 +491,9 @@ impl App {
                 }),
                 Output::Event { event } => {
                     let event = *event;
-                    if let Event::Chats { chat_list } = &event {
+                    if let Event::Chats { chat_list } = &event
+                        && self.chat.is_none()
+                    {
                         for item in chat_list {
                             if item.chat_type == ChatType::Direct {
                                 self.chat = Some(item.chat);
@@ -1153,29 +1155,23 @@ fn main() {
             }
             // A group or channel with this name and these people, which becomes the chat in use.
             "group" | "channel" => {
-                let (rest, note) = with_note(rest);
-                let mut words = rest.split_whitespace();
-                let name = words
-                    .next()
-                    .expect("group <name> [username ...]")
-                    .to_string();
-                let usernames = words.collect::<Vec<_>>().join(" ");
-                let account_list = app.accounts(&usernames);
+                let (username, name) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.events
+                    .retain(|event| !matches!(event, Event::Started { .. }));
                 app.command(Command::CreateChat {
                     chat_type: if verb == "group" {
                         ChatType::Group
                     } else {
                         ChatType::Channel
                     },
-                    name,
+                    username: username.to_string(),
+                    name: (!name.trim().is_empty()).then(|| name.trim().to_string()),
                     bio: None,
                     link_list: Vec::new(),
-                    account_list,
+                    rules: None,
                     topics: None,
                     findable: false,
                     options: ChatOptions::default(),
-                    photo: None,
-                    note,
                 });
                 let Event::Started { chat, .. } =
                     app.wait(|event| matches!(event, Event::Started { .. }))

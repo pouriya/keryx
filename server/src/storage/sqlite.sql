@@ -348,6 +348,16 @@ CREATE TABLE conversation (
     -- [Topics] whether a group's or channel's messages show in named topics. Off shows one list,
     -- and every message keeps its topic.
     topics_on         INTEGER NOT NULL DEFAULT 0 CHECK (topics_on IN (0, 1)),
+    -- [Chat usernames] the base shared by a group and channel, without the type suffix.
+    username_base     TEXT CHECK (
+                          length(username_base) BETWEEN 1 AND 24
+                          AND username_base NOT GLOB '*[^a-z0-9_]*'
+                          AND username_base NOT GLOB '[0-9]*'
+                      ),
+    -- [Chat usernames, Directory] the typed username shown to members and in findable results.
+    username          TEXT GENERATED ALWAYS AS (
+                          username_base || CASE type WHEN 2 THEN '_group' WHEN 3 THEN '_channel' END
+                      ) VIRTUAL,
     -- [Findable chats] a group or channel the directory lists, whose name and bio the server reads.
     findable          INTEGER NOT NULL DEFAULT 0 CHECK (findable IN (0, 1)),
     -- [Findable chats] its readable name, set only while findable.
@@ -374,6 +384,7 @@ CREATE TABLE conversation (
     created_at        INTEGER NOT NULL,
     CHECK ((type IN (0, 1)) = (direct_low IS NOT NULL)),
     CHECK ((type IN (0, 1)) = (direct_high IS NOT NULL)),
+    CHECK ((type IN (2, 3)) = (username_base IS NOT NULL)),
     CHECK (direct_low <= direct_high),
     CHECK ((type = 0) = (direct_low IS NOT NULL AND direct_low = direct_high)),
     CHECK (type IN (2, 3) OR (topics_on = 0 AND findable = 0 AND slow_mode IS NULL)),
@@ -383,6 +394,19 @@ CREATE TABLE conversation (
 
 -- [Findable chats] the directory's search.
 CREATE INDEX conversation_findable ON conversation (find_name) WHERE findable = 1;
+-- [Chat usernames] a base has at most one group and one channel, including private chats.
+CREATE UNIQUE INDEX conversation_username ON conversation (username_base, type) WHERE username_base IS NOT NULL;
+
+CREATE TABLE chat_creation (
+    -- [Creation retry] the client-generated chat ID. It survives the deletion of that chat.
+    chat_id      BLOB PRIMARY KEY,
+    -- [Creation retry] which account may recover the result.
+    account_id   BLOB NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    -- [Creation retry] the device that owns the matching initial MLS state.
+    device_id    BLOB NOT NULL REFERENCES device (id),
+    -- [Creation retry] the request identity, excluding the transient reference.
+    request_hash BLOB NOT NULL CHECK (length(request_hash) = 32)
+) WITHOUT ROWID, STRICT;
 
 -- [Direct chats, Self chat] one pair cannot get two chats, and a person gets one self chat.
 CREATE UNIQUE INDEX conversation_direct ON conversation (direct_low, direct_high)

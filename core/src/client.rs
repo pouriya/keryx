@@ -43,19 +43,20 @@ use crate::protocol::{
     ChallengeBody, ChallengeReply, ChatAction, ChatDevice, ChatDeviceListReply, ChatEvent,
     ChatFolders, ChatItem, ChatOptions, ChatProfileBody, ChatProfileItem, ChatProfilePlain,
     ChatReply, ChatRole, ChatType, ClaimBody, ClientFrame, CommitAction, ContentKind, CountReply,
-    CreateAgentBody, CreateChatBody, CreateFileBody, CreatedAgentReply, DeviceProof, DeviceReply,
-    DevicesReply, DraftBody, DraftItem, EmptyReply, FeaturesReply, FileReply, FileStatusReply,
-    FindableBody, FindableItem, FolderItem, FolderSuggestion, FoundChat, GENERAL_TOPIC,
-    GroupInfoReply, Header, InvitationItem, InvitationPlain, InvitationShown, InviteStatement,
-    KeyPackageItem, KeyPackageListReply, KeyPackagesBody, Kind, KvChange, KvItem, LineAction,
-    LineBody, LoginBody, LoginReply, MarkItem, MemberItem, MemberListReply, MessageFrame,
-    NamesBody, PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink,
-    ProfilePhoto, ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody,
-    RegisterDeviceBody, RequestItem, RequestListReply, RequestState, ScriptClaim,
-    ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile,
-    StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem, TopicItem, TopicName,
-    TopicOptionsBody, TopicProfileItem, TopicProfilePlain, TopicsBody, UpdateAgentBody,
-    VersionReply, WelcomeItem, WrapEntry, WrapItem, WrapListReply, call_text_header,
+    CreateAgentBody, CreateChatBody, CreateFileBody, CreateGroupBody, CreatedAgentReply,
+    DeviceProof, DeviceReply, DevicesReply, DraftBody, DraftItem, EmptyReply, FeaturesReply,
+    FileReply, FileStatusReply, FindableBody, FindableItem, FolderItem, FolderSuggestion,
+    FoundChat, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem, InvitationPlain,
+    InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply, KeyPackagesBody, Kind,
+    KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem, MemberItem,
+    MemberListReply, MessageFrame, NamesBody, PhotoReply, PresenceItem, ProfileBody,
+    ProfileKeyItem, ProfileKeyShare, ProfileLink, ProfilePhoto, ProfileReply, PutProfileBody,
+    Question, RefusedReply, RegisterBody, RegisterDeviceBody, RequestItem, RequestListReply,
+    RequestState, ScriptClaim, ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply,
+    SignedBody, SignedProfile, StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem,
+    TopicItem, TopicName, TopicOptionsBody, TopicProfileItem, TopicProfilePlain, TopicsBody,
+    UpdateAgentBody, VersionReply, WelcomeItem, WrapEntry, WrapItem, WrapListReply,
+    call_text_header,
 };
 use crate::queue::{
     InboxPriority, InboxRecord, Level, OutboxPriority, OutboxRecord, Queue, Target,
@@ -968,18 +969,18 @@ pub enum Command {
         #[serde(default)]
         password: Option<Secret>,
     },
-    /// A group or channel with this account its owner, then its sealed profile, its options, and the
-    /// people in `account_list` added in one commit. Answered with [`Event::Started`] once it has
-    /// its id, and [`Event::ChatReady`] once its group runs.
+    /// Creates a group or channel with this account as its sole owner.
     CreateChat {
         chat_type: ChatType,
-        name: String,
+        username: String,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         bio: Option<String>,
         #[serde(default)]
         link_list: Vec<ProfileLink>,
         #[serde(default)]
-        account_list: Vec<Ulid>,
+        rules: Option<String>,
         /// Unset takes the server's default.
         #[serde(default)]
         topics: Option<bool>,
@@ -989,13 +990,6 @@ pub enum Command {
         /// Whether plain members may add people is `member.add` in `options.allow`.
         #[serde(default)]
         options: ChatOptions,
-        /// Uploaded before anyone is added, so the first profile names it. If it fails, the chat is
-        /// made without it and `photo_failed` is raised.
-        #[serde(default)]
-        photo: Option<PhotoInput>,
-        /// Sealed in the invitation of anyone in `account_list` added by invitation only.
-        #[serde(default)]
-        note: Option<String>,
     },
     /// A new photo for a group or channel, which mirrors [`Command::SetPhoto`]: it goes up sealed
     /// as one of the chat's files, then the profile names it, and the old one is removed.
@@ -2593,18 +2587,6 @@ enum Plan {
     },
 }
 
-/// A group's or channel's start, kept until its group runs: its profile, its options and who to
-/// add.
-struct GroupStart {
-    profile: ChatProfilePlain,
-    options: ChatOptions,
-    account_list: Vec<Ulid>,
-    /// Its photo, waiting to go up before epoch 0.
-    photo: Option<PreparedPhoto>,
-    /// Sealed in the invitation of anyone added by invitation only.
-    note: Option<String>,
-}
-
 /// A group's or channel's photo sealed as one chunk under its own key, ready to go up.
 #[derive(Serialize, Deserialize)]
 struct PreparedPhoto {
@@ -2823,26 +2805,17 @@ enum Asked {
     CreateChat {
         account: Ulid,
     },
-    #[serde(skip)]
-    CreateGroup {
-        chat_type: ChatType,
-        start: Box<GroupStart>,
-    },
-    /// A group's or channel's photo: its file made, then its one chunk put. `starting` is a new
-    /// chat's, whose group starts once it is up or has failed.
-    /// A topic's photo when `topic` is set, never starting.
+    /// A chat or topic photo: its file made, then its one chunk put.
     ChatPhotoFile {
         chat: Ulid,
         topic: Option<Ulid>,
         photo: Box<PreparedPhoto>,
-        starting: bool,
     },
     ChatPhotoChunk {
         chat: Ulid,
         topic: Option<Ulid>,
         file: Ulid,
         photo: Box<PreparedPhoto>,
-        starting: bool,
     },
     ChatPhotoGet {
         chat: Ulid,
@@ -3165,6 +3138,11 @@ enum Which {
 /// What a frame's `ref` waits for.
 #[derive(Clone, Serialize, Deserialize)]
 enum Waiting {
+    CreatedGroup {
+        chat: Ulid,
+        chat_type: ChatType,
+        profile: Box<ChatProfileItem>,
+    },
     ScriptClaim {
         chat: Ulid,
         seq: u64,
@@ -3475,14 +3453,8 @@ fn durable_rest(asked: &Asked) -> bool {
                 end: AgentEnd::Revoke | AgentEnd::Disable,
                 ..
             }
-            | Asked::ChatPhotoFile {
-                starting: false,
-                ..
-            }
-            | Asked::ChatPhotoChunk {
-                starting: false,
-                ..
-            }
+            | Asked::ChatPhotoFile { .. }
+            | Asked::ChatPhotoChunk { .. }
             | Asked::AddClaim { .. }
             | Asked::JoinInfo { .. }
             | Asked::OutboxAgentTarget { .. }
@@ -3492,7 +3464,8 @@ fn durable_rest(asked: &Asked) -> bool {
 fn durable_frame(frame: &ClientFrame) -> bool {
     matches!(
         frame,
-        ClientFrame::Seen { .. }
+        ClientFrame::CreateGroup { .. }
+            | ClientFrame::Seen { .. }
             | ClientFrame::Draft { .. }
             | ClientFrame::ChatFolders { .. }
             | ClientFrame::FolderId { .. }
@@ -3541,6 +3514,7 @@ fn management_scope(command: &Command) -> Option<Option<Ulid>> {
         | Command::Findable { chat, .. }
         | Command::AcceptSuggestion { chat, .. } => Some(Some(*chat)),
         Command::StartChat { .. }
+        | Command::CreateChat { .. }
         | Command::SaveProfile { .. }
         | Command::SetPhoto { .. }
         | Command::RemovePhoto
@@ -3986,15 +3960,6 @@ enum Applied {
     Changed,
 }
 
-/// A new group's or channel's first profile, its profile key sealed at epoch 0, and its options, all
-/// going with epoch 0's group info.
-#[derive(Debug, Clone)]
-struct StartProfile {
-    body: ChatProfileBody,
-    key: Vec<u8>,
-    options: Option<ChatOptions>,
-}
-
 #[derive(Default)]
 struct ChatState {
     chat_type: Option<ChatType>,
@@ -4047,10 +4012,6 @@ struct ChatState {
     uploading: bool,
     /// A started chat's devices to add, once its first group info and wraps are up.
     start_packages: Option<Vec<KeyPackageItem>>,
-    /// A group's or channel's start, once its group runs.
-    start: Option<GroupStart>,
-    /// A new group's or channel's first profile and options, going up with epoch 0's group info.
-    start_profile: Option<StartProfile>,
     /// The server's list of its members' devices has come at least once, so a group's or
     /// channel's commits wrap to everyone in it.
     members_known: bool,
@@ -6678,6 +6639,12 @@ impl Client {
     // ---------------------------------------------------------------------------------------------
 
     fn command(&mut self, command: Command) {
+        if matches!(&command, Command::CreateChat { .. })
+            && self.storage.is_some()
+            && self.building_outbox.is_none()
+        {
+            return self.submit_outbox(reference(), Box::new(command), Vec::new(), Vec::new());
+        }
         let ai_generated = matches!(command, Command::SendScriptText { .. });
         match command {
             Command::SignUp {
@@ -7683,54 +7650,38 @@ impl Client {
             }
             Command::CreateChat {
                 chat_type,
+                username,
                 name,
                 bio,
                 link_list,
-                account_list,
+                rules,
                 topics,
                 findable,
                 options,
-                photo,
-                note,
             } => {
-                let note = match checked_note(note) {
-                    Ok(note) => note,
-                    Err(message) => return self.error("bad_note", message),
+                let Some(base) = chat_type.username_base(&username) else {
+                    return self.error(
+                        "bad_username",
+                        "Enter a valid username with the suffix for this chat",
+                    );
                 };
                 let profile = ChatProfilePlain {
-                    name,
+                    name: name
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| base.to_string()),
                     bio,
                     link_list,
+                    rules,
                     ..ChatProfilePlain::default()
                 };
-                // A photo that cannot be prepared is the same as one that fails to go up.
-                let photo =
-                    photo.and_then(|photo| match prepare_photo(&photo.jpeg, &photo.thumbnail) {
-                        Ok(prepared) => Some(prepared),
-                        Err(message) => {
-                            self.error("photo_failed", message);
-                            None
-                        }
-                    });
-                self.create_group(
-                    chat_type,
-                    GroupStart {
-                        profile,
-                        options,
-                        account_list,
-                        photo,
-                        note,
-                    },
-                    topics,
-                    findable,
-                );
+                self.create_group(chat_type, username, profile, options, topics, findable);
             }
             Command::ChatPhoto {
                 chat,
                 jpeg,
                 thumbnail,
             } => match prepare_photo(&jpeg, &thumbnail) {
-                Ok(photo) => self.upload_chat_photo(chat, None, photo, false),
+                Ok(photo) => self.upload_chat_photo(chat, None, photo),
                 Err(message) => self.error("bad_files", message),
             },
             Command::ChatPhotoGet { chat } => self.ask_chat_photo(chat, None),
@@ -7893,7 +7844,7 @@ impl Client {
                 jpeg,
                 thumbnail,
             } => match prepare_photo(&jpeg, &thumbnail) {
-                Ok(photo) => self.upload_chat_photo(chat, Some(topic), photo, false),
+                Ok(photo) => self.upload_chat_photo(chat, Some(topic), photo),
                 Err(message) => self.error("bad_files", message),
             },
             Command::TopicPhotoGet { chat, topic } => self.ask_chat_photo(chat, Some(topic)),
@@ -12569,7 +12520,8 @@ impl Client {
     ) {
         let current = self.frame_evidence(&frame);
         let decision = match &mut frame {
-            ClientFrame::Seen { .. }
+            ClientFrame::CreateGroup { .. }
+            | ClientFrame::Seen { .. }
             | ClientFrame::FolderId { .. }
             | ClientFrame::TopicId { .. } => Recovery::Retry,
             ClientFrame::Draft { draft, .. } => {
@@ -14032,28 +13984,6 @@ impl Client {
                 wrapped: Bytes(wrap.wrapped.to_vec()),
             });
         }
-        // A group's or channel's first profile and options go with epoch 0's group info, saved in
-        // the same step, so a crash can never leave it nameless. Its profile key is made here and
-        // goes with them, sealed at epoch 0.
-        if let Some(start) = self.chat(chat).start.as_ref() {
-            let profile = start.profile.clone();
-            let options = (start.options != ChatOptions::default()).then(|| start.options.clone());
-            let shared = match self.device.as_mut() {
-                Some(device) => device
-                    .new_chat_key(chat)
-                    .and_then(|()| device.share_chat_key(chat)),
-                None => return,
-            };
-            let Ok((_, key)) = shared else {
-                self.fail_chat(chat, "start_failed");
-                return self.error("start_failed", "The chat's profile key could not be made");
-            };
-            let Some(body) = self.keep_chat_profile(chat, profile) else {
-                self.fail_chat(chat, "start_failed");
-                return;
-            };
-            self.chat(chat).start_profile = Some(StartProfile { body, key, options });
-        }
         let state = self.chat(chat);
         state.known = Some(state.known.unwrap_or(0));
         state.group_info_out = Some((0, created.group_info));
@@ -14074,23 +14004,15 @@ impl Client {
         }
         if let Some((epoch, body)) = state.group_info_out.clone() {
             state.uploading = true;
-            let (chat_profile, chat_key, chat_options) = match &state.start_profile {
-                Some(start) if epoch == 0 => (
-                    Some(Box::new(start.body.clone())),
-                    Some(Bytes(start.key.clone())),
-                    start.options.clone().map(Box::new),
-                ),
-                _ => (None, None, None),
-            };
             let reference = reference();
             let frame = ClientFrame::GroupInfo {
                 reference,
                 chat,
                 epoch,
                 body: Bytes(body),
-                chat_profile,
-                chat_key,
-                chat_options,
+                chat_profile: None,
+                chat_key: None,
+                chat_options: None,
             };
             self.ask(frame, reference, Waiting::GroupInfo { chat, epoch });
             return;
@@ -14134,7 +14056,6 @@ impl Client {
         if let Some(item) = self.chat(chat).profile_waiting.take() {
             self.chat_profile_in(chat, item);
         }
-        self.group_started(chat);
     }
 
     /// Drops this chat's group, keeping its keys, and joins it again by external commit.
@@ -14174,78 +14095,110 @@ impl Client {
         }
     }
 
-    /// Asks the server for the chat's id, then builds its group with this account its owner. Its
-    /// profile, options and people follow once the group runs, in [`Client::ready`].
+    /// Prepares the complete chat before saving its outbox attempt.
     fn create_group(
         &mut self,
         chat_type: ChatType,
-        mut start: GroupStart,
+        username: String,
+        profile: ChatProfilePlain,
+        options: ChatOptions,
         topics: Option<bool>,
         findable: bool,
     ) {
-        if !grouped(chat_type) {
-            return self.error("bad_chat_type", "CreateChat makes a group or a channel");
-        }
-        let profile = match checked_chat_profile(start.profile) {
+        let Some(account) = self.account else {
+            return self.error("not_logged_in", "Log in first");
+        };
+        let profile = match checked_chat_profile(profile) {
             Ok(profile) => profile,
             Err(message) => return self.error("bad_profile", message),
         };
-        let body = CreateChatBody {
-            account: None,
-            chat_type: Some(chat_type),
-            topics,
-            findable: findable.then(|| FindableItem {
-                name: profile.name.clone(),
-                bio: profile.bio.clone(),
-            }),
+        let Ok(plain) = serde_json::to_vec(&profile) else {
+            return self.error("internal", "The initial profile could not be written");
         };
-        start.profile = profile;
-        self.request(
-            "POST",
-            "/api/v1/chats".to_string(),
-            Some(&body),
-            Asked::CreateGroup {
+        let account_list = self.account_keys(&[account]);
+        if account_list.is_empty() {
+            return self.error("no_account_key", "This account's keys are unavailable");
+        }
+        let chat = self
+            .building_outbox
+            .and_then(|local| self.outbox(local))
+            .map_or_else(reference, |entry| entry.record.id);
+        let Some(device) = self.device.as_mut() else {
+            return self.error("no_device", "This session has no device");
+        };
+        if device.epoch(chat).is_ok() {
+            return self.error(
+                "creation_conflict",
+                "This creation ID already belongs to a chat",
+            );
+        }
+        let prepared = (|| {
+            let created = device.create_chat(chat, self.now, &account_list)?;
+            device.new_chat_key(chat)?;
+            let (_, key) = device.share_chat_key(chat)?;
+            let (sealed, signature) = device.seal_chat_profile(chat, None, &plain)?;
+            Ok::<_, MlsError>((created, key, sealed, signature))
+        })();
+        let (created, key, sealed, signature) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let _ = device.forget_chat(chat);
+                return self.error("start_failed", &error.to_string());
+            }
+        };
+        let profile_item = ChatProfileItem {
+            sealed: Bytes(sealed.clone()),
+            signature: Bytes(signature.to_vec()),
+            device: device.record().device,
+            version: 1,
+            key_epoch: 0,
+            key: Bytes(key.clone()),
+        };
+        self.dirty = true;
+        let reference = reference();
+        let group = CreateGroupBody {
+            chat,
+            chat_type,
+            username,
+            topics,
+            findable: findable.then_some(FindableItem {
+                name: profile.name,
+                bio: profile.bio,
+            }),
+            group_info: Bytes(created.group_info),
+            profile: ChatProfileBody {
+                sealed: Bytes(sealed),
+                signature: Bytes(signature.to_vec()),
+                photo: None,
+            },
+            chat_key: Bytes(key),
+            options: (options != ChatOptions::default()).then_some(options),
+            wrap_list: created
+                .wrap_list
+                .into_iter()
+                .map(|wrap| WrapItem {
+                    account: wrap.account,
+                    wrapped: Bytes(wrap.wrapped.to_vec()),
+                })
+                .collect(),
+        };
+        self.ask_done(
+            ClientFrame::CreateGroup {
+                reference,
+                group: Box::new(group),
+            },
+            reference,
+            Waiting::CreatedGroup {
+                chat,
                 chat_type,
-                start: Box::new(start),
+                profile: Box::new(profile_item),
             },
         );
     }
 
-    /// The server made the chat: this device starts its group, alone in it, as its owner.
-    fn group_created(&mut self, chat: Ulid, chat_type: ChatType, mut start: GroupStart) {
-        let Some(me) = self.account else {
-            return;
-        };
-        self.event(Event::Started { chat, account: me });
-        let state = self.chat(chat);
-        state.chat_type = Some(chat_type);
-        state.member_list = vec![me];
-        state.members_known = true;
-        let photo = start.photo.take();
-        state.start = Some(start);
-        state.joining = true;
-        // A photo goes up first, so the first profile anyone gets already names it.
-        match photo {
-            Some(photo) => self.upload_chat_photo(chat, None, photo, true),
-            None => self.start_group(chat),
-        }
-    }
-
-    fn start_group(&mut self, chat: Ulid) {
-        self.chat(chat).plan_list.push(Plan::Create {
-            package_list: Vec::new(),
-        });
-    }
-
     /// A group's or channel's photo, or one of its topics', goes up as one of its files, of one
     /// chunk.
-    fn upload_chat_photo(
-        &mut self,
-        chat: Ulid,
-        topic: Option<Ulid>,
-        photo: PreparedPhoto,
-        starting: bool,
-    ) {
+    fn upload_chat_photo(&mut self, chat: Ulid, topic: Option<Ulid>, photo: PreparedPhoto) {
         let body = CreateFileBody {
             kind: ContentKind::Image,
             size: photo.sealed.len() as u64,
@@ -14260,21 +14213,13 @@ impl Client {
                 chat,
                 topic,
                 photo: Box::new(photo),
-                starting,
             },
         );
     }
 
     /// The photo is up: a new chat's first profile names it and its group starts, and an existing
     /// chat's or topic's profile is sealed again naming it.
-    fn chat_photo_up(
-        &mut self,
-        chat: Ulid,
-        topic: Option<Ulid>,
-        file: Ulid,
-        photo: PreparedPhoto,
-        starting: bool,
-    ) {
+    fn chat_photo_up(&mut self, chat: Ulid, topic: Option<Ulid>, file: Ulid, photo: PreparedPhoto) {
         let named = ProfilePhoto {
             id: file,
             key: Bytes(photo.key.to_vec()),
@@ -14291,26 +14236,11 @@ impl Client {
             profile.photo = Some(named);
             return self.send_topic_profile(chat, topic, profile);
         }
-        if starting {
-            if let Some(start) = self.chat(chat).start.as_mut() {
-                start.profile.photo = Some(named);
-            }
-            return self.start_group(chat);
-        }
         let Some((mut profile, _)) = self.chat(chat).profile.clone() else {
             return self.error("not_joined", "This chat's profile is not known yet");
         };
         profile.photo = Some(named);
         self.send_chat_profile(chat, profile);
-    }
-
-    /// A photo that did not go up: a new chat starts without it, and the person is told.
-    fn chat_photo_failed(&mut self, chat: Ulid, starting: bool, code: &str, message: &str) {
-        if starting {
-            self.error("photo_failed", message);
-            return self.start_group(chat);
-        }
-        self.error(code, message);
     }
 
     /// Fetches the one chunk of the photo a group's or channel's profile names, or one of its
@@ -14361,17 +14291,6 @@ impl Client {
                 bytes,
             }),
             None => self.event(Event::ChatPhoto { chat, photo, bytes }),
-        }
-    }
-
-    /// A new group's people are added once it runs, its profile and options having gone up with
-    /// epoch 0's group info.
-    fn group_started(&mut self, chat: Ulid) {
-        let Some(start) = self.chat(chat).start.take() else {
-            return;
-        };
-        if !start.account_list.is_empty() {
-            self.add_members(chat, start.account_list, start.note);
         }
     }
 
@@ -15727,7 +15646,7 @@ impl Client {
                 self.set_outbox_status(local, OutboxStatus::Queued);
             }
             (ServerFrame::Refused { code, .. }, _) => {
-                if matches!(waiting, Waiting::KvSet) {
+                if matches!(waiting, Waiting::KvSet | Waiting::CreatedGroup { .. }) {
                     self.waiting.insert(id, waiting);
                     self.frame(frame.clone(), None);
                 }
@@ -16388,6 +16307,28 @@ impl Client {
 
     fn done(&mut self, waiting: Waiting) {
         match waiting {
+            Waiting::CreatedGroup {
+                chat,
+                chat_type,
+                profile,
+            } => {
+                let Some(account) = self.account else {
+                    return;
+                };
+                let state = self.chat(chat);
+                state.chat_type = Some(chat_type);
+                state.known.get_or_insert(0);
+                if !state.members_known {
+                    state.member_list = vec![account];
+                    state.members_known = true;
+                }
+                if state.profile.is_none() {
+                    self.chat_profile_in(chat, *profile);
+                }
+                self.event(Event::Started { chat, account });
+                self.ready(chat);
+                self.start_sync(None, self.since);
+            }
             Waiting::RecordingKey {
                 chat,
                 call_seq,
@@ -16398,7 +16339,6 @@ impl Client {
                 state.uploading = false;
                 if matches!(state.group_info_out, Some((out, _)) if out == epoch) {
                     state.group_info_out = None;
-                    state.start_profile = None;
                 }
                 self.send_outs(chat);
             }
@@ -16600,36 +16540,10 @@ impl Client {
             }
             Waiting::Range { chat, .. } => self.repair_failed(chat, code, message),
             Waiting::GroupInfo { chat, epoch } => {
-                // A start's photo the server would not keep, such as one over its limit: the group
-                // is still made, its first profile sealed again without it, and the person told.
-                if code == "no_such_file" && epoch == 0 {
-                    let unnamed = self
-                        .chats
-                        .get(&chat)
-                        .filter(|state| state.start_profile.is_some())
-                        .and_then(|state| state.profile.as_ref())
-                        .filter(|(profile, _)| profile.photo.is_some())
-                        .map(|(profile, _)| ChatProfilePlain {
-                            photo: None,
-                            ..profile.clone()
-                        });
-                    if let Some(profile) = unnamed
-                        && let Some(body) = self.keep_chat_profile(chat, profile)
-                    {
-                        let state = self.chat(chat);
-                        state.uploading = false;
-                        if let Some(start) = state.start_profile.as_mut() {
-                            start.body = body;
-                        }
-                        self.error("photo_failed", message);
-                        return self.send_outs(chat);
-                    }
-                }
                 let state = self.chat(chat);
                 state.uploading = false;
                 if matches!(state.group_info_out, Some((out, _)) if out == epoch) {
                     state.group_info_out = None;
-                    state.start_profile = None;
                 }
                 match code {
                     // Someone else started this chat first: join theirs instead.
@@ -16695,6 +16609,13 @@ impl Client {
             | Waiting::FindableSaved { .. }
             | Waiting::Transient
             | Waiting::Done => self.error(code, message),
+            Waiting::CreatedGroup { chat, .. } => {
+                if let Some(device) = self.device.as_mut() {
+                    let _ = device.forget_chat(chat);
+                    self.dirty = true;
+                }
+                self.error(code, message);
+            }
         }
     }
 
@@ -19222,24 +19143,9 @@ impl Client {
                 }
                 self.claim_next(chat, &mut account_list, package_list);
             }
-            Asked::CreateGroup { chat_type, start } => {
-                if let Some(ChatReply { chat, .. }) = self.data(body) {
-                    self.group_created(chat, chat_type, *start);
-                }
-            }
-            Asked::ChatPhotoFile {
-                chat,
-                topic,
-                photo,
-                starting,
-            } => {
+            Asked::ChatPhotoFile { chat, topic, photo } => {
                 let Some(FileReply { file }) = self.data(body) else {
-                    return self.chat_photo_failed(
-                        chat,
-                        starting,
-                        "bad_reply",
-                        "No file came back",
-                    );
+                    return self.error("bad_reply", "No file came back");
                 };
                 let sealed = photo.sealed.clone();
                 self.issue(Request {
@@ -19253,7 +19159,6 @@ impl Client {
                         topic,
                         file,
                         photo,
-                        starting,
                     },
                     attempt: 0,
                 });
@@ -19263,8 +19168,7 @@ impl Client {
                 topic,
                 file,
                 photo,
-                starting,
-            } => self.chat_photo_up(chat, topic, file, *photo, starting),
+            } => self.chat_photo_up(chat, topic, file, *photo),
             Asked::Requests { chat } => {
                 if let Some(RequestListReply { request_list }) = self.data(body) {
                     self.know(request_list.iter().map(|item| item.account));
@@ -19776,10 +19680,7 @@ impl Client {
             Asked::CreateFile { upload }
             | Asked::PutChunk { upload, .. }
             | Asked::UploadStatus { upload } => self.upload_stopped(upload, code),
-            Asked::ChatPhotoFile { chat, starting, .. }
-            | Asked::ChatPhotoChunk { chat, starting, .. } => {
-                self.chat_photo_failed(chat, starting, code, message)
-            }
+            Asked::ChatPhotoFile { .. } | Asked::ChatPhotoChunk { .. } => self.error(code, message),
             Asked::GetChunk { handle, .. } => self.download_failed(handle, code),
             Asked::StartInfo { chat } if code == "no_group_info" => {
                 let Some(me) = self.account else {
@@ -19844,7 +19745,7 @@ impl Client {
                     self.add_claimed(chat, account, claim, Vec::new());
                 }
             }
-            Asked::CreateGroup { .. } | Asked::Requests { .. } => self.error(code, message),
+            Asked::Requests { .. } => self.error(code, message),
             Asked::StartInfo { chat } | Asked::JoinInfo { chat } | Asked::Claim { chat, .. } => {
                 self.chat(chat).joining = false;
                 self.finish_commit_repair(chat);

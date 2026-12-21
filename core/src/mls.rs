@@ -846,6 +846,25 @@ fn public_state(chat: Ulid, provider: &OpenMlsRustCrypto) -> Result<Vec<u8>, Mls
 /// openmls checks every member's key lifetime when it builds one, and a member who has been quiet
 /// for 12 weeks would fail that.
 pub fn public_group_start(chat: Ulid, group_info: &[u8]) -> Result<Vec<u8>, MlsError> {
+    public_group_start_for(chat, group_info, None)
+}
+
+/// Verifies that an initial group contains exactly the authenticated creating device.
+pub fn verify_group_start(
+    chat: Ulid,
+    group_info: &[u8],
+    account: Ulid,
+    device: Ulid,
+    public_key: [u8; 32],
+) -> Result<Vec<u8>, MlsError> {
+    public_group_start_for(chat, group_info, Some((account, device, public_key)))
+}
+
+fn public_group_start_for(
+    chat: Ulid,
+    group_info: &[u8],
+    creator: Option<(Ulid, Ulid, [u8; 32])>,
+) -> Result<Vec<u8>, MlsError> {
     let verifiable = match wire_in("group info", group_info)?.extract() {
         MlsMessageBodyIn::GroupInfo(verifiable) => verifiable,
         _ => {
@@ -864,14 +883,27 @@ pub fn public_group_start(chat: Ulid, group_info: &[u8]) -> Result<Vec<u8>, MlsE
     };
     let tree = tree.ratchet_tree().clone();
     let provider = OpenMlsRustCrypto::default();
-    if let Err(source) = PublicGroup::from_external(
+    let group = match PublicGroup::from_external(
         provider.crypto(),
         provider.storage(),
         tree,
         verifiable,
         ProposalStore::new(),
     ) {
-        return Err(group_error("start a public group", source));
+        Ok((group, _)) => group,
+        Err(source) => return Err(group_error("start a public group", source)),
+    };
+    if let Some((account, device, public_key)) = creator {
+        let mut members = group.members();
+        let member = members.next().ok_or(MlsError::Credential)?;
+        let record = read_leaf(&member.credential, &member.signature_key)?;
+        if members.next().is_some()
+            || group.group_context().epoch().as_u64() != 0
+            || (record.account, record.device, record.device_public)
+                != (account, device, public_key)
+        {
+            return Err(MlsError::Credential);
+        }
     }
     public_state(chat, &provider)
 }

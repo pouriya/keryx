@@ -26,10 +26,10 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{
     Account, AgentChange, AgentCreated, Answered, Appended, Asked, BuiltInRole, ChatAccess,
-    ChatProfileSaved, DeviceKey, DeviceUsage, Error, GroupInfoPut, KvChanged, Left, MessageBrief,
-    NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile, NewDevice,
-    NewFile, NewGroup, NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto, NewProfile,
-    NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, Place, Position,
+    ChatProfileSaved, DeviceKey, DeviceUsage, Error, GroupCreated, GroupInfoPut, KvChanged, Left,
+    MessageBrief, NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile,
+    NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto,
+    NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, Place, Position,
     PositionReport, PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet,
     ScriptClaimLookup, Session, SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown,
     TopicAccess, TopicMods, TopicSaved, TopicsPut,
@@ -2498,18 +2498,88 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn create_group(&self, group: NewGroup) -> Result<(ChatEvent, Option<MessageFrame>)> {
+    async fn group_receipt(
+        &self,
+        chat: Ulid,
+        account: Ulid,
+        device: Ulid,
+        hash: [u8; 32],
+    ) -> Result<Option<bool>> {
+        self.read(move |connection| {
+            connection
+                .query_row(
+                    "SELECT account_id = ?2 AND device_id = ?3 AND request_hash = ?4
+                     FROM chat_creation WHERE chat_id = ?1",
+                    params![chat.bytes(), account.bytes(), device.bytes(), hash],
+                    |row| row.get(0),
+                )
+                .optional()
+        })
+        .await
+    }
+
+    async fn create_group(&self, group: NewGroup) -> Result<GroupCreated> {
         self.write(move |connection| {
+            let active: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM device d JOIN account a ON a.id = d.account_id
+                 WHERE d.id = ?1 AND d.account_id = ?2 AND d.terminated_at IS NULL
+                 AND a.disabled_at IS NULL)",
+                params![group.device.bytes(), group.owner.bytes()],
+                |row| row.get(0),
+            )?;
+            if !active {
+                return Ok(GroupCreated::DeviceEnded);
+            }
+            let receipt: Option<([u8; 16], [u8; 16], [u8; 32])> = connection
+                .query_row(
+                    "SELECT account_id, device_id, request_hash FROM chat_creation WHERE chat_id = ?1",
+                    params![group.id.bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((owner, device, hash)) = receipt {
+                return Ok(if owner == *group.owner.bytes()
+                    && device == *group.device.bytes()
+                    && hash == group.request_hash
+                {
+                    GroupCreated::Replay
+                } else {
+                    GroupCreated::IdConflict
+                });
+            }
+            let used: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM conversation WHERE id = ?1)",
+                params![group.id.bytes()],
+                |row| row.get(0),
+            )?;
+            if used {
+                return Ok(GroupCreated::IdConflict);
+            }
+            let taken: bool = connection.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM conversation c WHERE c.username_base = ?1
+                    AND (c.type = ?2 OR NOT EXISTS (
+                        SELECT 1 FROM member m WHERE m.conversation_id = c.id
+                        AND m.account_id = ?3 AND m.is_owner = 1
+                    ))
+                 )",
+                params![group.username_base, u8::from(group.chat_type), group.owner.bytes()],
+                |row| row.get(0),
+            )?;
+            if taken {
+                return Ok(GroupCreated::UsernameTaken);
+            }
             let (findable, find_name, find_bio) = match group.findable {
                 Some(findable) => (true, Some(findable.name), findable.bio),
                 None => (false, None, None),
             };
             connection.execute(
-                "INSERT INTO conversation (id, type, topics_on, findable, find_name, find_bio,
-                 created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO conversation (id, type, username_base, topics_on, findable,
+                 find_name, find_bio, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     group.id.bytes(),
                     u8::from(group.chat_type),
+                    group.username_base,
                     group.topics_on,
                     findable,
                     find_name,
@@ -2529,6 +2599,24 @@ impl Storage for Sqlite {
                 ),
                 params![group.id.bytes(), group.now],
             )?;
+            connection.execute(
+                "INSERT INTO mls_group (conversation_id, epoch, group_info, public_group, updated_at)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![group.id.bytes(), group.group_info, group.public_group, group.now],
+            )?;
+            connection.execute(
+                "INSERT INTO epoch_key (conversation_id, epoch, account_id, wrapped_key, wrapped_by)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![group.id.bytes(), group.owner.bytes(), group.wrap, group.device.bytes()],
+            )?;
+            if let Some(options) = &group.start.options {
+                save_chat_options(connection, group.id, options)?;
+            }
+            let ChatProfileSaved::Saved { item, .. } =
+                save_chat_profile(connection, group.start.profile, Some(group.start.key))?
+            else {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            };
             let created = event(
                 group.id,
                 group.owner,
@@ -2546,7 +2634,21 @@ impl Storage for Sqlite {
                 Vec::new(),
                 group.now,
             )?;
-            Ok((created, line))
+            connection.execute(
+                "INSERT INTO chat_creation (chat_id, account_id, device_id, request_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    group.id.bytes(),
+                    group.owner.bytes(),
+                    group.device.bytes(),
+                    group.request_hash
+                ],
+            )?;
+            Ok(GroupCreated::Saved {
+                event: Box::new(created),
+                line: line.map(Box::new),
+                profile: Box::new(item),
+            })
         })
         .await
     }
@@ -3191,8 +3293,10 @@ impl Storage for Sqlite {
             let mut statement = connection.prepare(
                 "SELECT c.id, c.type, c.find_name, c.find_bio,
                  (SELECT COUNT(*) FROM member m WHERE m.conversation_id = c.id)
+                 , c.username
                  FROM conversation c
-                 WHERE c.findable = 1 AND c.find_name LIKE ?1 ESCAPE '\\'
+                 WHERE c.findable = 1 AND (c.find_name LIKE ?1 ESCAPE '\\'
+                                       OR c.username LIKE ?1 ESCAPE '\\')
                  ORDER BY c.find_name LIMIT ?2",
             )?;
             let rows = statement.query_map(params![like_pattern(&term), limit], |row| {
@@ -3202,6 +3306,7 @@ impl Storage for Sqlite {
                     name: row.get(2)?,
                     bio: row.get(3)?,
                     member_count: unsigned(row.get(4)?),
+                    username: row.get(5)?,
                 })
             })?;
             let mut chat_list = Vec::new();
@@ -3597,7 +3702,7 @@ impl Storage for Sqlite {
                  g.epoch, m.seen_seq, m.draft, m.draft_epoch, m.draft_at, m.is_owner,
                  EXISTS (SELECT 1 FROM member_role r WHERE r.conversation_id = c.id
                          AND r.account_id = m.account_id),
-                 c.topics_on, c.find_name, c.find_bio
+                 c.topics_on, c.find_name, c.find_bio, c.username
                  FROM member m JOIN conversation c ON c.id = m.conversation_id
                  LEFT JOIN mls_group g ON g.conversation_id = c.id
                  WHERE m.account_id = ?1
@@ -3610,6 +3715,7 @@ impl Storage for Sqlite {
                 let moderator: bool = row.get(12)?;
                 let find_name: Option<String> = row.get(14)?;
                 Ok(ChatItem {
+                    username: row.get(16)?,
                     chat: Ulid::from_bytes(row.get(0)?),
                     chat_type,
                     role: if !matches!(chat_type, ChatType::Group | ChatType::Channel) {

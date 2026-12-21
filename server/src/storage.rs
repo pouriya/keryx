@@ -267,12 +267,31 @@ pub struct MessageBrief {
 pub struct NewGroup {
     pub id: Ulid,
     pub chat_type: ChatType,
+    pub username_base: String,
     pub owner: Ulid,
     /// The owner's device, whose "created" line it is.
     pub device: Ulid,
     pub topics_on: bool,
     pub findable: Option<FindableItem>,
+    pub request_hash: [u8; 32],
+    pub group_info: Vec<u8>,
+    pub public_group: Vec<u8>,
+    pub start: NewGroupStart,
+    pub wrap: Vec<u8>,
     pub now: i64,
+}
+
+/// The result of creating a fully initialized group or channel.
+pub enum GroupCreated {
+    Saved {
+        event: Box<ChatEvent>,
+        line: Option<Box<MessageFrame>>,
+        profile: Box<ChatProfileItem>,
+    },
+    Replay,
+    IdConflict,
+    UsernameTaken,
+    DeviceEnded,
 }
 
 /// What a group's or channel's commit does to its people, as the chat's task checked it.
@@ -872,12 +891,17 @@ pub trait Storage: Send + Sync + 'static {
         high: Ulid,
         now: i64,
     ) -> impl Future<Output = Result<(Ulid, bool)>> + Send;
-    /// Makes a group or channel with its owner alone, writing its "created" history row and, in a
-    /// group, its line.
-    fn create_group(
+    /// Checks a creation receipt even if the chat was deleted.
+    fn group_receipt(
         &self,
-        group: NewGroup,
-    ) -> impl Future<Output = Result<(ChatEvent, Option<MessageFrame>)>> + Send;
+        chat: Ulid,
+        account: Ulid,
+        device: Ulid,
+        hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<bool>>> + Send;
+
+    /// Publishes a fully initialized group or channel and keeps its creation receipt.
+    fn create_group(&self, group: NewGroup) -> impl Future<Output = Result<GroupCreated>> + Send;
     /// Each member's role.
     fn member_roles(
         &self,

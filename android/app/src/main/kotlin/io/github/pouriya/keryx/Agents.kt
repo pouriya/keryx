@@ -480,7 +480,7 @@ private fun AgentCreatePage(
                 state.clearFailure()
             }, "", ink, max = 64, enabled = !state.busy)
             AgentHint(stringResource(R.string.username), ink.text)
-            AgentUsername(draft.username, !state.busy) {
+            SuffixedUsername(draft.username, AGENT_SUFFIX, 26, !state.busy) {
                 draft.username = it
                 state.clearFailure()
             }
@@ -513,8 +513,10 @@ private fun AgentCreatePage(
 }
 
 @Composable
-private fun AgentUsername(
+internal fun SuffixedUsername(
     value: String,
+    suffix: String,
+    baseLimit: Int,
     enabled: Boolean,
     onChange: (String) -> Unit,
 ) {
@@ -528,7 +530,7 @@ private fun AgentUsername(
         ) {
             BasicTextField(
                 value,
-                { onChange(it.take(26)) },
+                { onChange(it.take(baseLimit)) },
                 Modifier.weight(1f),
                 singleLine = true,
                 enabled = enabled,
@@ -536,7 +538,7 @@ private fun AgentUsername(
                 textStyle = TextStyle(color = ink.text, fontSize = 16.sp, textDirection = TextDirection.Ltr),
                 cursorBrush = SolidColor(kit().accent),
             )
-            Text(AGENT_SUFFIX, color = ink.muted, fontSize = 15.sp, fontFamily = FontFamily.Monospace)
+            Text(suffix, color = ink.muted, fontSize = 15.sp, fontFamily = FontFamily.Monospace)
         }
     }
 }

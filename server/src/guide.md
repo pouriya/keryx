@@ -119,8 +119,7 @@ and photo are yours to set, through the routes below, signed by your own device.
 
     POST /key_packages                    body_list -> count
     POST /accounts/{id}/key_packages/claim   -> key_package_list{device, body}
-    POST /chats                           account -> chat, created; or type (group | channel),
-                                          topics?, findable?{name, bio?} -> chat
+    POST /chats                           account -> chat, created
     GET  /chats/{id}/group_info           -> epoch, group_info
     GET  /chats/{id}/devices              -> device_list{account, device, public_key, stamp,
                                              master_public, statement?}
@@ -200,7 +199,7 @@ Every frame is JSON with a `type`. A request's `ref` is a ULID you make, which c
 
 You send: `send`, `seen`, `received`, `welcome_received`, `typing`, `sync`, `message_range`, `group_info`, `wraps`, `profile_keys`,
 `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `presence`, `presence_of`, `kv`,
-`kv_set`, `ping`, and for groups and channels `chat_remove`, `leave`, `chat_role`, `join_request`,
+`kv_set`, `ping`, and for groups and channels `create_group`, `chat_remove`, `leave`, `chat_role`, `join_request`,
 `join_cancel`, `join_decline`, `invite`, `invite_answer`, `topic_id`, `topics`, `chat_profile`,
 `chat_options`, `topic_profile`, `topic_options`, `topic_role` and `findable`.
 
@@ -300,10 +299,17 @@ with `bad_commit`. Epoch 0's `group_info` must be the chat's own, or it is refus
 
 ## Groups and channels
 
-`POST /chats` with `type` makes one, with you its owner. Your device then starts its group as a direct
-chat's start does, and adds its people with one commit. A group has at most `group_members` accounts
-and a channel `channel_members`. Each frame below is answered with `done` unless noted, and has the REST
-route beside it:
+A device prepares epoch 0 and saves the attempt before sending `create_group` on WebSocket.
+The frame carries `ref`, the device-generated `chat` ULID, `chat_type`, `username`, `topics`,
+`findable`, `group_info`, the signed initial `profile`, `chat_key`, `wrap_list`, and `options`.
+The server saves the chat's complete initial state before answering `done`. Retry with the same
+chat ID and body after an uncertain reply. A changed body for that ID returns `creation_conflict`.
+
+A shared username base reserves both `<base>_group` and `<base>_channel`. Only the owner of the
+existing chat can create its counterpart. Directory search lists findable chats by display name
+and username. Adding members and setting a photo happen after creation. A group has at most
+`group_members` accounts and a channel `channel_members`. The remaining frames have the REST route
+beside them and are answered with `done` unless noted:
 
     chat_remove {ref, chat}                     DEL  /chats/{id}                        owners
     leave {ref, chat}                           POST /chats/{id}/leave

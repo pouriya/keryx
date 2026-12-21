@@ -342,6 +342,7 @@ fn every_server_frame_has_the_agreed_shape() {
         signature: None,
     };
     let chat = ChatItem {
+        username: None,
         chat: ulid(CHAT),
         chat_type: ChatType::Direct,
         role: None,

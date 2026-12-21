@@ -509,7 +509,29 @@ The author approved this first release design and chose to build server and core
   all its messages go, and the next message is like a new chat.**
 - **An owner removing a group or channel removes everything, everywhere.** Coming back, a
   member sees nothing about it. Clients wipe any chat missing from the server's list.
-- **A group or channel can have several owners, and ownership can be transferred.**
+- **A group or channel has exactly one owner at a time, chosen by the author.**
+- **Ownership transfer requires acceptance, chosen by the author.** The owner selects the
+  proposed successor, who receives a new ownership-offer message in their direct chat.
+  Only people can receive an offer. One offer can be pending per pair, and a replacement
+  makes the old card unavailable. The original card shows the answer. A decline leaves
+  the owner free to offer the chats to someone else.
+  Acceptance transfers both chats under the base to the same account when both exist.
+  The former owner becomes a member and can leave. If the owner leaves without a
+  transfer, the removal decision covers both chats when both exist. The ownership-offer
+  protocol and recipient flow are still open.
+- **Group and channel creation, chosen by the author.** A base of 1–24 lowercase ASCII
+  characters uses the account username character rules and reserves both `<base>_group`
+  and `<base>_channel`. A base may itself end with a reserved suffix. An existing chat owner
+  can create its counterpart and becomes its sole owner.
+  The base remains reserved until the last chat in the pair is removed. Usernames cannot
+  be renamed in this pass. Findable chats appear in directory searches by username or
+  display name. Private chats reserve their usernames without appearing in the directory.
+- **Creation uses the username as its only required user input, chosen by the author.** The
+  optional display name, bio, rules, links and options are saved in the creation transaction.
+  The base is the default display name. A new chat starts with its creator. Setting a photo
+  and adding or inviting members are separate actions.
+  The creation receipt stays until the creating account is removed. An exact retry returns the original chat ID,
+  even after deletion. A retry with different input under the same action ID is refused.
 - **When the last owner leaves, the group or channel is removed for everyone.** So a group
   always has an owner, and the last member to leave is always its owner.
 - **Leaving a group or channel means not seeing it** until joining again. **On rejoining, a
@@ -1754,10 +1776,10 @@ about groups and channels stands; this section adds what the author decides as t
   `thread_seq`, each with the presence byte the others use, chosen by the author.** No version moves, as
   there is no production, and `core/tests/protocol.rs` pins the new bytes. Mentions stay inside the
   ciphertext.
-- **Creating one extends `POST /api/v1/chats`, chosen by the author:** `{type: "group"|"channel",
-  topics?, findable?}` -> `{chat}`. The creator's device builds the MLS group and uploads epoch 0's group
-  info as a direct chat's start does, then adds the chosen people in one add commit, with the sealed
-  profile and options.
+- **Creation uses one WebSocket request, chosen by the author.** Core prepares and durably
+  saves the new chat ID, initial MLS state, and exact `create_group` frame before sending.
+  The server claims the username and publishes the chat in one SQLite transaction. It creates
+  no temporary username hold.
 - **A membership change that touches MLS is a commit carrying a readable action, chosen by the author:**
   a commit (`send`, kind 3) gains `action` `{add|remove, account_list}`, letting a request in
   being an add. A commit that only finishes in MLS what a leave or an ended device already did carries
@@ -1787,7 +1809,8 @@ about groups and channels stands; this section adds what the author decides as t
   noted, with its REST route beside it, all under `/api/v1`:
 
   ```
-  POST /chats {type, topics?, findable?} -> chat
+  create_group {ref, chat, chat_type, username, topics, findable, group_info,
+                profile, chat_key, options, wrap_list}       WebSocket only
   chat_remove {ref, chat}                     DEL  /chats/{id}                       owners
   leave {ref, chat}                           POST /chats/{id}/leave
   chat_role {ref, chat, account, role}        PUT  /chats/{id}/members/{account}/role   owners
@@ -2230,8 +2253,8 @@ storage adapters.
   photos, options and discoverability, create or change topics and moderators, add or remove members,
   change roles, send or answer invitations, request or moderate joins, leave and delete chats.
   Short-lived ids are requested when the queued work is ready.
-- Group and channel creation stays interactive in this release. In a later release, make it atomic
-  through changes to the creation process with the existing creation protocol.
+- Group and channel creation uses the durable outbox. The outbox job's ID is the chat ID.
+  Exact retries reuse the saved frame and initial MLS state.
 - **Durable agent management:** edit an agent's name, permissions, profile or photo, revoke its
   token and disable the agent. Agent creation and token renewal stay interactive because they
   return recovery words or credentials.

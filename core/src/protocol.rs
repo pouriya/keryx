@@ -1,9 +1,9 @@
 //! Wire types: what WebSocket and REST carry.
 //!
 //! JSON, the same on both. Every frame has a `type`. A request's `ref` is a ULID the client makes,
-//! which the server holds in memory only for that request and sends back in its answer. What is
-//! saved goes by its sequence id, so the server never stores a client's ULID. Binary fields are standard base64, ULIDs are text, and kinds are the schema's numbers. Unknown
-//! fields are ignored, because a new optional field does not bump the version.
+//! which the server holds in memory for that request and sends back in its answer. Creation
+//! actions have a separate durable ID. Binary fields are standard base64, ULIDs are text, and
+//! kinds are the schema's numbers. Unknown fields are ignored.
 
 use crate::ulid::Ulid;
 use base64ct::{Base64, Encoding};
@@ -157,6 +157,28 @@ numbered!(
         Channel = 3,
     }
 );
+
+impl ChatType {
+    /// Validates a group or channel username and returns its shared base.
+    pub fn username_base(self, username: &str) -> Option<&str> {
+        let suffix = match self {
+            Self::Group => "_group",
+            Self::Channel => "_channel",
+            Self::SelfChat | Self::Direct => return None,
+        };
+        let base = username.strip_suffix(suffix)?;
+        let mut bytes = base.bytes();
+        if !(1..=24).contains(&base.len())
+            || !bytes
+                .next()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            || !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return None;
+        }
+        Some(base)
+    }
+}
 
 /// Everything about a message that its device vouches for, apart from its body. The server
 /// assigns the sequence id afterwards, so it cannot be here.
@@ -339,6 +361,13 @@ pub struct ScriptClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
+    /// Publishes an initialized group or channel. Retries reuse the chat ID and body.
+    CreateGroup {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        #[serde(flatten)]
+        group: Box<CreateGroupBody>,
+    },
     Send(Box<SendFrame>),
     WelcomeReceived {
         welcome: Ulid,
@@ -1571,6 +1600,8 @@ impl MessageFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatItem {
     pub chat: Ulid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     #[serde(rename = "type")]
     pub chat_type: ChatType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2017,6 +2048,7 @@ pub struct FindableItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundChat {
     pub chat: Ulid,
+    pub username: String,
     #[serde(rename = "type")]
     pub chat_type: ChatType,
     pub name: String,
@@ -2887,6 +2919,21 @@ pub struct CreateChatBody {
     /// Listed in the directory from the start, under this name and bio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findable: Option<FindableItem>,
+}
+
+/// One atomic group or channel creation. The client saves the exact body before sending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateGroupBody {
+    pub chat: Ulid,
+    pub chat_type: ChatType,
+    pub username: String,
+    pub topics: Option<bool>,
+    pub findable: Option<FindableItem>,
+    pub group_info: Bytes,
+    pub profile: ChatProfileBody,
+    pub chat_key: Bytes,
+    pub options: Option<ChatOptions>,
+    pub wrap_list: Vec<WrapItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

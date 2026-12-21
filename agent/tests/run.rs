@@ -532,11 +532,11 @@ fn a_thread_root_is_kept_even_if_it_exceeds_the_background_budget() {
              [[wake]]\nevent = [\"message\"]\nscript = {rule:?}\naction = \"wake\"\n"
         ),
     );
-    world.owner.send("group Crew helper_agent");
+    let new_chat = created_group(&mut world.owner, "group crew_group Crew", "helper_agent");
     let requests = world.llm.wait_for(1);
     let chat = chat_of(&requests[0]);
     assert_ne!(chat, world.chat);
-    world.owner.expect("chat ");
+    assert_eq!(chat, new_chat);
     world.agent.wait_log("\"message\":\"a wake ended\"", 1);
     let root = format!("root {}", "x".repeat(1024));
     world.owner.send(&format!("use {chat}"));
@@ -684,12 +684,16 @@ fn a_failing_wake_rule_can_open_the_owners_chat_to_report_each_failure() {
     assert!(owner.pump(500, "msg ").is_empty());
 }
 
-/// The new group or channel's ID once the owner device has its keys.
-fn created_group(owner: &mut Drive, command: &str) -> String {
+/// Creates the chat and adds the people in a separate request.
+fn created_group(owner: &mut Drive, command: &str, members: &str) -> String {
+    owner.pump(100, "chat ");
     owner.pump(100, "ready ");
     owner.send(command);
-    owner.expect("chat ");
-    owner.expect("ready ")[6..].to_string()
+    let chat = owner.expect("chat ")[5..].to_string();
+    owner.expect(&format!("ready {chat}"));
+    owner.send(&format!("add {members}"));
+    owner.expect("add asked");
+    chat
 }
 
 #[test]
@@ -706,7 +710,7 @@ fn default_wakes_follow_group_membership_and_require_addressing_in_channels() {
     );
     world.agent.wait_log("\"message\":\"a wake ended\"", 1);
 
-    let group = created_group(&mut world.owner, "group Crew helper_agent");
+    let group = created_group(&mut world.owner, "group crew_group Crew", "helper_agent");
     world.owner.send(&format!("use {group}"));
     world.owner.expect("using ");
     world.owner.send("say small group message");
@@ -751,7 +755,11 @@ fn default_wakes_follow_group_membership_and_require_addressing_in_channels() {
     );
     world.agent.wait_log("\"message\":\"a wake ended\"", 4);
 
-    let channel = created_group(&mut world.owner, "channel Updates helper_agent");
+    let channel = created_group(
+        &mut world.owner,
+        "channel updates_channel Updates",
+        "helper_agent",
+    );
     world.owner.send(&format!("use {channel}"));
     world.owner.expect("using ");
     world.owner.send("say channel announcement");
@@ -781,7 +789,11 @@ fn a_custom_rule_must_opt_in_to_unaddressed_group_messages() {
         .owner
         .send("say configured rules replace the direct default");
     world.owner.expect("sent");
-    let chat = created_group(&mut world.owner, "group Crew helper_agent sara");
+    let chat = created_group(
+        &mut world.owner,
+        "group crew_group Crew",
+        "helper_agent sara",
+    );
     world.owner.send(&format!("use {chat}"));
     world.owner.expect("using ");
     world.owner.send("say filtered by the address requirement");
@@ -815,7 +827,7 @@ fn group_events_wake_on_being_added_and_on_mentions() {
         "[[wake]]\nevent = [\"added\"]\naction = \"wake\"\n\
          [[wake]]\nchat_type = [\"group\"]\nmentions_me = true\naction = \"wake\"\n",
     );
-    world.owner.send("group Crew helper_agent");
+    let new_chat = created_group(&mut world.owner, "group crew_group Crew", "helper_agent");
     let requests = world.llm.wait_for(1);
     let events = events_of(&requests[0]).unwrap();
     let group = events["group_list"][0]["chat"]
@@ -823,6 +835,7 @@ fn group_events_wake_on_being_added_and_on_mentions() {
         .unwrap()
         .to_string();
     assert_ne!(group, world.chat, "the wake is still for the direct chat");
+    assert_eq!(group, new_chat);
     let first = &events["group_list"][0];
     assert_eq!(first["chat"], group);
     assert_eq!(first["chat_type"], "group");

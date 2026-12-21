@@ -119,6 +119,7 @@ private val tile = Color(0xFF2A436B)
 /** A group's or channel's state from the chat list, kept as core sends it. */
 internal data class GroupInfo(
     val type: Int,
+    val username: String?,
     val role: String?,
     val topicsOn: Boolean,
     val topicIds: List<String>,
@@ -174,6 +175,7 @@ internal class GroupState {
 
     /** A new chat made here, by its name, until core says its id. */
     var creating by mutableStateOf<String?>(null)
+    var creationFailure by mutableStateOf<Event.Outbox?>(null)
 
     /** The chat just made here, tinted on the list until it is opened or the list is left. */
     var fresh by mutableStateOf<String?>(null)
@@ -260,6 +262,7 @@ internal class GroupState {
                     infos[item.chat] =
                         GroupInfo(
                             item.type,
+                            item.username,
                             item.role,
                             item.topics_on,
                             item.topic_list,
@@ -423,6 +426,7 @@ internal class GroupState {
         slowUntil.clear()
         unread = Unread()
         creating = null
+        creationFailure = null
         fresh = null
         refusal = null
     }
@@ -1494,153 +1498,116 @@ internal fun Spinner(color: Color) {
 internal fun shortTime(at: Long): String =
     DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()))
 
-/** What step 1 of making a group or channel set, kept while step 2 is open, so Back keeps it. */
+/** The username and optional profile of a new group or channel. */
 internal data class NewChat(
     val type: Int,
+    val usernameBase: String = "",
     val name: String = "",
     val bio: String = "",
+    val rules: String = "",
     val links: List<ProfileLink> = emptyList(),
     val topics: Boolean = false,
     val findable: Boolean = false,
     val switches: Switches = Switches(),
-    val photo: Bitmap? = null,
-)
+) {
+    val suffix: String get() = if (type == TYPE_CHANNEL) "_channel" else "_group"
+    val username: String get() = usernameBase + suffix
+}
 
-/**
- * Making a group or channel, in two steps as drawn: the name first with everything else optional,
- * then people if you want, Create there even with nobody picked, chosen by the author.
- */
+/** Creates the chat with its owner. Add people is available inside the chat. */
 @Composable
 internal fun CreateSheet(
     type: Int,
     topicsDefault: Boolean,
-    me: String?,
-    people: Map<String, AccountBrief>,
-    known: List<String>,
-    found: List<AccountBrief>,
-    onSearch: (String) -> Unit,
+    creating: Boolean,
+    failure: Event.Outbox?,
     onClose: () -> Unit,
-    onCreate: (NewChat, List<String>) -> Unit,
+    onCreate: (NewChat) -> Unit,
 ) {
     val ink = ink()
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf(NewChat(type, topics = topicsDefault)) }
-    var step by remember { mutableIntStateOf(1) }
     var more by remember { mutableStateOf(false) }
-    var cropping by remember { mutableStateOf<Bitmap?>(null) }
     var slowPicking by remember { mutableStateOf(false) }
-    val picked = remember { mutableStateListOf<String>() }
-    var query by remember { mutableStateOf("") }
-    val picker =
-        rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) scope.launch { cropping = withContext(Dispatchers.IO) { forCrop(context, uri) } }
-        }
-    LaunchedEffect(query) {
-        delay(300)
-        onSearch(query.trim())
-    }
-    val source = cropping
-    if (source != null) {
-        BackHandler { cropping = null }
-        Crop(source, { cropping = null }) { square ->
-            cropping = null
-            draft = draft.copy(photo = square)
-        }
-        return
-    }
     val channel = type == TYPE_CHANNEL
     val kit = kit()
-    if (step == 1) {
-        Over(onClose) {
-            val ready = draft.name.trim().isNotEmpty()
-            PageBar(stringResource(if (channel) R.string.channel_new else R.string.group_new), ink, onClose) {
-                BarWord(stringResource(R.string.group_next), ready) { step = 2 }
-            }
-            Column(
-                Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(64.dp)
-                            .clip(CircleShape)
-                            .background(kit.tint)
-                            .clickable(role = Role.Button) {
-                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        val photo = draft.photo
-                        if (photo != null) {
-                            Image(remember(photo) { photo.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        } else {
-                            Glyph(Glyphs.cam, kit.accent, 26.dp)
-                        }
-                    }
-                    Field(
-                        draft.name,
-                        { draft = draft.copy(name = it) },
-                        stringResource(if (channel) R.string.channel_name else R.string.group_name),
-                        ink,
-                        Modifier.padding(start = 12.dp).weight(1f),
-                        max = GROUP_NAME_MAX,
-                        count = true,
-                    )
-                }
-                Field(
-                    draft.bio,
-                    { draft = draft.copy(bio = it) },
-                    stringResource(R.string.group_bio),
-                    ink,
-                    single = false,
-                    max = GROUP_BIO_MAX,
-                )
-                Links(draft.links, ink, kit.ground) { draft = draft.copy(links = it) }
-                GroupCard(null, ink, kit.ground, Modifier) {
-                    SwitchLine(stringResource(R.string.group_topics), stringResource(R.string.group_topics_help), draft.topics, ink) {
-                        draft = draft.copy(topics = it)
-                    }
-                    SwitchLine(stringResource(R.string.group_findable), stringResource(R.string.group_findable_help), draft.findable, ink) {
-                        draft = draft.copy(findable = it)
-                    }
-                    val moreLine =
-                        @Composable {
-                            ValueLine(
-                                stringResource(R.string.group_more),
-                                null,
-                                ink,
-                                help = if (more) null else stringResource(R.string.group_more_help),
-                                trailing = { Glyph(if (more) GroupGlyphs.up else GroupGlyphs.down, ink.muted, 18.dp) },
-                            ) { more = !more }
-                        }
-                    if (more) {
-                        OptionLines(type, draft.switches, ink, head = moreLine, onChange = { draft = draft.copy(switches = it) }) {
-                            slowPicking = true
-                        }
-                    } else {
-                        moreLine()
-                    }
-                }
-            }
+    Over(onClose) {
+        val ready = !creating && draft.usernameBase.matches(Regex("[a-z_][a-z0-9_]{0,23}"))
+        PageBar(stringResource(if (channel) R.string.channel_new else R.string.group_new), ink, onClose) {
+            BarWord(stringResource(R.string.group_create), ready) { onCreate(draft) }
         }
-    } else {
-        Over({ step = 1 }) {
-            PageBar(
-                stringResource(R.string.group_add_people),
-                ink,
-                { step = 1 },
-                sub =
-                    if (picked.isEmpty()) {
-                        stringResource(R.string.group_just_you)
-                    } else {
-                        pluralStringResource(R.plurals.group_picked, picked.size, picked.size)
-                    },
-            ) {
-                BarWord(stringResource(R.string.group_create), true) { onCreate(draft, picked.toList()) }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.group_username), color = ink.text, fontSize = 14.sp)
+                SuffixedUsername(draft.usernameBase, draft.suffix, 24, !creating) {
+                    draft = draft.copy(usernameBase = it)
+                }
+                Text(stringResource(R.string.group_username_help), color = ink.muted, fontSize = 12.sp)
+                val issue =
+                    when {
+                        creating -> stringResource(R.string.queue_queued)
+                        failure?.failureCode() == "username_taken" -> stringResource(R.string.setup_username_taken)
+                        failure?.failureCode() == "bad_username" -> stringResource(R.string.group_username_help)
+                        failure != null ->
+                            failure.status.error?.let { stringResource(storageLabel(it)) }
+                                ?: stringResource(R.string.queue_failed, failure.failureCode().orEmpty())
+                        else -> null
+                    }
+                if (issue != null) Text(issue, color = if (creating) ink.muted else kit.red, fontSize = 13.sp)
             }
-            PeoplePicker(me, people, known, found, picked, query, { query = it }, ink, Modifier.weight(1f))
+            Field(
+                draft.name,
+                { draft = draft.copy(name = it) },
+                stringResource(R.string.group_optional_display_name),
+                ink,
+                max = GROUP_NAME_MAX,
+                count = true,
+            )
+            Field(
+                draft.bio,
+                { draft = draft.copy(bio = it) },
+                stringResource(R.string.group_bio),
+                ink,
+                single = false,
+                max = GROUP_BIO_MAX,
+            )
+            Links(draft.links, ink, kit.ground) { draft = draft.copy(links = it) }
+            Field(
+                draft.rules,
+                { draft = draft.copy(rules = it) },
+                stringResource(R.string.topic_rules_hint),
+                ink,
+                single = false,
+                max = RULES_MAX,
+                height = 84.dp,
+            )
+            GroupCard(null, ink, kit.ground, Modifier) {
+                SwitchLine(stringResource(R.string.group_topics), stringResource(R.string.group_topics_help), draft.topics, ink) {
+                    draft = draft.copy(topics = it)
+                }
+                SwitchLine(stringResource(R.string.group_findable), stringResource(R.string.group_findable_help), draft.findable, ink) {
+                    draft = draft.copy(findable = it)
+                }
+                val moreLine =
+                    @Composable {
+                        ValueLine(
+                            stringResource(R.string.group_more),
+                            null,
+                            ink,
+                            help = if (more) null else stringResource(R.string.group_more_help),
+                            trailing = { Glyph(if (more) GroupGlyphs.up else GroupGlyphs.down, ink.muted, 18.dp) },
+                        ) { more = !more }
+                    }
+                if (more) {
+                    OptionLines(type, draft.switches, ink, head = moreLine, onChange = { draft = draft.copy(switches = it) }) {
+                        slowPicking = true
+                    }
+                } else {
+                    moreLine()
+                }
+            }
         }
     }
     if (slowPicking) {
@@ -2099,8 +2066,17 @@ private fun MainGroupPage(
             if (asking == null) saving.Status(ink)
             val bio = profile?.bio?.takeIf { it.isNotBlank() }
             val links = profile?.link_list.orEmpty()
-            if (bio != null || links.isNotEmpty()) {
+            if (info?.username != null || bio != null || links.isNotEmpty()) {
                 GroupCard(stringResource(R.string.group_about), ink) {
+                    if (info?.username != null) {
+                        Text(
+                            "@${info.username}",
+                            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            color = ink.muted,
+                            fontSize = 14.sp,
+                            style = TextStyle(textDirection = TextDirection.Ltr),
+                        )
+                    }
                     if (bio != null) {
                         Text(
                             bio,
@@ -3325,6 +3301,7 @@ internal fun FoundPage(
     chat: String,
     type: Int,
     name: String,
+    username: String?,
     bio: String?,
     onBack: () -> Unit,
 ) {
@@ -3347,6 +3324,9 @@ internal fun FoundPage(
         Box(Modifier.fillMaxWidth().weight(1f)) {
             MiddleCard(chat, name, findable, ink) {
                 if (!noting) saving.Status(ink)
+                if (username != null) {
+                    Text("@$username", color = ink.muted, fontSize = 14.sp, style = TextStyle(textDirection = TextDirection.Ltr))
+                }
                 if (!bio.isNullOrBlank()) Quote(bio, ink)
                 when (asked?.state) {
                     "waiting" -> {

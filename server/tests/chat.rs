@@ -16,11 +16,12 @@ use keryx_core::graph::Graph;
 use keryx_core::mls::{AccountWrap, Commit, Device};
 use keryx_core::protocol::{
     Ack, Answer, Audience, Bytes, CallEvent, CallEventKind, CallOutcome, ChatAction, ChatEvent,
-    ChatFolders, ChatOptions, ChatRole, ChatType, ClientFrame, ContentKind, FolderItem,
-    FolderSuggestion, GENERAL_TOPIC, Header, InvitationItem, InvitationShown, Kind, KvChange,
-    KvItem, LineAction, MessageFrame, PresenceItem, PresenceState, ProfileKeyShare, ProfileLink,
-    Question, RequestItem, RequestState, ScriptClaimAction, SendFrame, ServerFrame, Suggestion,
-    SyncPosition, TimesItem, TopicName, TopicOptionsBody, TopicWrite, WelcomeItem, WrapItem,
+    ChatFolders, ChatOptions, ChatProfileBody, ChatProfilePlain, ChatRole, ChatType, ClientFrame,
+    ContentKind, CreateGroupBody, FindableItem, FolderItem, FolderSuggestion, GENERAL_TOPIC,
+    Header, InvitationItem, InvitationShown, Kind, KvChange, KvItem, LineAction, MessageFrame,
+    PresenceItem, PresenceState, ProfileKeyShare, ProfileLink, Question, RequestItem, RequestState,
+    ScriptClaimAction, SendFrame, ServerFrame, Suggestion, SyncPosition, TimesItem, TopicName,
+    TopicOptionsBody, TopicWrite, WelcomeItem, WrapItem,
 };
 use keryx_core::ulid::Ulid;
 use person::{
@@ -6312,24 +6313,248 @@ fn make_group(
         server,
         Command::CreateChat {
             chat_type,
-            name: "  Apollo  ".to_string(),
+            username: if chat_type == ChatType::Channel {
+                "apollo_channel"
+            } else {
+                "apollo_group"
+            }
+            .to_string(),
+            name: Some("  Apollo  ".to_string()),
             bio: Some("The moon team".to_string()),
             link_list: Vec::new(),
-            account_list: account_list.clone(),
+            rules: None,
             topics: None,
             findable: false,
             options: ChatOptions::default(),
-            photo: None,
-            note: None,
         },
     );
     let chat = ready_chat(sara, server);
     if !account_list.is_empty() {
+        sara.command(
+            server,
+            Command::AddMembers {
+                chat,
+                account_list,
+                note: None,
+            },
+        );
         // The add commit carries the profile sealed for the new people, and a text's `sent` comes
         // after the commit's on the same socket, so the add has landed.
         send_text(sara, server, chat, "made");
     }
     chat
+}
+
+fn prepared_group(person: &mut Person, chat_type: ChatType, username: &str) -> CreateGroupBody {
+    let chat = reference();
+    let created = person
+        .device
+        .create_chat(chat, Ulid::now(), std::slice::from_ref(&person.key))
+        .unwrap();
+    person.device.new_chat_key(chat).unwrap();
+    let (_, key) = person.device.share_chat_key(chat).unwrap();
+    let name = chat_type.username_base(username).unwrap().to_string();
+    let plain = serde_json::to_vec(&ChatProfilePlain {
+        name: name.clone(),
+        rules: Some("Discuss work here.".to_string()),
+        ..ChatProfilePlain::default()
+    })
+    .unwrap();
+    let (sealed, signature) = person.device.seal_chat_profile(chat, None, &plain).unwrap();
+    CreateGroupBody {
+        chat,
+        chat_type,
+        username: username.to_string(),
+        topics: Some(true),
+        findable: Some(FindableItem { name, bio: None }),
+        group_info: Bytes(created.group_info),
+        profile: ChatProfileBody {
+            sealed: Bytes(sealed),
+            signature: Bytes(signature.to_vec()),
+            photo: None,
+        },
+        chat_key: Bytes(key),
+        options: Some(ChatOptions {
+            slow_mode: Some(30),
+            ..ChatOptions::default()
+        }),
+        wrap_list: created
+            .wrap_list
+            .into_iter()
+            .map(|wrap| WrapItem {
+                account: wrap.account,
+                wrapped: Bytes(wrap.wrapped.to_vec()),
+            })
+            .collect(),
+    }
+}
+
+fn publish_group(socket: &mut Socket, group: &CreateGroupBody) -> ServerFrame {
+    let reference = reference();
+    socket.request(
+        &ClientFrame::CreateGroup {
+            reference,
+            group: Box::new(group.clone()),
+        },
+        reference,
+    )
+}
+
+#[test]
+fn group_creation_commits_its_initial_state_and_exact_retry_cannot_recreate_it() {
+    let server = open_server();
+    let mut sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let mut socket = connect(&server, &sara.token);
+    let group = prepared_group(&mut sara, ChatType::Group, "apollo_group");
+    let database = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_chat_creation BEFORE INSERT ON chat_creation
+         BEGIN SELECT RAISE(ABORT, 'test late creation failure'); END;",
+        )
+        .unwrap();
+    assert_refused(publish_group(&mut socket, &group), "internal");
+    for table in [
+        "conversation",
+        "member",
+        "topic",
+        "mls_group",
+        "conversation_profile",
+        "epoch_key",
+        "chat_event",
+        "message",
+        "chat_creation",
+    ] {
+        let column = match table {
+            "conversation" => "id",
+            "chat_creation" => "chat_id",
+            _ => "conversation_id",
+        };
+        let rows: i64 = database
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                [group.chat.bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "rows left in {table}");
+    }
+    database
+        .execute_batch("DROP TRIGGER fail_chat_creation;")
+        .unwrap();
+    done(publish_group(&mut socket, &group));
+    done(publish_group(&mut socket, &group));
+    let mut changed_group = group.clone();
+    changed_group.topics = Some(false);
+    assert_refused(
+        publish_group(&mut socket, &changed_group),
+        "creation_conflict",
+    );
+    let item = chat_item(&mut socket, group.chat);
+    assert_eq!(item.username.as_deref(), Some("apollo_group"));
+    assert_eq!(item.role, Some(ChatRole::Owner));
+    assert_eq!(item.epoch, Some(0));
+    assert_eq!(item.last_seq, Some(1));
+    assert!(item.topics_on);
+    assert_eq!(item.topic_setting_list[0].topic, GENERAL_TOPIC);
+    assert_eq!(item.profile.unwrap().sealed, group.profile.sealed);
+    assert_eq!(item.options.unwrap().slow_mode, Some(30));
+    let route = format!("/api/v1/chats/{}/wraps", group.chat);
+    let (status, reply) = server.call("GET", &route, Some(&sara.token), None);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["data"]["wrap_list"].as_array().unwrap().len(), 1);
+    let reference = reference();
+    done(socket.request(
+        &ClientFrame::ChatRemove {
+            reference,
+            chat: group.chat,
+        },
+        reference,
+    ));
+    done(publish_group(&mut socket, &group));
+    let resurrected: bool = database
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM conversation WHERE id = ?1)",
+            [group.chat.bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!resurrected);
+}
+
+#[test]
+fn group_and_channel_suffixes_share_one_owner_and_private_names_stay_out_of_search() {
+    let server = open_server();
+    let mut sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let mut babak = sign_up(&server, "babak_x", BABAK_WORDS);
+    let mut sara_socket = connect(&server, &sara.token);
+    let mut babak_socket = connect(&server, &babak.token);
+    let mut group = prepared_group(&mut sara, ChatType::Group, "north_group_group");
+    group.findable = None;
+    let other = prepared_group(&mut babak, ChatType::Channel, "north_group_channel");
+    done(publish_group(&mut sara_socket, &group));
+    assert_refused(publish_group(&mut babak_socket, &other), "username_taken");
+    let (status, reply) = server.call(
+        "GET",
+        "/api/v1/accounts?search=north_group_group",
+        Some(&babak.token),
+        None,
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["data"]
+            .get("chat_list")
+            .is_none_or(|list| list == &json!([]))
+    );
+    let own = prepared_group(&mut sara, ChatType::Channel, "north_group_channel");
+    done(publish_group(&mut sara_socket, &own));
+    let (_, reply) = server.call(
+        "GET",
+        "/api/v1/accounts?search=north_group_channel",
+        Some(&babak.token),
+        None,
+    );
+    assert_eq!(
+        reply["data"]["chat_list"][0]["username"],
+        "north_group_channel"
+    );
+    for chat in [group.chat, own.chat] {
+        let reference = reference();
+        done(sara_socket.request(&ClientFrame::ChatRemove { reference, chat }, reference));
+        if chat == group.chat {
+            assert_refused(publish_group(&mut babak_socket, &other), "username_taken");
+        }
+    }
+    done(publish_group(&mut babak_socket, &other));
+}
+
+#[test]
+fn group_and_channel_creation_racing_for_one_base_cannot_split_its_ownership() {
+    let server = open_server();
+    let mut sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let mut babak = sign_up(&server, "babak_x", BABAK_WORDS);
+    let mut sara_socket = connect(&server, &sara.token);
+    let mut babak_socket = connect(&server, &babak.token);
+    let group = prepared_group(&mut sara, ChatType::Group, "shared_group");
+    let channel = prepared_group(&mut babak, ChatType::Channel, "shared_channel");
+    let start = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            start.wait();
+            publish_group(&mut sara_socket, &group)
+        });
+        let b = scope.spawn(|| {
+            start.wait();
+            publish_group(&mut babak_socket, &channel)
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    match (a, b) {
+        (ServerFrame::Done { .. }, refused) | (refused, ServerFrame::Done { .. }) => {
+            assert_refused(refused, "username_taken");
+        }
+        replies => panic!("Exactly one account should claim the shared base: {replies:?}"),
+    }
 }
 
 /// Sends a text and waits until the server stored it, reading whatever came before its answer.
@@ -7300,25 +7525,6 @@ fn group_photo(size: usize, seed: u8) -> PhotoInput {
     }
 }
 
-/// Sara makes a group with Babak in it, with this photo.
-fn group_with_photo(sara: &mut App, server: &Server, babak: Ulid, photo: PhotoInput) {
-    sara.command(
-        server,
-        Command::CreateChat {
-            chat_type: ChatType::Group,
-            name: "Apollo".to_string(),
-            bio: None,
-            link_list: Vec::new(),
-            account_list: vec![babak],
-            topics: None,
-            findable: false,
-            options: ChatOptions::default(),
-            photo: Some(photo),
-            note: None,
-        },
-    );
-}
-
 fn chat_profile_seen(
     app: &mut App,
     server: &Server,
@@ -7346,16 +7552,27 @@ fn chat_photo_bytes(app: &mut App, server: &Server, chat: Ulid) -> (Ulid, Vec<u8
 }
 
 #[test]
-fn a_group_photo_goes_up_before_its_people_and_a_failed_one_leaves_the_group_without_it() {
+fn a_group_photo_is_added_after_creation_and_a_failed_replacement_preserves_it() {
     let server = open_server();
     let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
     let mut babak = App::sign_up(&server, "babak_x", BABAK_WORDS);
 
-    // The photo went up before Babak was added, so the first profile he opens names it.
-    let first = group_photo(3000, 1);
-    group_with_photo(&mut sara, &server, babak.id(), first.clone());
-    let chat = ready_chat(&mut sara, &server);
+    let chat = make_group(&mut sara, &server, ChatType::Group, vec![babak.id()]);
     ready_in(&mut babak, &server, chat);
+    assert!(
+        chat_profile_seen(&mut babak, &server, chat, |_| true)
+            .photo
+            .is_none()
+    );
+    let first = group_photo(3000, 1);
+    sara.command(
+        &server,
+        Command::ChatPhoto {
+            chat,
+            jpeg: first.jpeg.clone(),
+            thumbnail: first.thumbnail,
+        },
+    );
     let profile = chat_profile_seen(&mut babak, &server, chat, |profile| profile.photo.is_some());
     let shown = profile.photo.unwrap();
     assert!(!shown.blurhash.is_empty());
@@ -7413,28 +7630,8 @@ fn a_group_photo_goes_up_before_its_people_and_a_failed_one_leaves_the_group_wit
     );
     assert_eq!(refused, "no_such_file");
 
-    // A photo that fails while a group is made, in core or on the server, is only reported: the
-    // group is still made, and its people read a profile without one.
-    let self_chat = sara.self_chat;
-    let mut made_list = vec![chat];
-    for (size, seed) in [(chunk + 1, 5), (chunk, 6)] {
-        group_with_photo(&mut sara, &server, babak.id(), group_photo(size, seed));
-        sara.wait(
-            &server,
-            |event| matches!(event, Event::Error { code, .. } if code == "photo_failed"),
-        );
-        let Event::ChatReady { chat: made } = sara.wait(
-            &server,
-            |event| matches!(event, Event::ChatReady { chat } if !made_list.contains(chat) && Some(*chat) != self_chat),
-        ) else {
-            unreachable!();
-        };
-        made_list.push(made);
-        ready_in(&mut babak, &server, made);
-        let profile = chat_profile_seen(&mut babak, &server, made, |_| true);
-        assert_eq!(profile.name, "Apollo");
-        assert_eq!(profile.photo, None);
-    }
+    let (_, bytes) = chat_photo_bytes(&mut babak, &server, chat);
+    assert_eq!(bytes, second.jpeg);
 }
 
 #[test]
@@ -7446,15 +7643,14 @@ fn a_findable_group_is_asked_to_join_and_its_asker_let_in() {
         &server,
         Command::CreateChat {
             chat_type: ChatType::Channel,
-            name: "News".to_string(),
+            username: "news_channel".to_string(),
+            name: Some("News".to_string()),
             bio: None,
             link_list: Vec::new(),
-            account_list: Vec::new(),
+            rules: None,
             topics: None,
             findable: true,
             options: ChatOptions::default(),
-            photo: None,
-            note: None,
         },
     );
     let chat = ready_chat(&mut sara, &server);
@@ -7562,18 +7758,25 @@ fn removing_a_chat_takes_its_join_requests_and_invitations_from_those_waiting() 
         &server,
         Command::CreateChat {
             chat_type: ChatType::Group,
-            name: "Apollo".to_string(),
+            username: "apollo_group".to_string(),
+            name: Some("Apollo".to_string()),
             bio: None,
             link_list: Vec::new(),
-            account_list: vec![mina.id()],
+            rules: None,
             topics: None,
             findable: true,
             options: ChatOptions::default(),
-            photo: None,
-            note: None,
         },
     );
     let chat = ready_chat(&mut sara, &server);
+    sara.command(
+        &server,
+        Command::AddMembers {
+            chat,
+            account_list: vec![mina.id()],
+            note: None,
+        },
+    );
     mina.wait(
         &server,
         |event| matches!(event, Event::Invitation { chat: invited, invitation: Some(_) } if *invited == chat),
@@ -7688,18 +7891,25 @@ fn an_invitation_and_a_join_request_expire_from_both_sides_and_can_come_again() 
         &server,
         Command::CreateChat {
             chat_type: ChatType::Group,
-            name: "Apollo".to_string(),
+            username: "apollo_group".to_string(),
+            name: Some("Apollo".to_string()),
             bio: None,
             link_list: Vec::new(),
-            account_list: vec![mina.id()],
+            rules: None,
             topics: None,
             findable: true,
             options: ChatOptions::default(),
-            photo: None,
-            note: None,
         },
     );
     let chat = ready_chat(&mut sara, &server);
+    sara.command(
+        &server,
+        Command::AddMembers {
+            chat,
+            account_list: vec![mina.id()],
+            note: None,
+        },
+    );
     invited(&mut mina, &server, chat);
     babak.command(&server, Command::AskToJoin { chat, note: None });
     asked_seen(&mut babak, &server, chat, RequestState::Waiting);
@@ -8235,18 +8445,25 @@ fn a_new_device_of_someone_who_joined_by_invitation_reads_the_profile_from_the_w
         &server,
         Command::CreateChat {
             chat_type: ChatType::Group,
-            name: "Apollo".to_string(),
+            username: "apollo_group".to_string(),
+            name: Some("Apollo".to_string()),
             bio: Some("The moon team".to_string()),
             link_list: Vec::new(),
-            account_list: vec![mina.id()],
+            rules: None,
             topics: None,
             findable: false,
             options: ChatOptions::default(),
-            photo: None,
-            note: None,
         },
     );
     let chat = ready_chat(&mut sara, &server);
+    sara.command(
+        &server,
+        Command::AddMembers {
+            chat,
+            account_list: vec![mina.id()],
+            note: None,
+        },
+    );
     mina.wait(
         &server,
         |event| matches!(event, Event::Invitation { chat: invited, invitation: Some(_) } if *invited == chat),
