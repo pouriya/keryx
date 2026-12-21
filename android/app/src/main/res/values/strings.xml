@@ -802,6 +802,7 @@
     <string name="script_linked_device">Continues on the device that ran the previous request</string>
     <string name="script_other_active">Claimed on another device</string>
     <string name="script_wait_connection">Waiting to send</string>
+    <string name="script_confirming_send">Waiting to confirm what the server saved</string>
     <string name="script_wait_screen">Waiting for Keryx to be visible</string>
     <string name="script_other_completed">Completed on another device</string>
     <string name="script_auto_started">Started automatically on this device</string>

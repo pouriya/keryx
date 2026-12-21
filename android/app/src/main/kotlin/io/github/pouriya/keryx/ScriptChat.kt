@@ -212,7 +212,8 @@ private fun scriptStatus(state: ScriptCardState): String =
             ScriptPhase.Approval -> if (state.action?.type == "share_result") R.string.script_result_ready else R.string.script_approval
             ScriptPhase.OtherDevice -> R.string.script_other_active
             ScriptPhase.LinkedDevice -> R.string.script_linked_device
-            ScriptPhase.WaitingConnection -> R.string.script_wait_connection
+            ScriptPhase.WaitingConnection ->
+                if (state.status == "outcome_unknown") R.string.script_confirming_send else R.string.script_wait_connection
             ScriptPhase.WaitingScreen -> R.string.script_wait_screen
             ScriptPhase.Finished ->
                 when (state.result?.status ?: state.status) {

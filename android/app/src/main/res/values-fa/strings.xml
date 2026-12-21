@@ -801,6 +801,7 @@
     <string name="script_linked_device">ادامه روی دستگاهی انجام می‌شود که درخواست قبلی را اجرا کرد</string>
     <string name="script_other_active">در دستگاه دیگری پذیرفته شده</string>
     <string name="script_wait_connection">در انتظار ارسال</string>
+    <string name="script_confirming_send">در انتظار تأیید ذخیره شدن در سرور</string>
     <string name="script_wait_screen">در انتظار باز شدن کرییکس</string>
     <string name="script_other_completed">در دستگاه دیگری انجام شد</string>
     <string name="script_auto_started">اجرا روی این دستگاه خودکار شروع شد</string>

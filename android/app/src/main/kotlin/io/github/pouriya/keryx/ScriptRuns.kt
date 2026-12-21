@@ -592,22 +592,28 @@ internal class ScriptRuns(
     private fun outbox(event: Event.Outbox) {
         val key = actions[event.id] ?: return
         val run = runs[key] ?: return
-        val seq = event.status.seq
-        if (event.status.state == "succeeded" && seq != null) {
-            val result = run.result
-            if (result != null) {
-                device()?.let { completions[key] = ScriptCompletion(key.chat, key.seq, result.status, seq, it) }
-                recordResult(key, result, otherDevice = false)
-            } else {
-                outcome(event.id, buildJsonObject { put("seq", seq) })
+        when (event.status.state) {
+            "succeeded" -> {
+                val seq = event.status.seq ?: return
+                val result = run.result
+                if (result != null) {
+                    device()?.let { completions[key] = ScriptCompletion(key.chat, key.seq, result.status, seq, it) }
+                    recordResult(key, result, otherDevice = false)
+                } else {
+                    outcome(event.id, buildJsonObject { put("seq", seq) })
+                }
             }
-        } else if (event.status.state == "unsaved") {
-            card(key, ScriptPhase.WaitingConnection)
-        } else if (event.status.state == "failed" || event.status.state == "discarded" || event.status.state == "outcome_unknown") {
-            if (run.result != null) {
-                card(key, ScriptPhase.Finished, status = event.status.code ?: "script_error")
-            } else {
-                outcome(event.id, error = event.failureCode() ?: "script_action_failed")
+            "outcome_unknown" -> {
+                // Sync can still confirm this write. Keep waiting for its stable action ID.
+                card(key, ScriptPhase.WaitingConnection, status = "outcome_unknown")
+            }
+            "queued", "attempting", "retrying", "unsaved" -> card(key, ScriptPhase.WaitingConnection)
+            "failed", "discarded" -> {
+                if (run.result != null) {
+                    card(key, ScriptPhase.Finished, status = event.status.code ?: "script_error")
+                } else {
+                    outcome(event.id, error = event.failureCode() ?: "script_action_failed")
+                }
             }
         }
     }
