@@ -781,7 +781,7 @@ internal fun ChatScreen(
         }
     }
     if (scriptModes && scriptAgent != null) {
-        ScriptModeSheet(
+        ScriptModeDialog(
             scriptMode,
             scriptOwner,
             { scriptModes = false },

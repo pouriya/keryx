@@ -3,18 +3,20 @@ package io.github.pouriya.keryx
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -25,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
@@ -32,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -63,7 +67,6 @@ internal data class ScriptCardControls(
     val onPrevious: (Long) -> Unit,
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ScriptCard(
     request: ScriptRequest,
@@ -81,9 +84,16 @@ internal fun ScriptCard(
     val danger = if (isDark()) Color(0xFFFFADB6) else Color(0xFFA33A46)
     Column(modifier.padding(start = 11.dp, end = 11.dp, top = 10.dp, bottom = 5.dp)) {
         quote?.invoke()
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Glyph(Glyphs.script, accent, 15.dp)
-            Text(stringResource(R.string.script_request), color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Glyph(Glyphs.script, accent, 15.dp)
+                Text(stringResource(R.string.script_request), color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (!selecting) ScriptButton(stringResource(R.string.script_view), accent, onClick = controls.onRead)
         }
         state?.previous?.let { previous ->
             ScriptButton(stringResource(R.string.script_previous), accent, enabled = !selecting) { controls.onPrevious(previous) }
@@ -140,37 +150,48 @@ internal fun ScriptCard(
                 }
             }
         }
-        if (!selecting) {
-            androidx.compose.foundation.layout.FlowRow(
-                Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                ScriptButton(stringResource(R.string.script_view), accent, onClick = controls.onRead)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    when (state?.phase) {
-                        null, ScriptPhase.Ready, ScriptPhase.Retry -> {
-                            controls.onDeny?.let { ScriptButton(stringResource(R.string.script_deny), danger, onClick = it) }
+        if (selecting) {
+            Box(Modifier.fillMaxWidth().heightIn(min = 16.dp).clickable(onClick = onSelect))
+        } else {
+            when (state?.phase) {
+                null, ScriptPhase.Ready, ScriptPhase.Retry ->
+                    if (controls.onDeny != null || controls.onRun != null) {
+                        ScriptButtonRow(Modifier.padding(top = 8.dp)) {
+                            controls.onDeny?.let {
+                                ScriptButton(
+                                    stringResource(R.string.script_deny),
+                                    danger,
+                                    Modifier.weight(1f),
+                                    tinted = true,
+                                    onClick = it,
+                                )
+                            }
                             controls.onRun?.let {
                                 ScriptButton(
                                     stringResource(R.string.script_run),
                                     Color.White,
+                                    Modifier.weight(1f),
                                     primary = true,
                                     onClick = it,
                                 )
                             }
                         }
-                        ScriptPhase.Approval -> {
-                            ScriptButton(stringResource(R.string.script_stop), danger, onClick = controls.onStop)
-                            val label =
-                                if (state.action?.type == "share_result") R.string.script_review_result else R.string.script_review_action
-                            ScriptButton(stringResource(label), Color.White, primary = true, onClick = controls.onReview)
-                        }
-                        else -> Unit
+                    }
+                ScriptPhase.Approval -> {
+                    val label = if (state.action?.type == "share_result") R.string.script_review_result else R.string.script_review_action
+                    ScriptButtonRow(Modifier.padding(top = 8.dp)) {
+                        ScriptButton(
+                            stringResource(R.string.script_stop),
+                            danger,
+                            Modifier.weight(1f),
+                            tinted = true,
+                            onClick = controls.onStop,
+                        )
+                        ScriptButton(stringResource(label), Color.White, Modifier.weight(1f), primary = true, onClick = controls.onReview)
                     }
                 }
+                else -> Unit
             }
-        } else {
-            Box(Modifier.fillMaxWidth().heightIn(min = 16.dp).clickable(onClick = onSelect))
         }
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { stamp() }
@@ -222,27 +243,26 @@ internal fun ScriptModeChip(
     mode: ScriptMode,
     onClick: () -> Unit,
 ) {
-    val tone = accentText()
-    val shape = RoundedCornerShape(22.dp)
+    val ink = ink()
+    val shape = RoundedCornerShape(8.dp)
     Row(
         Modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.clip(shape).background(tone.copy(alpha = 0.10f)).border(1.dp, tone.copy(alpha = 0.25f), shape)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+            Modifier.clip(shape).border(1.dp, ink.muted.copy(alpha = 0.46f), shape).padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Glyph(Glyphs.script, tone, 15.dp)
             Text(
                 stringResource(mode.label()),
-                color = tone,
+                color = ink.text,
                 fontFamily = keryxVazir,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
             )
+            Glyph(GroupGlyphs.down, ink.muted, 14.dp)
         }
     }
 }
@@ -255,46 +275,82 @@ private fun ScriptMode.label(): Int =
     }
 
 @Composable
-internal fun ScriptModeSheet(
+internal fun ScriptModeDialog(
     mode: ScriptMode,
     ownsAgent: Boolean,
     onClose: () -> Unit,
     onMode: (ScriptMode) -> Unit,
 ) {
-    ScriptSheet(stringResource(R.string.script_mode), onClose) {
-        val ink = ink()
-        Text(stringResource(R.string.script_mode_device), color = ink.muted, fontSize = 13.sp)
-        for (option in listOf(ScriptMode.Restricted, ScriptMode.ReadOnly, ScriptMode.Auto)) {
-            val enabled = option != ScriptMode.Auto || ownsAgent
-            val chosen = option == mode
-            val tone = if (enabled) ink.text else ink.muted
-            val shape = RoundedCornerShape(12.dp)
-            Row(
-                Modifier.fillMaxWidth().clip(shape).background(accentText().copy(alpha = if (chosen) 0.10f else 0f))
-                    .semantics { selected = chosen }.clickable(enabled = enabled, role = Role.RadioButton) { onMode(option) }
-                    .padding(11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
+    val ink = ink()
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            Box(Modifier.matchParentSize().pointerInput(onClose) { detectTapGestures { onClose() } })
+            Box(
+                Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 24.dp, vertical = 16.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(stringResource(option.label()), color = tone, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                val shape = RoundedCornerShape(16.dp)
+                Column(
+                    Modifier.widthIn(max = 360.dp).fillMaxWidth().clip(shape).background(ink.page).border(1.dp, ink.line, shape)
+                        .verticalScroll(rememberScrollState()).padding(start = 16.dp, top = 6.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ScriptPanelTitle(stringResource(R.string.script_mode), onClose)
                     Text(
-                        stringResource(
-                            when {
-                                !enabled -> R.string.script_mode_owner
-                                option == ScriptMode.Restricted -> R.string.script_mode_restricted
-                                option == ScriptMode.ReadOnly -> R.string.script_mode_read
-                                else -> R.string.script_mode_auto
-                            },
-                        ),
+                        stringResource(R.string.script_mode_device),
+                        Modifier.padding(bottom = 4.dp),
                         color = ink.muted,
                         fontSize = 13.sp,
-                        lineHeight = 18.sp,
                     )
+                    for (option in listOf(ScriptMode.Restricted, ScriptMode.ReadOnly, ScriptMode.Auto)) {
+                        ScriptModeOption(option, option == mode, option != ScriptMode.Auto || ownsAgent) { onMode(option) }
+                    }
                 }
-                if (chosen) Glyph(Glyphs.check, accentText(), 18.dp)
             }
         }
+    }
+}
+
+@Composable
+private fun ScriptModeOption(
+    option: ScriptMode,
+    chosen: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val ink = ink()
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(if (chosen) ink.line.copy(alpha = 0.55f) else Color.Transparent)
+            .semantics { selected = chosen }.clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                stringResource(option.label()),
+                color = if (enabled) ink.text else ink.muted,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+            )
+            Text(
+                stringResource(
+                    when {
+                        !enabled -> R.string.script_mode_owner
+                        option == ScriptMode.Restricted -> R.string.script_mode_restricted
+                        option == ScriptMode.ReadOnly -> R.string.script_mode_read
+                        else -> R.string.script_mode_auto
+                    },
+                ),
+                color = ink.muted,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+            )
+        }
+        if (chosen) Glyph(Glyphs.check, accentText(), 18.dp)
     }
 }
 
@@ -317,7 +373,9 @@ internal fun ScriptActionSheet(
         }
         val args = action.arguments
         val chat = args.scriptText("chat")
-        if (action.type == "share_result") ScriptFact(R.string.script_recipient, agentName)
+        if (action.type == "share_result") {
+            ScriptFact(R.string.script_recipient, agentName)
+        }
         if (chat != null) {
             ScriptFact(
                 if (action.type == "send_text") R.string.script_recipient else R.string.script_conversation,
@@ -336,26 +394,20 @@ internal fun ScriptActionSheet(
         args.scriptText("text")?.let {
             ScriptFact(if (action.type == "share_result") R.string.script_exact_output else R.string.script_message_text, it)
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ScriptButton(
-                stringResource(R.string.script_no),
-                ink.text,
-                modifier = Modifier.weight(1f),
-            ) { onDecide(ScriptDecision.No) }
-            ScriptButton(
-                stringResource(R.string.script_yes),
-                Color.White,
-                modifier = Modifier.weight(1f),
-                primary = true,
-            ) { onDecide(ScriptDecision.Yes) }
+        val caution = if (isDark()) Color(0xFFF0CB83) else Color(0xFF885800)
+        ScriptButtonRow {
+            ScriptButton(stringResource(R.string.script_no), caution, Modifier.weight(1f), tinted = true) { onDecide(ScriptDecision.No) }
+            ScriptButton(stringResource(R.string.script_yes), Color.White, Modifier.weight(1f), primary = true) {
+                onDecide(ScriptDecision.Yes)
+            }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ScriptButton(stringResource(R.string.script_never), ink.text, modifier = Modifier.weight(1f)) { onDecide(ScriptDecision.Never) }
-            ScriptButton(
-                stringResource(R.string.script_always),
-                ink.text,
-                modifier = Modifier.weight(1f),
-            ) { onDecide(ScriptDecision.Always) }
+        ScriptButtonRow {
+            ScriptButton(stringResource(R.string.script_never), ink.danger, Modifier.weight(1f), tinted = true) {
+                onDecide(ScriptDecision.Never)
+            }
+            ScriptButton(stringResource(R.string.script_always), ink.reached, Modifier.weight(1f), tinted = true) {
+                onDecide(ScriptDecision.Always)
+            }
         }
         Text(stringResource(R.string.script_grant_scope), color = ink.muted, fontSize = 12.sp, lineHeight = 17.sp)
     }
@@ -404,18 +456,39 @@ private fun ScriptSheet(
     content: @Composable () -> Unit,
 ) {
     val ink = ink()
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = ink.page) {
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = ink.page,
+    ) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(title, Modifier.weight(1f), color = ink.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                IconButton(stringResource(R.string.script_close), onClose, 48.dp) { Glyph(Glyphs.cross, ink.muted) }
-            }
+            ScriptPanelTitle(title, onClose)
             content()
         }
     }
+}
+
+@Composable
+private fun ScriptPanelTitle(
+    title: String,
+    onClose: () -> Unit,
+) {
+    val ink = ink()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), color = ink.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        IconButton(stringResource(R.string.script_close), onClose, 48.dp) { Glyph(Glyphs.cross, ink.muted) }
+    }
+}
+
+@Composable
+private fun ScriptButtonRow(
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
 @Composable
@@ -424,18 +497,24 @@ private fun ScriptButton(
     tone: Color,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    tinted: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(10.dp)
+    val surface =
+        when {
+            primary -> Modifier.background(buttonBlue)
+            tinted -> Modifier.background(tone.copy(alpha = 0.10f)).border(1.dp, tone.copy(alpha = 0.55f), shape)
+            else -> Modifier.border(1.dp, ink().muted.copy(alpha = 0.46f), shape)
+        }
     Box(
-        modifier.heightIn(min = 48.dp).clip(shape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(vertical = 5.dp),
+        modifier.heightIn(min = 48.dp).clip(shape).then(surface).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            Modifier.background(if (primary) buttonBlue else Color.Transparent, shape).padding(horizontal = 8.dp, vertical = 6.dp),
             color = tone,
             fontFamily = keryxVazir,
             fontSize = 12.sp,

@@ -42,7 +42,7 @@
       --page: #fff; --timeline: #eeeff2; --ink: #121212; --quiet: #5e6a78; --line: #e4e8f0;
       --incoming: #fff; --outline: #d3dce9; --outgoing: #d6e2f4; --meta: #556578; --out-meta: #345780;
       --accent: #245594; --fill: #4576c4; --on-fill: #fff; --seen: #1261c5; --day: #f1f3f6;
-      --surface: #f3f6fa; --tint: #e8f0fc; --modal: #fff; --danger: #a33a46; --positive: #266047;
+      --surface: #f3f6fa; --tint: #e8f0fc; --modal: #fff; --danger: #c0392b; --positive: #1b7f4a; --caution: #885800;
       --code-comment: #586a7e; --code-string: #15654b; --code-keyword: #6b3bab; --code-call: #245594;
       position: relative; display: grid; grid-template-rows: 34px minmax(0, 1fr) 48px;
       height: clamp(700px, 217cqw, 832px); overflow: hidden; isolation: isolate;
@@ -55,7 +55,7 @@
       --page: #141b24; --timeline: #10161d; --ink: #f4f6f8; --quiet: #93a0b0; --line: #243041;
       --incoming: #1e2833; --outline: #304050; --outgoing: #2a436b; --meta: #a6b3c3; --out-meta: #c3d1e4;
       --accent: #a9ccff; --fill: #a9ccff; --on-fill: #141b24; --seen: #8bc4ff; --day: #1e2833;
-      --surface: #18212c; --tint: #253751; --modal: #1e2833; --danger: #ffadb6; --positive: #a0dec0;
+      --surface: #18212c; --tint: #253751; --modal: #1e2833; --danger: #ff6b6b; --positive: #6fcf97; --caution: #f0cb83;
       --code-comment: #a0aec0; --code-string: #9cdbbc; --code-keyword: #d4b8ff; --code-call: #a9ccff;
       color-scheme: dark;
     }
@@ -107,7 +107,8 @@
     .bubble-footer .icon { width: 17px; height: 13px; color: var(--seen); }
     .ai { margin-right: auto; padding: 1px 6px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); border-radius: 6px; font: bold 10px/16px Roboto, sans-serif; }
     .script { width: min(91%, 320px); max-width: 100%; padding: 11px 12px 4px; }
-    .card-label { display: flex; align-items: center; gap: 7px; margin: 0 0 7px; color: var(--accent); font-size: 11.7px; font-weight: 700; }
+    .card-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .card-label { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--accent); font-size: 11.7px; font-weight: 700; }
     .card-label .icon { width: 16px; height: 16px; }
     .card-title { margin: 0 0 3px; font-size: 15px; line-height: 1.45; }
     .preview { margin: 0; color: var(--quiet); font-size: 12.6px; line-height: 1.5; }
@@ -120,19 +121,23 @@
     .shared-output { margin-block-start: 8px; padding-block-start: 7px; border-top: 1px solid var(--outline); }
     .shared-output .received-text { margin-block-start: 4px; color: var(--ink); font-size: 13px; }
     .previous { margin: 0 0 8px; min-height: 34px; padding: 5px 8px; border: 0; background: var(--surface); border-radius: 8px; color: var(--accent); text-align: start; }
-    .card-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 6px; margin-block-start: 8px; }
-    .end-actions { display: flex; align-items: center; flex-wrap: wrap; margin-inline-start: auto; gap: 5px; }
+    .card-actions { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; margin-block-start: 8px; }
     .button {
       display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 44px; padding: 5px 10px;
-      border: 1px solid transparent; border-radius: 12px; background: transparent; color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--quiet) 46%, transparent); border-radius: 12px; background: transparent; color: var(--ink);
       font-weight: 700; line-height: 1.25;
     }
     .button .icon { width: 15px; height: 15px; }
     .button:hover { background: var(--tint); }
-    .button.primary { min-width: 66px; padding-inline: 13px; background: var(--fill); color: var(--on-fill); }
+    .button.primary { min-width: 66px; padding-inline: 13px; border-color: var(--fill); background: var(--fill); color: var(--on-fill); }
     .button.primary:hover { filter: brightness(.92); }
-    .button.outline { border-color: var(--outline); }
-    .button.danger { color: var(--danger); }
+    .button.danger { --decision: var(--danger); }
+    .button.caution { --decision: var(--caution); }
+    .button.positive { --decision: var(--positive); }
+    .button:is(.danger, .caution, .positive) {
+      color: var(--decision); border-color: color-mix(in srgb, var(--decision) 55%, transparent);
+      background: color-mix(in srgb, var(--decision) 10%, transparent);
+    }
     .received-text { margin: 5px 0 0; padding: 8px 10px; border-radius: 9px; background: var(--incoming); white-space: pre-wrap; }
     .composer { display: flex; align-items: center; padding: 6px 8px 5px; gap: 3px; }
     .attach, .stickers { color: var(--quiet); }
@@ -143,12 +148,12 @@
     .mic { color: var(--on-fill); background: var(--fill); }
     .mic:hover { background: var(--fill); filter: brightness(.92); }
     .mode-chip {
-      display: flex; flex: none; align-items: center; gap: 4px; min-height: 44px; padding: 0 8px; margin-inline-start: auto;
-      background: transparent; color: var(--accent); border: 1px solid var(--outline); border-radius: 15px;
+      display: flex; flex: none; align-items: center; gap: 4px; min-height: 34px; padding: 0 8px; margin-inline-start: auto;
+      background: transparent; color: var(--ink); border: 1px solid color-mix(in srgb, var(--quiet) 46%, transparent); border-radius: 8px;
       font-size: 11.7px; font-weight: 700; white-space: nowrap;
     }
-    .mode-chip:hover, .mode-chip[data-mode="auto"] { background: var(--tint); }
-    .mode-chip .icon { width: 15px; height: 15px; }
+    .mode-chip:hover { background: var(--surface); }
+    .mode-chip .icon { width: 14px; height: 14px; color: var(--quiet); }
     @container (max-width: 335px) {
       .composer { padding-inline: 5px; }
       .composer .attach, .field .stickers { width: 34px; }
@@ -157,6 +162,7 @@
     }
 
     .overlay { position: absolute; inset: 34px 0 48px; z-index: 3; display: grid; align-items: end; background: #07101f82; }
+    .mode-overlay { place-items: center; padding: 16px 24px; }
     .dismiss-area { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; background: none; }
     .sheet {
       position: relative; display: flex; flex-direction: column; min-height: 0; max-height: 100%;
@@ -164,6 +170,7 @@
       overflow: auto; overscroll-behavior: contain;
     }
     .sheet-header { padding: 10px 14px 8px 16px; }
+    .mode-dialog { width: min(100%, 360px); background: var(--page); border: 1px solid var(--line); border-radius: 16px; }
     [dir="rtl"] .sheet-header { padding-inline: 16px 14px; }
     .handle { display: block; width: 32px; height: 4px; margin: 0 auto 6px; border-radius: 4px; background: var(--outline); }
     .sheet-title { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -181,16 +188,16 @@
     .recipient { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
     .recipient bdi { color: var(--quiet); font-size: 11.7px; }
     .exact-output { max-height: 125px; overflow: auto; overscroll-behavior: contain; }
-    .decisions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .decisions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .remember { margin: 8px 1px 0; color: var(--quiet); font-size: 11.7px; }
     .mode-list { display: grid; gap: 5px; }
     .mode-option {
-      display: grid; grid-template-columns: 19px minmax(0, 1fr) 18px; align-items: center; gap: 10px;
-      background: transparent; border: 1px solid transparent; border-radius: 11px; padding: 9px; text-align: start;
+      display: grid; grid-template-columns: minmax(0, 1fr) 18px; align-items: center; gap: 8px;
+      background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 9px 10px; text-align: start;
     }
-    .mode-option.selected { background: var(--tint); border-color: var(--outline); }
+    .mode-option.selected { background: color-mix(in srgb, var(--line) 55%, transparent); }
     .mode-option:disabled { color: var(--quiet); }
-    .mode-option:hover:not(:disabled) { background: var(--tint); }
+    .mode-option:hover:not(:disabled) { background: var(--surface); }
     .mode-option strong, .mode-option small { display: block; }
     .mode-option small { color: var(--quiet); font: inherit; font-size: 12px; margin-block-start: 2px; }
     .mode-option .icon { width: 17px; height: 17px; color: var(--accent); }
@@ -230,6 +237,7 @@
 const icons = {
   back: '<path d="M11.5 5.5 5 12l6.5 6.5M5 12h14"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
   check: '<path d="m5 12 4 4 10-10"/>',
   checks: '<path d="m3 13 4 4L17 7m-6 10 10-10"/>',
   code: '<path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-15-4 18"/>',
@@ -346,7 +354,6 @@ const button = (text, action, kind = '', image = '') => `<button type="button" c
 const iconButton = (text, action, image, kind = '') => `<button type="button" class="icon-button ${kind}" data-action="${action}" aria-label="${escape(text)}" title="${escape(text)}">${svg(image)}</button>`;
 const copyLine = (text, cls = 'message-copy') => `<p class="${cls}" dir="auto">${escape(text)}</p>`;
 const modes = ['restricted', 'read', 'auto'];
-const modeIcons = { restricted: 'restricted', read: 'read', auto: 'auto' };
 const date = (text, dir) => `<div class="day" dir="${dir}">${escape(text)}</div>`;
 
 function seed(name) {
@@ -397,7 +404,7 @@ function requestCard(s, t, dir, earlier = false) {
   }
   switch (s.phase) {
     case 'request':
-      actions = button(t.deny, 'deny', 'danger') + button(t.run, 'run', 'primary');
+      actions = button(t.deny, 'deny', 'danger outline') + button(t.run, 'run', 'primary');
       break;
     case 'search':
     case 'write':
@@ -406,12 +413,12 @@ function requestCard(s, t, dir, earlier = false) {
       const next = { search: t.search, write: t.sendTitle, share: t.sharing }[s.phase];
       const detail = s.resume ? `${next} · ${t.nextDay}` : next;
       status = cardState(share ? t.waitingShare : t.waiting, detail, 'clock');
-      actions = button(t.stop, 'stop', 'danger') + button(share ? t.reviewShare : t.review, 'action', 'primary');
+      actions = button(t.stop, 'stop', 'danger outline') + button(share ? t.reviewShare : t.review, 'action', 'primary');
       break;
     }
     case 'navigate':
       status = cardState(t.waiting, `${t.openTitle} · ${t.autoRun}`, 'auto');
-      actions = button(t.stop, 'stop', 'danger') + button(t.review, 'action', 'primary');
+      actions = button(t.stop, 'stop', 'danger outline') + button(t.review, 'action', 'primary');
       break;
     case 'done':
       status = cardState(t.completed, s.note ? t[s.note] : s.shared ? '' : receipt, 'check', { tone: 'completed', shared });
@@ -423,9 +430,9 @@ function requestCard(s, t, dir, earlier = false) {
     case 'failed': status = cardState(t.unread, t.failed, 'clock'); break;
   }
   return `<article class="bubble script"${earlier ? ' data-earlier tabindex="-1"' : ''}><div dir="${dir}">
-    <p class="card-label">${svg('code')}${escape(t.request)}</p>${previous}
+    <div class="card-header"><p class="card-label">${svg('code')}${escape(t.request)}</p>${view}</div>${previous}
     <h3 class="card-title" dir="auto">${escape(title)}</h3>${copyLine(preview, 'preview')}${status}
-    <div class="card-actions">${view}${actions ? `<div class="end-actions">${actions}</div>` : ''}</div>
+    ${actions ? `<div class="card-actions">${actions}</div>` : ''}
   </div>${footer(s.follow ? '14:33' : '14:23')}</article>`;
 }
 
@@ -455,8 +462,8 @@ function approval(s, t) {
     title, subtitle,
     body: `<div class="reason"><strong>${escape(t.fromAgent)}</strong>${copyLine(reason, '')}</div>
       <dl class="facts">${facts}</dl><div class="decisions">
-        ${button(t.no, 'no', 'outline')}${button(t.yes, 'yes', 'primary')}
-        ${button(t.never, 'never', 'outline')}${button(t.always, 'always', 'outline')}
+        ${button(t.no, 'no', 'caution')}${button(t.yes, 'yes', 'primary')}
+        ${button(t.never, 'never', 'danger')}${button(t.always, 'always', 'positive')}
       </div>${copyLine(t.scope, 'remember')}`,
   };
 }
@@ -468,13 +475,13 @@ function sheet(s, t, index) {
       const selected = mode === s.mode, locked = mode === 'auto' && !s.owner;
       return `<button type="button" class="mode-option${selected ? ' selected' : ''}" data-action="mode-${mode}"
           aria-pressed="${selected}"${locked ? ' disabled' : ''}>
-        ${svg(modeIcons[mode])}<span><strong>${escape(t[mode])}</strong><small>${escape(locked ? t.ownerOnly : t[`${mode}Info`])}</small></span>
-        ${selected ? svg('check') : locked ? svg('lock') : ''}</button>`;
+        <span><strong>${escape(t[mode])}</strong><small>${escape(locked ? t.ownerOnly : t[`${mode}Info`])}</small></span>
+        ${selected ? svg('check') : ''}</button>`;
     }).join('')}</div>`,
   } : approval(s, t);
-  return `<div class="overlay"><button type="button" class="dismiss-area" data-action="close" tabindex="-1" aria-label="${escape(t.close)}"></button>
-    <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-${index}" tabindex="-1">
-      <header class="sheet-header"><span class="handle" aria-hidden="true"></span><div class="sheet-title">
+  return `<div class="overlay${choices ? ' mode-overlay' : ''}"><button type="button" class="dismiss-area" data-action="close" tabindex="-1" aria-label="${escape(t.close)}"></button>
+    <section class="sheet${choices ? ' mode-dialog' : ''}" role="dialog" aria-modal="true" aria-labelledby="sheet-${index}" tabindex="-1">
+      <header class="sheet-header">${choices ? '' : '<span class="handle" aria-hidden="true"></span>'}<div class="sheet-title">
         <h3 id="sheet-${index}">${escape(data.title)}</h3>${iconButton(t.close, 'close', 'close')}</div>
         ${data.subtitle ? copyLine(data.subtitle, 'sheet-subtitle') : ''}
       </header><div class="sheet-body">${data.body}</div>
@@ -543,7 +550,7 @@ function phoneMarkup(s, t, dir, index) {
       ${s.ali ? iconButton(t.returnChat, 'agent', 'back') : `<span class="icon-button back" aria-hidden="true">${svg('back')}</span>`}
       <div class="avatar" aria-hidden="true">${avatar}<span class="online"></span></div>
       <div class="identity"><strong>${iso(header)}</strong><small><bdi dir="ltr">${s.ali ? '@ali_rahimi' : '@sales_assistant'}</bdi></small></div>
-      ${s.ali ? '' : `<button type="button" class="mode-chip" data-action="modes" data-mode="${s.mode}" aria-haspopup="dialog" aria-expanded="${s.overlay === 'modes'}" aria-label="${escape(t.mode)}, ${escape(t[s.mode])}">${svg(modeIcons[s.mode])}${escape(t[s.mode])}</button>`}
+      ${s.ali ? '' : `<button type="button" class="mode-chip" data-action="modes" data-mode="${s.mode}" aria-haspopup="dialog" aria-expanded="${s.overlay === 'modes'}" aria-label="${escape(t.mode)}, ${escape(t[s.mode])}">${escape(t[s.mode])}${svg('down')}</button>`}
     </header>
     <div class="timeline" tabindex="0" aria-label="${escape(header)}"><div class="messages">
       ${date(s.resume ? t.yesterday : t.today, dir)}

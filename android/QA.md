@@ -457,6 +457,13 @@ model. Check the first capability exchange before opening the agent chat.
 1. In English and Persian, in light and dark, open the agent chat. The script mode
    is at the far end of the header. Check normal message corners, the timestamp,
    reaction placement, swipe to reply, and the composer around a script card.
+   Run and Deny should each fill half the card's action row. Yes and No should
+   each fill half the approval sheet's decision row, including their visible
+   button surfaces. Open the mode dialog with the keyboard open and again with
+   it hidden. Check that the dialog fits the available space, shows all three
+   modes on a standard phone, and preserves the composer draft when dismissed.
+   Open a short action and a short result. Both sheets start expanded with the
+   details and decision controls visible.
 2. Send a request with distinct words in its title, preview and code. Check the
    Conversations row and its unread count. Search for each word in the app.
    Only the title matches. Open its hit and read the syntax-highlighted source.

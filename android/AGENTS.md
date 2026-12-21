@@ -365,6 +365,15 @@ inside the original request card. Declining a request updates the card to
 Declined in place. The result remains a separate protocol message for the
 agent. The author moved the mode control to the opposite end of the chat
 header from the agent's name. It follows the header's direction in Persian.
+The author chose equal, full-width halves for Yes and No on the approval
+sheet and for Run and Deny on the request card. The source link sits in the
+request header so the Run and Deny row has the full card width.
+The author chose a neutral mode control with small rounded corners and a
+centered mode dialog. The dialog centers within the available space as the
+keyboard appears or disappears. The approval and result sheets open expanded
+so short actions and results fit on first opening. Secondary script buttons
+have a visible outline, chosen by the author. Yes is blue, No amber, Always
+green, and Never red so the four choices are visually distinct.
 
 The [Conversations script fixture](redesign/conversations/index.html?list=scripts)
 shows the preview chosen by the author. When the request is the latest message,
