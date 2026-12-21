@@ -597,7 +597,7 @@ impl App {
                 if wanted(&self.events[index]) {
                     return self.events.remove(index);
                 }
-                if let Event::Error { code, message } = &self.events[index] {
+                if let Event::Error { code, message, .. } = &self.events[index] {
                     panic!("client failed: {code}: {message}");
                 }
             }
