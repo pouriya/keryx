@@ -16,8 +16,8 @@ use axum::extract::ws::Utf8Bytes;
 use keryx_core::protocol::{
     ActionKind, Audience, Bytes, CallEvent, CallEventKind, CallOutcome, CallText, ChatAction,
     ChatEvent, ChatOptions, ChatProfileBody, ChatRole, ChatType, ClientFrame, CommitAction,
-    ContentKind, GENERAL_TOPIC, Kind, MessageFrame, PresenceState, ProfileKeyShare, SendFrame,
-    ServerFrame, TopicWrite, WelcomeItem, WrapItem,
+    ContentKind, GENERAL_TOPIC, Header, Kind, MessageFrame, OwnershipOfferState, PresenceState,
+    ProfileKeyShare, SendFrame, ServerFrame, TopicWrite, WelcomeItem, WrapItem,
 };
 use keryx_core::ulid::Ulid;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -33,8 +33,8 @@ use crate::api::{
 use crate::file;
 use crate::moq::{self, Closer, Joined};
 use crate::storage::{
-    Appended, GroupInfoPut, NewAction, NewGroupStart, NewMessage, NewWelcome, NewWrap, Place,
-    Position, PositionReport, Session, Storage,
+    Appended, GroupInfoPut, NewAction, NewGroupStart, NewMessage, NewWelcome, NewWrap,
+    OwnershipOfferRef, Place, Position, PositionReport, Session, Storage,
 };
 
 /// How many events may wait for a chat's task before their senders wait in turn.
@@ -827,6 +827,9 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 | ClientFrame::MessageRange { reference, .. }
                 | ClientFrame::ScriptClaim { reference, .. }
                 | ClientFrame::ScriptClaimStatus { reference, .. }
+                | ClientFrame::OwnershipOfferStatus { reference, .. }
+                | ClientFrame::OwnershipOfferAnswer { reference, .. }
+                | ClientFrame::ChatRemovePair { reference, .. }
                 | ClientFrame::Draft { reference, .. }
                 | ClientFrame::FolderId { reference }
                 | ClientFrame::ChatFolders { reference, .. }
@@ -912,6 +915,19 @@ async fn run_send(
         return Err(bad("Only an encrypted call start can request recording"));
     }
     let grouped = matches!(access.chat_type, ChatType::Group | ChatType::Channel);
+    let is_offer = frame.content_kind == Some(ContentKind::OwnershipOffer);
+    if is_offer {
+        if frame.kind != Kind::Content || access.chat_type != ChatType::Direct || !frame.encrypted {
+            return Err(bad("An ownership offer needs an encrypted direct chat"));
+        }
+        if !(1..=2).contains(&frame.ownership_chat_list.len()) || !frame.persist.is_empty() {
+            return Err(bad(
+                "An ownership offer names one group or channel, or their exact pair",
+            ));
+        }
+    } else if !frame.ownership_chat_list.is_empty() || !frame.ownership_invite_list.is_empty() {
+        return Err(bad("Only an ownership offer names its chats"));
+    }
 
     // What the schema's checks would refuse is refused here first, with a reason.
     if frame.kind == Kind::Content && frame.content_kind.is_none() {
@@ -1213,6 +1229,13 @@ async fn run_send(
                         "A script message cannot be edited",
                     ));
                 }
+                if content_kind == ContentKind::OwnershipOffer {
+                    return Err(refused(
+                        409,
+                        "cannot_edit",
+                        "An ownership offer cannot be edited",
+                    ));
+                }
                 body_limit = Some(app.settings.limits.body.of(content_kind));
             } else {
                 if !matches!(target.kind, Kind::Content | Kind::DeviceNotice | Kind::Line) {
@@ -1323,6 +1346,72 @@ async fn run_send(
     }
 
     let mut member_list = app.storage.member_accounts(chat).await?;
+    if is_offer {
+        let Some(recipient) = member_list
+            .iter()
+            .copied()
+            .find(|id| *id != session.account)
+        else {
+            return Err(bad("An ownership offer needs a recipient"));
+        };
+        let Some(key) = app.storage.device_key(device).await? else {
+            return Err(bad("An ownership offer needs a device signature"));
+        };
+        let (Ok(public), Ok(signature)) = (
+            key.public_key.as_slice().try_into(),
+            frame.signature.0.as_slice().try_into(),
+        ) else {
+            return Err(bad("An ownership offer needs a device signature"));
+        };
+        let header = Header {
+            chat,
+            device,
+            kind: frame.kind,
+            content_kind: frame.content_kind,
+            encrypted: frame.encrypted,
+            epoch: frame.epoch,
+            pointer_seq: frame.pointer_seq,
+            call_seq: None,
+            topic: frame.topic,
+            thread_seq: frame.thread_seq,
+            client_sent_at: frame.client_sent_at,
+        };
+        if key.ended
+            || key.account != session.account
+            || keryx_core::mls::verify_message(&header, &frame.body.0, signature, public).is_err()
+        {
+            return Err(refused(
+                403,
+                "bad_signature",
+                "The ownership offer's signature is invalid",
+            ));
+        }
+        let mut invited = Vec::new();
+        let mut bytes = 0u64;
+        for invite in &frame.ownership_invite_list {
+            let Ok(signature) = invite.signature.0.as_slice().try_into() else {
+                return Err(bad("Every offered chat needs a signed invitation"));
+            };
+            if invite.sealed.0.is_empty()
+                || keryx_core::mls::verify_invite(public, &invite.chat, &recipient, signature)
+                    .is_err()
+            {
+                return Err(refused(
+                    403,
+                    "bad_signature",
+                    "An ownership invitation is invalid",
+                ));
+            }
+            invited.push(invite.chat);
+            bytes = bytes.saturating_add(invite.sealed.0.len() as u64);
+        }
+        let mut listed = frame.ownership_chat_list.clone();
+        listed.sort_unstable();
+        invited.sort_unstable();
+        if invited != listed || bytes > app.settings.limits.body.ownership_offer {
+            return Err(bad("Every offered chat needs one encrypted invitation"));
+        }
+    }
     // A commit with no action that shares the profile key is a device joining by invitation.
     let joined = frame.kind == Kind::Commit && frame.action.is_none();
     // A group's or channel's commit may change who is in it, checked here and applied with it.
@@ -1395,11 +1484,11 @@ async fn run_send(
                             "That account is not in this chat",
                         ));
                     };
-                    if target_role == ChatRole::Owner && access.role != ChatRole::Owner {
+                    if target_role == ChatRole::Owner {
                         return Err(refused(
                             403,
                             "no_permission",
-                            "Only an owner removes an owner",
+                            "An owner can leave after transferring ownership or confirming removal",
                         ));
                     }
                 }
@@ -1593,16 +1682,47 @@ async fn run_send(
             history,
             action,
             chat_key: frame.chat_key.take().map(|key| key.0),
+            ownership_chat_list: frame.ownership_chat_list,
+            ownership_invite_list: frame.ownership_invite_list,
         })
         .await?;
-    let (seq, event_list, line_list, gone_list, profile) = match appended {
+    let (seq, event_list, line_list, gone_list, profile, replaced_offer) = match appended {
         Appended::Saved {
             seq,
             event_list,
             line_list,
             gone_list,
             profile,
-        } => (seq, event_list, line_list, gone_list, profile),
+            replaced_offer,
+        } => (
+            seq,
+            event_list,
+            line_list,
+            gone_list,
+            profile,
+            replaced_offer,
+        ),
+        Appended::OfferReplay { seq, saved_at } => {
+            return Ok(ServerFrame::Sent {
+                reference: frame.reference,
+                seq,
+                server_saved_at: saved_at,
+            });
+        }
+        Appended::InvalidOffer => {
+            return Err(refused(
+                409,
+                "ownership_offer_unavailable",
+                "Check the chats you own and choose a person with encryption set up",
+            ));
+        }
+        Appended::OwnerRemoval => {
+            return Err(refused(
+                409,
+                "ownership_confirmation_required",
+                "An owner can leave after transferring ownership or confirming removal",
+            ));
+        }
         Appended::StaleEpoch => {
             return Err(refused(
                 409,
@@ -1713,6 +1833,9 @@ async fn run_send(
             signature: Some(frame.signature),
         })),
     );
+    if let Some(offer) = replaced_offer {
+        ownership_offer_gone(app, *offer);
+    }
     // After the commit itself, so a device has reached its epoch before opening them.
     push_profile_keys(app, chat, &member_list, device, shared_list).await?;
     // A device joining by invitation has never had the profile, so it gets it too.
@@ -1749,6 +1872,21 @@ async fn run_send(
         seq,
         server_saved_at: now,
     })
+}
+
+/// Updates both direct-chat participants after the transaction invalidated their pending offer.
+pub fn ownership_offer_gone(app: &App, offer: OwnershipOfferRef) {
+    app.hub.deliver(
+        &[offer.owner, offer.recipient],
+        None,
+        &ServerFrame::OwnershipOfferState {
+            reference: None,
+            chat: offer.chat,
+            seq: offer.seq,
+            state: OwnershipOfferState::Unavailable,
+            joined_list: Vec::new(),
+        },
+    );
 }
 
 /// Sends a group's or channel's chat events to whoever may see each: everyone in `member_list`, or its

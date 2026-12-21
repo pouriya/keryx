@@ -402,6 +402,7 @@ pub fn content_kind_name(kind: ContentKind) -> &'static str {
         ContentKind::ScriptRequest => "script_request",
         ContentKind::ScriptResult => "script_result",
         ContentKind::ScriptCapability => "script_capability",
+        ContentKind::OwnershipOffer => "ownership_offer",
     }
 }
 

@@ -1844,6 +1844,20 @@ private fun MessageRow(
                     )
                     return@ReactionFrame
                 }
+                val offerChat = talk.chat
+                val offerSeq = bubble.seq
+                if (bubble.ownershipOffer.isNotEmpty() && offerChat != null && offerSeq != null) {
+                    OwnershipOfferCard(
+                        offerChat,
+                        offerSeq,
+                        bubble.ownershipOffer,
+                        bubble.mine,
+                        selecting,
+                        stamp,
+                        Modifier.widthIn(max = maxWidth).clip(shape).background(fill),
+                    )
+                    return@ReactionFrame
+                }
                 val sticker = bubble.sticker
                 if (sticker != null && !bubble.locked) {
                     StickerBubble(bubble, sticker, me, people, talk, selecting, stickers, ink, {}, onSelect, onJump, stamp)

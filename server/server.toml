@@ -102,6 +102,7 @@ graph = "64KiB"           # the full sealed body, including CSV and caption
 script_request = "64KiB"  # the full sealed script request
 script_result = "64KiB"   # the full sealed script result
 script_capability = "64KiB" # the full sealed capability request or response
+ownership_offer = "64KiB" # the full sealed ownership offer
 draft = "64KiB"            # an account's sealed draft in one chat. Not a message
 folder_name = "256B"      # one sealed folder name
 kv_value = "4KiB"         # one setting's value, sealed or not as its client decides

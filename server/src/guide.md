@@ -332,8 +332,9 @@ beside them and are answered with `done` unless noted:
     topic_role {ref, chat, topic, account, role}
                                   PUT /chats/{id}/topics/{topic}/members/{account}/role  owners
 
-`role` is `owner`, `moderator` or `member`; the last owner cannot step down, `last_owner`, and the last
-owner leaving removes the chat for everyone. Leaving takes effect at once: the chat goes from your list
+`role` changes a regular member or moderator. Use an ownership offer to change the sole owner.
+A direct role change to `owner` returns `ownership_offer_required`. An owner must transfer
+ownership or confirm removal before leaving. Leaving as a member takes effect at once: the chat goes from your list
 and folders, and the next member online commits your devices' removal in MLS. A commit that adds or
 removes people carries `action`, `{kind: add | remove, account_list}`, which the server checks against
 the permissions and saves with the commit; letting a request in is an add. An add naming someone who
@@ -344,6 +345,28 @@ authenticated data. `sealed` is HPKE-sealed to the invited account's `invite_pub
 `invite_stamp` is its master key's over `keryx v1 invite key`, the account and the key; the inviter's
 note, if any, is inside it. A join request's note is plain text the server reads, at most 140
 characters. Invitations and requests expire after `invitation_lifetime`.
+
+An ownership offer is encrypted direct-chat content kind 20. It needs
+`direct.message.send.ownership_offer`. The client sends the exact affected IDs as
+`ownership_chat_list` and one sealed, signed join invitation per ID as
+`ownership_invite_list`. The current owner and exact pair are checked in the same
+transaction that saves the message and invalidates the previous pending offer for
+that base. The sealed body limit defaults to 64 KiB. WebSocket operations are
+
+```text
+ownership_offer_status {ref, chat, seq}
+ownership_offer_answer {ref, chat, seq, accept, chat_list}
+ -> ownership_offer_state {ref?, chat, seq, state, joined_list?}
+chat_remove_pair {ref, chat, chat_list} -> done
+```
+
+The `chat` and `seq` reference the original direct-chat offer. States are pending (0),
+accepted (1), declined (2) and unavailable (3). Only the human recipient can
+answer. Accept assigns both roles and creates missing memberships in one transaction.
+Accepted members recover their sealed invitations from sync until they join MLS.
+Removing an offer message or changing the pair invalidates a pending offer. For
+`chat_remove_pair`, `chat` is one of the reviewed group or channel IDs. A stale
+`chat_list` returns `ownership_pair_changed` before any deletion.
 
 A group's or channel's profile is sealed under its own profile key, which never changes. The key goes
 sealed at an epoch: in `group_info` at epoch 0 as `chat_key`, beside the first `chat_profile` and

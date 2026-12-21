@@ -181,6 +181,7 @@ fn read_configuration(path: &Path) -> anyhow::Result<Settings> {
         .optional("script_request", ByteSize::new())
         .optional("script_result", ByteSize::new())
         .optional("script_capability", ByteSize::new())
+        .optional("ownership_offer", ByteSize::new())
         .optional("draft", ByteSize::new())
         .optional("folder_name", ByteSize::new())
         .optional("kv_value", ByteSize::new());

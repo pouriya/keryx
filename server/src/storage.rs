@@ -7,9 +7,9 @@ use keryx_core::protocol::{
     AccountBrief, ActionKind, AgentBootstrap, AgentEndTarget, AgentItem, CallEvent, ChatDevice,
     ChatEvent, ChatFolders, ChatItem, ChatOptions, ChatProfileItem, ChatRole, ChatType,
     ContentKind, DeviceItem, DraftItem, FindableItem, FoundChat, InvitationItem, KeyPackageItem,
-    Kind, KvChange, KvReply, MarkItem, MessageFrame, ProfileKeyItem, ProfileReply, RequestItem,
-    ScriptClaim, ScriptClaimAction, SessionItem, StickerItem, StickerPack, SyncPosition, TimesItem,
-    TopicItem, TopicWrite, WrapEntry,
+    Kind, KvChange, KvReply, MarkItem, MessageFrame, OwnershipInvite, OwnershipOfferState,
+    ProfileKeyItem, ProfileReply, RequestItem, ScriptClaim, ScriptClaimAction, SessionItem,
+    StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicWrite, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 
@@ -287,6 +287,7 @@ pub enum GroupCreated {
         event: Box<ChatEvent>,
         line: Option<Box<MessageFrame>>,
         profile: Box<ChatProfileItem>,
+        invalidated_offer: Option<OwnershipOfferRef>,
     },
     Replay,
     IdConflict,
@@ -314,8 +315,8 @@ pub enum Left {
         line: Option<Box<MessageFrame>>,
         member_list: Vec<Ulid>,
     },
-    /// The last owner left, so the whole chat went, for these members.
-    Removed(Removed),
+    /// An owner must confirm removing the exact pair or transfer ownership.
+    Owner,
 }
 
 /// What became of changing a member's role.
@@ -324,6 +325,8 @@ pub enum RoleSet {
     NotMember,
     /// It would leave the chat with no owner.
     LastOwner,
+    /// Ownership changes require a separate offer.
+    OfferRequired,
     /// Changed, with its history row, its line in a group, and the members.
     Set {
         event: Box<ChatEvent>,
@@ -339,6 +342,37 @@ pub struct Removed {
     pub asker_list: Vec<Ulid>,
     pub invitee_list: Vec<Ulid>,
     pub file_list: Vec<Ulid>,
+    pub invalidated_offer: Option<OwnershipOfferRef>,
+}
+
+/// Who can see an offer and where its card is.
+pub struct OwnershipOfferRef {
+    pub chat: Ulid,
+    pub seq: u64,
+    pub owner: Ulid,
+    pub recipient: Ulid,
+}
+
+pub struct OwnershipOfferUpdate {
+    pub offer: OwnershipOfferRef,
+    pub state: OwnershipOfferState,
+    pub joined_list: Vec<Ulid>,
+    pub transferred: Vec<OwnershipTransfer>,
+    pub invitation_list: Vec<InvitationItem>,
+}
+
+pub struct OwnershipTransfer {
+    pub chat: Ulid,
+    pub member_list: Vec<Ulid>,
+    pub event_list: Vec<ChatEvent>,
+    pub line_list: Vec<MessageFrame>,
+}
+
+pub enum OwnershipAnswer {
+    Unavailable,
+    PairChanged,
+    Full,
+    State(OwnershipOfferUpdate),
 }
 
 /// What became of asking to join.
@@ -624,6 +658,8 @@ pub struct NewMessage {
     pub action: Option<NewAction>,
     /// A commit's share of the chat's profile key, sealed at its epoch.
     pub chat_key: Option<Vec<u8>>,
+    pub ownership_chat_list: Vec<Ulid>,
+    pub ownership_invite_list: Vec<OwnershipInvite>,
 }
 
 pub enum Appended {
@@ -637,7 +673,14 @@ pub enum Appended {
         gone_list: Vec<Ulid>,
         /// The chat's profile with the profile key this commit shared, when it shared one.
         profile: Option<ChatProfileItem>,
+        replaced_offer: Option<Box<OwnershipOfferRef>>,
     },
+    OfferReplay {
+        seq: u64,
+        saved_at: i64,
+    },
+    InvalidOffer,
+    OwnerRemoval,
     /// Content or an edit sealed under an older key than the chat's current one.
     StaleEpoch,
     /// A commit that was not for the next epoch, or for a group with none uploaded yet.
@@ -927,7 +970,28 @@ pub trait Storage: Send + Sync + 'static {
         now: i64,
     ) -> impl Future<Output = Result<RoleSet>> + Send;
     /// Removes a whole chat for everyone, out of every member's folders. `None` when there is none.
-    fn remove_chat(&self, chat: Ulid) -> impl Future<Output = Result<Option<Removed>>> + Send;
+    fn remove_chat(
+        &self,
+        chat: Ulid,
+        actor: Ulid,
+    ) -> impl Future<Output = Result<Option<Removed>>> + Send;
+    /// Removes the exact chats reviewed by their sole owner, all in one transaction.
+    fn remove_owned_pair(
+        &self,
+        chat: Ulid,
+        chat_list: Vec<Ulid>,
+        session: Session,
+    ) -> impl Future<Output = Result<Option<Vec<(Ulid, Removed)>>>> + Send;
+    /// Reads an offer or applies its recipient's decision to the exact pair.
+    fn ownership_offer(
+        &self,
+        chat: Ulid,
+        seq: u64,
+        session: Session,
+        answer: Option<(bool, Vec<Ulid>)>,
+        limits: (u64, u64),
+        now: i64,
+    ) -> impl Future<Output = Result<OwnershipAnswer>> + Send;
     /// A join request, replacing a declined one. Requests asked or declined before
     /// `expire_before` are gone.
     fn ask_to_join(

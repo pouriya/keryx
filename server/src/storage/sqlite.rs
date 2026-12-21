@@ -15,10 +15,10 @@ use keryx_core::protocol::{
     CallEvent, CallEventKind, ChatAction, ChatDevice, ChatEvent, ChatFolders, ChatItem,
     ChatOptions, ChatProfileItem, ChatRole, ChatType, ContentKind, DeviceItem, DeviceLogItem,
     DraftItem, FindableItem, FolderItem, FoundChat, GENERAL_TOPIC, InvitationItem, KeyPackageItem,
-    Kind, KvChange, KvItem, KvReply, LineAction, LineBody, MarkItem, MessageFrame, PlaceSeen,
-    ProfileKeyItem, ProfileReply, RequestItem, RequestState, ScriptClaim, ScriptClaimAction,
-    SessionItem, SignedProfile, StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem,
-    TopicOptionsBody, TopicProfileItem, TopicWrite, WrapEntry,
+    Kind, KvChange, KvItem, KvReply, LineAction, LineBody, MarkItem, MessageFrame, OwnershipInvite,
+    OwnershipOfferState, PlaceSeen, ProfileKeyItem, ProfileReply, RequestItem, RequestState,
+    ScriptClaim, ScriptClaimAction, SessionItem, SignedProfile, StickerItem, StickerPack,
+    SyncPosition, TimesItem, TopicItem, TopicOptionsBody, TopicProfileItem, TopicWrite, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 use rusqlite::types::Type;
@@ -29,10 +29,11 @@ use super::{
     ChatProfileSaved, DeviceKey, DeviceUsage, Error, GroupCreated, GroupInfoPut, KvChanged, Left,
     MessageBrief, NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile,
     NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto,
-    NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, Place, Position,
-    PositionReport, PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet,
-    ScriptClaimLookup, Session, SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown,
-    TopicAccess, TopicMods, TopicSaved, TopicsPut,
+    NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, OwnershipAnswer,
+    OwnershipOfferRef, OwnershipOfferUpdate, OwnershipTransfer, Place, Position, PositionReport,
+    PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet, ScriptClaimLookup, Session,
+    SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown, TopicAccess, TopicMods,
+    TopicSaved, TopicsPut,
 };
 
 /// How long a connection waits for a lock another process holds, such as a backup.
@@ -888,6 +889,79 @@ fn like_pattern(term: &str) -> String {
     escaped
 }
 
+type OwnedPair = (String, Vec<(Ulid, ChatType)>);
+
+/// The exact live chats under a base, only when this account owns every one.
+fn owned_pair(
+    connection: &Connection,
+    chat: Ulid,
+    owner: Ulid,
+) -> rusqlite::Result<Option<OwnedPair>> {
+    let base: Option<String> = connection
+        .query_row(
+            "SELECT username_base FROM conversation WHERE id = ?1 AND username_base IS NOT NULL",
+            params![chat.bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let mut statement = connection.prepare(
+        "SELECT c.id, c.type, EXISTS (
+             SELECT 1 FROM member m WHERE m.conversation_id = c.id
+             AND m.account_id = ?2 AND m.is_owner = 1
+         ) FROM conversation c WHERE c.username_base = ?1 ORDER BY c.id",
+    )?;
+    let mut pair = Vec::new();
+    for row in statement.query_map(params![base, owner.bytes()], |row| {
+        let kind: i64 = row.get(1)?;
+        Ok((
+            Ulid::from_bytes(row.get(0)?),
+            numbered(kind)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (id, kind, is_owner) = row?;
+        if !is_owner {
+            return Ok(None);
+        }
+        pair.push((id, kind));
+    }
+    Ok(Some((base, pair)))
+}
+
+fn active_device(connection: &Connection, account: Ulid, device: Ulid) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM device d JOIN account a ON a.id = d.account_id
+         WHERE d.id = ?1 AND d.account_id = ?2 AND d.terminated_at IS NULL
+         AND a.disabled_at IS NULL)",
+        params![device.bytes(), account.bytes()],
+        |row| row.get(0),
+    )
+}
+
+fn pending_ownership_offer(
+    connection: &Connection,
+    base: &str,
+) -> rusqlite::Result<Option<OwnershipOfferRef>> {
+    connection
+        .query_row(
+            "SELECT conversation_id, seq, owner_id, recipient_id FROM ownership_offer
+         WHERE username_base = ?1 AND state = 0",
+            params![base],
+            |row| {
+                Ok(OwnershipOfferRef {
+                    chat: Ulid::from_bytes(row.get(0)?),
+                    seq: unsigned(row.get(1)?),
+                    owner: Ulid::from_bytes(row.get(2)?),
+                    recipient: Ulid::from_bytes(row.get(3)?),
+                })
+            },
+        )
+        .optional()
+}
+
 /// Removes a whole chat for everyone, out of every member's folders, giving who was in it, who had
 /// asked to join or was invited, and its files, whose bytes can go.
 fn remove_chat_rows(connection: &Connection, chat: Ulid) -> rusqlite::Result<Option<Removed>> {
@@ -913,6 +987,17 @@ fn remove_chat_rows(connection: &Connection, chat: Ulid) -> rusqlite::Result<Opt
     for account in &member_list {
         drop_from_folders(connection, chat, *account)?;
     }
+    let base: Option<String> = connection
+        .query_row(
+            "SELECT username_base FROM conversation WHERE id = ?1 AND username_base IS NOT NULL",
+            params![chat.bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let invalidated_offer = match base {
+        Some(base) => pending_ownership_offer(connection, &base)?,
+        None => None,
+    };
     let removed = connection.execute(
         "DELETE FROM conversation WHERE id = ?1",
         params![chat.bytes()],
@@ -925,6 +1010,7 @@ fn remove_chat_rows(connection: &Connection, chat: Ulid) -> rusqlite::Result<Opt
         asker_list,
         invitee_list,
         file_list,
+        invalidated_offer,
     }))
 }
 
@@ -955,11 +1041,12 @@ fn invitation_row(row: &Row<'_>) -> rusqlite::Result<InvitationItem> {
         sealed: Bytes(row.get(4)?),
         signature: Bytes(row.get(5)?),
         at: row.get(6)?,
+        accepted: row.get(7)?,
     })
 }
 
 const INVITATION_COLUMNS: &str =
-    "i.conversation_id, c.type, d.account_id, i.inviter, i.sealed, i.signature, i.at";
+    "i.conversation_id, c.type, d.account_id, i.inviter, i.sealed, i.signature, i.at, i.accepted";
 
 /// A place's two columns in `seen` and `received`.
 fn place_columns(place: Place) -> (i64, Vec<u8>) {
@@ -2520,14 +2607,7 @@ impl Storage for Sqlite {
 
     async fn create_group(&self, group: NewGroup) -> Result<GroupCreated> {
         self.write(move |connection| {
-            let active: bool = connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM device d JOIN account a ON a.id = d.account_id
-                 WHERE d.id = ?1 AND d.account_id = ?2 AND d.terminated_at IS NULL
-                 AND a.disabled_at IS NULL)",
-                params![group.device.bytes(), group.owner.bytes()],
-                |row| row.get(0),
-            )?;
-            if !active {
+            if !active_device(connection, group.owner, group.device)? {
                 return Ok(GroupCreated::DeviceEnded);
             }
             let receipt: Option<([u8; 16], [u8; 16], [u8; 32])> = connection
@@ -2569,6 +2649,7 @@ impl Storage for Sqlite {
             if taken {
                 return Ok(GroupCreated::UsernameTaken);
             }
+            let invalidated_offer = pending_ownership_offer(connection, &group.username_base)?;
             let (findable, find_name, find_bio) = match group.findable {
                 Some(findable) => (true, Some(findable.name), findable.bio),
                 None => (false, None, None),
@@ -2648,6 +2729,7 @@ impl Storage for Sqlite {
                 event: Box::new(created),
                 line: line.map(Box::new),
                 profile: Box::new(item),
+                invalidated_offer,
             })
         })
         .await
@@ -2696,17 +2778,8 @@ impl Storage for Sqlite {
             let Some(owner) = owner else {
                 return Ok(Left::NotMember);
             };
-            let owners: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM member WHERE conversation_id = ?1 AND is_owner = 1",
-                params![chat.bytes()],
-                |row| row.get(0),
-            )?;
-            // The last owner leaving removes the chat for everyone, so a group always has an owner.
-            if owner && owners == 1 {
-                return match remove_chat_rows(connection, chat)? {
-                    Some(removed) => Ok(Left::Removed(removed)),
-                    None => Ok(Left::NotMember),
-                };
+            if owner {
+                return Ok(Left::Owner);
             }
             connection.execute(
                 "DELETE FROM member WHERE conversation_id = ?1 AND account_id = ?2",
@@ -2758,18 +2831,12 @@ impl Storage for Sqlite {
             let Some(owner) = owner else {
                 return Ok(RoleSet::NotMember);
             };
-            let owners: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM member WHERE conversation_id = ?1 AND is_owner = 1",
-                params![chat.bytes()],
-                |row| row.get(0),
-            )?;
-            if owner && owners == 1 && role != ChatRole::Owner {
+            if role == ChatRole::Owner {
+                return Ok(RoleSet::OfferRequired);
+            }
+            if owner {
                 return Ok(RoleSet::LastOwner);
             }
-            connection.execute(
-                "UPDATE member SET is_owner = ?3 WHERE conversation_id = ?1 AND account_id = ?2",
-                params![chat.bytes(), account.bytes(), role == ChatRole::Owner],
-            )?;
             connection.execute(
                 "DELETE FROM member_role WHERE conversation_id = ?1 AND account_id = ?2",
                 params![chat.bytes(), account.bytes()],
@@ -2812,9 +2879,302 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn remove_chat(&self, chat: Ulid) -> Result<Option<Removed>> {
-        self.write(move |connection| remove_chat_rows(connection, chat))
-            .await
+    async fn remove_chat(&self, chat: Ulid, actor: Ulid) -> Result<Option<Removed>> {
+        self.write(move |connection| {
+            let is_owner: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1
+                 AND account_id = ?2 AND is_owner = 1)",
+                params![chat.bytes(), actor.bytes()],
+                |row| row.get(0),
+            )?;
+            if !is_owner && !admin_now(connection, actor)? {
+                return Ok(None);
+            }
+            remove_chat_rows(connection, chat)
+        })
+        .await
+    }
+
+    async fn remove_owned_pair(
+        &self,
+        chat: Ulid,
+        mut chat_list: Vec<Ulid>,
+        session: Session,
+    ) -> Result<Option<Vec<(Ulid, Removed)>>> {
+        self.write(move |connection| {
+            let Some(device) = session.device else {
+                return Ok(None);
+            };
+            if !active_device(connection, session.account, device)? {
+                return Ok(None);
+            }
+            let Some((_, pair)) = owned_pair(connection, chat, session.account)? else {
+                return Ok(None);
+            };
+            chat_list.sort_unstable();
+            if !pair.iter().map(|(id, _)| *id).eq(chat_list) {
+                return Ok(None);
+            }
+            let mut removed = Vec::new();
+            for (id, _) in pair {
+                let item = remove_chat_rows(connection, id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                removed.push((id, item));
+            }
+            Ok(Some(removed))
+        })
+        .await
+    }
+
+    async fn ownership_offer(
+        &self,
+        chat: Ulid,
+        seq: u64,
+        session: Session,
+        answer: Option<(bool, Vec<Ulid>)>,
+        limits: (u64, u64),
+        now: i64,
+    ) -> Result<OwnershipAnswer> {
+        let writes = answer.is_some();
+        let change = move |connection: &Connection| {
+            let Some(device) = session.device else {
+                return Ok(OwnershipAnswer::Unavailable);
+            };
+            let Some((
+                owner,
+                recipient,
+                first,
+                second,
+                state,
+                joined_first,
+                joined_second,
+                invites,
+                from,
+            )) = connection
+                .query_row(
+                    "SELECT o.owner_id, o.recipient_id, o.chat_first, o.chat_second, o.state,
+                        o.joined_first, o.joined_second, o.invite_list, m.device_id
+                     FROM ownership_offer o JOIN message m USING (conversation_id, seq)
+                     JOIN member dm ON dm.conversation_id = o.conversation_id
+                         AND dm.account_id = ?3 AND dm.removed_seq IS NULL
+                     WHERE o.conversation_id = ?1 AND o.seq = ?2
+                         AND ?3 IN (o.owner_id, o.recipient_id) AND dm.joined_seq <= o.seq
+                         AND (m.expires_at IS NULL OR m.expires_at > ?4)",
+                    params![chat.bytes(), int(seq), session.account.bytes(), now],
+                    |row| {
+                        Ok((
+                            Ulid::from_bytes(row.get(0)?),
+                            Ulid::from_bytes(row.get(1)?),
+                            Ulid::from_bytes(row.get(2)?),
+                            opt_id(row.get(3)?),
+                            numbered(row.get(4)?)?,
+                            row.get::<_, bool>(5)?,
+                            row.get::<_, bool>(6)?,
+                            row.get::<_, Vec<u8>>(7)?,
+                            opt_id(row.get(8)?),
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(OwnershipAnswer::Unavailable);
+            };
+            if !active_device(connection, session.account, device)? {
+                return Ok(OwnershipAnswer::Unavailable);
+            }
+            let exact = std::iter::once(first).chain(second).collect::<Vec<_>>();
+            let mut update = OwnershipOfferUpdate {
+                offer: OwnershipOfferRef {
+                    chat,
+                    seq,
+                    owner,
+                    recipient,
+                },
+                state,
+                joined_list: [
+                    joined_first.then_some(first),
+                    second.filter(|_| joined_second),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                transferred: Vec::new(),
+                invitation_list: Vec::new(),
+            };
+            let Some((accept, mut shown)) = answer else {
+                return Ok(OwnershipAnswer::State(update));
+            };
+            if session.account != recipient {
+                return Ok(OwnershipAnswer::Unavailable);
+            }
+            shown.sort_unstable();
+            if shown != exact {
+                return Ok(OwnershipAnswer::PairChanged);
+            }
+            if state != OwnershipOfferState::Pending {
+                return Ok(OwnershipAnswer::State(update));
+            }
+            let Some((_, pair)) = owned_pair(connection, first, owner)? else {
+                return Ok(OwnershipAnswer::PairChanged);
+            };
+            if !pair.iter().map(|(id, _)| *id).eq(exact) {
+                return Ok(OwnershipAnswer::PairChanged);
+            }
+            if accept {
+                let from = from.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                let invitations: Vec<OwnershipInvite> =
+                    serde_json::from_slice(&invites).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(7, Type::Blob, Box::new(error))
+                    })?;
+                for (id, kind) in &pair {
+                    let (count, member): (i64, bool) = connection.query_row(
+                        "SELECT COUNT(*), COALESCE(MAX(account_id = ?2), 0)
+                         FROM member WHERE conversation_id = ?1",
+                        params![id.bytes(), recipient.bytes()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let limit = if *kind == ChatType::Group {
+                        limits.0
+                    } else {
+                        limits.1
+                    };
+                    if !member && unsigned(count) >= limit {
+                        return Ok(OwnershipAnswer::Full);
+                    }
+                }
+                for (id, kind) in pair {
+                    let inserted = connection.execute(
+                        "INSERT INTO member (conversation_id, account_id, joined_seq)
+                         SELECT id, ?2, last_seq + 1 FROM conversation WHERE id = ?1
+                         ON CONFLICT (conversation_id, account_id) DO NOTHING",
+                        params![id.bytes(), recipient.bytes()],
+                    )? > 0;
+                    connection.execute(
+                        "UPDATE member SET is_owner = 0 WHERE conversation_id = ?1 AND account_id = ?2",
+                        params![id.bytes(), owner.bytes()],
+                    )?;
+                    connection.execute(
+                        "UPDATE member SET is_owner = 1 WHERE conversation_id = ?1 AND account_id = ?2",
+                        params![id.bytes(), recipient.bytes()],
+                    )?;
+                    connection.execute(
+                        "DELETE FROM member_role WHERE conversation_id = ?1 AND account_id IN (?2, ?3)",
+                        params![id.bytes(), owner.bytes(), recipient.bytes()],
+                    )?;
+                    let mut transfer = OwnershipTransfer {
+                        chat: id,
+                        member_list: Vec::new(),
+                        event_list: Vec::new(),
+                        line_list: Vec::new(),
+                    };
+                    if inserted {
+                        update.joined_list.push(id);
+                        let invite = invitations
+                            .iter()
+                            .find(|invite| invite.chat == id)
+                            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                        connection.execute(
+                            "INSERT OR REPLACE INTO invitation
+                             (conversation_id, account_id, inviter, sealed, signature, at, accepted)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                            params![
+                                id.bytes(),
+                                recipient.bytes(),
+                                from.bytes(),
+                                invite.sealed.0,
+                                invite.signature.0,
+                                now
+                            ],
+                        )?;
+                        update.invitation_list.push(InvitationItem {
+                            chat: id,
+                            chat_type: kind,
+                            inviter: owner,
+                            device: from,
+                            sealed: invite.sealed.clone(),
+                            signature: invite.signature.clone(),
+                            at: now,
+                            accepted: true,
+                        });
+                        connection.execute(
+                            "DELETE FROM join_request WHERE conversation_id = ?1 AND account_id = ?2",
+                            params![id.bytes(), recipient.bytes()],
+                        )?;
+                        transfer.event_list.push(write_event(
+                            connection,
+                            event(
+                                id,
+                                recipient,
+                                ChatAction::Joined,
+                                Some(owner),
+                                Audience::Moderators,
+                                now,
+                            ),
+                            None,
+                        )?);
+                        transfer.line_list.extend(write_line(
+                            connection,
+                            id,
+                            device,
+                            LineAction::Joined,
+                            Vec::new(),
+                            now,
+                        )?);
+                    }
+                    for (action, line, target) in [
+                        (ChatAction::MadeMember, LineAction::MadeMember, owner),
+                        (ChatAction::MadeOwner, LineAction::MadeOwner, recipient),
+                    ] {
+                        transfer.event_list.push(write_event(
+                            connection,
+                            event(
+                                id,
+                                recipient,
+                                action,
+                                Some(target),
+                                Audience::Moderators,
+                                now,
+                            ),
+                            None,
+                        )?);
+                        transfer.line_list.extend(write_line(
+                            connection,
+                            id,
+                            device,
+                            line,
+                            vec![target],
+                            now,
+                        )?);
+                    }
+                    let mut members = connection
+                        .prepare("SELECT account_id FROM member WHERE conversation_id = ?1")?;
+                    for account in members.query_map(params![id.bytes()], |row| row.get(0))? {
+                        transfer.member_list.push(Ulid::from_bytes(account?));
+                    }
+                    update.transferred.push(transfer);
+                }
+                update.state = OwnershipOfferState::Accepted;
+            } else {
+                update.state = OwnershipOfferState::Declined;
+            }
+            connection.execute(
+                "UPDATE ownership_offer SET state = ?3, joined_first = ?4, joined_second = ?5
+                 WHERE conversation_id = ?1 AND seq = ?2",
+                params![
+                    chat.bytes(),
+                    int(seq),
+                    u8::from(update.state),
+                    update.joined_list.contains(&first),
+                    second.is_some_and(|id| update.joined_list.contains(&id)),
+                ],
+            )?;
+            Ok(OwnershipAnswer::State(update))
+        };
+        if writes {
+            self.write(change).await
+        } else {
+            self.read(change).await
+        }
     }
 
     async fn ask_to_join(
@@ -2992,7 +3352,7 @@ impl Storage for Sqlite {
                         "SELECT {INVITATION_COLUMNS} FROM invitation i
                          JOIN conversation c ON c.id = i.conversation_id
                          JOIN device d ON d.id = i.inviter
-                         WHERE i.conversation_id = ?1 AND i.account_id = ?2 AND i.at >= ?3"
+                         WHERE i.conversation_id = ?1 AND i.account_id = ?2 AND i.at >= ?3 AND i.accepted = 0"
                     ),
                     params![chat.bytes(), account.bytes(), expire_before],
                     invitation_row,
@@ -3083,7 +3443,12 @@ impl Storage for Sqlite {
                 "SELECT {INVITATION_COLUMNS} FROM invitation i
                  JOIN conversation c ON c.id = i.conversation_id
                  JOIN device d ON d.id = i.inviter
-                 WHERE i.account_id = ?1 AND i.at >= ?2 ORDER BY i.at"
+                 WHERE i.account_id = ?1 AND (
+                    (i.accepted = 0 AND i.at >= ?2) OR (i.accepted = 1 AND EXISTS (
+                        SELECT 1 FROM member m WHERE m.conversation_id = i.conversation_id
+                        AND m.account_id = i.account_id
+                    ))
+                 ) ORDER BY i.at"
             ))?;
             let mut invitation_list = Vec::new();
             let rows =
@@ -4328,6 +4693,55 @@ impl Storage for Sqlite {
     async fn append_message(&self, message: NewMessage) -> Result<Appended> {
         self.write(move |connection| {
             let chat = message.chat;
+            let mut ownership = None;
+            if !message.ownership_chat_list.is_empty() {
+                let mut shown = message.ownership_chat_list.clone();
+                shown.sort_unstable();
+                let first = shown[0];
+                let second = shown.get(1).map(|id| *id.bytes());
+                let invite_list = serde_json::to_vec(&message.ownership_invite_list)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                let replay = connection.query_row(
+                    "SELECT seq, saved_at, owner_id, chat_first, chat_second, invite_list
+                     FROM ownership_offer WHERE conversation_id = ?1 AND signature = ?2",
+                    params![chat.bytes(), message.signature],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get::<_, [u8; 16]>(2)?,
+                        row.get::<_, [u8; 16]>(3)?, row.get::<_, Option<[u8; 16]>>(4)?,
+                        row.get::<_, Vec<u8>>(5)?)),
+                ).optional()?;
+                if !active_device(connection, message.account, message.device)? {
+                    return Ok(Appended::InvalidOffer);
+                }
+                if let Some((seq, saved_at, owner, old_first, old_second, old_invites)) = replay {
+                    return Ok(if owner == *message.account.bytes() && old_first == *first.bytes()
+                        && old_second == second && shown.len() <= 2 && old_invites == invite_list {
+                        Appended::OfferReplay { seq: unsigned(seq), saved_at }
+                    } else {
+                        Appended::InvalidOffer
+                    });
+                }
+                let Some((base, pair)) = owned_pair(connection, first, message.account)? else {
+                    return Ok(Appended::InvalidOffer);
+                };
+                if !pair.iter().map(|(id, _)| id).eq(&shown) {
+                    return Ok(Appended::InvalidOffer);
+                }
+                let recipient: Option<[u8; 16]> = connection.query_row(
+                    "SELECT a.id FROM conversation c
+                     JOIN member sender ON sender.conversation_id = c.id AND sender.account_id = ?2
+                     JOIN member peer ON peer.conversation_id = c.id AND peer.account_id <> ?2
+                     JOIN account a ON a.id = peer.account_id
+                     WHERE c.id = ?1 AND c.type = 1 AND sender.removed_seq IS NULL
+                        AND a.owner_id IS NULL AND a.disabled_at IS NULL
+                        AND a.invite_public_key IS NOT NULL",
+                    params![chat.bytes(), message.account.bytes()],
+                    |row| row.get(0),
+                ).optional()?;
+                let Some(recipient) = recipient else {
+                    return Ok(Appended::InvalidOffer);
+                };
+                ownership = Some((base, first, second, recipient, invite_list));
+            }
             if message.kind == Kind::Commit {
                 let current: Option<i64> = connection
                     .query_row(
@@ -4391,6 +4805,21 @@ impl Storage for Sqlite {
                     return Ok(Appended::Full);
                 }
             }
+            if let Some(action) = &message.action
+                && action.kind == ActionKind::Remove
+            {
+                for account in &action.account_list {
+                    let owner: bool = connection.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1
+                         AND account_id = ?2 AND is_owner = 1)",
+                        params![chat.bytes(), account.bytes()],
+                        |row| row.get(0),
+                    )?;
+                    if owner {
+                        return Ok(Appended::OwnerRemoval);
+                    }
+                }
+            }
             let seq: i64 = connection.query_row(
                 "UPDATE conversation SET last_seq = last_seq + 1, last_kind = ?2 WHERE id = ?1
                  RETURNING last_seq",
@@ -4446,6 +4875,28 @@ impl Storage for Sqlite {
                         .map(|topic| topic.bytes().to_vec())
                 ],
             )?;
+            let replaced_offer = if let Some((base, first, second, recipient, invite_list)) = ownership {
+                let replaced = connection.query_row(
+                    "UPDATE ownership_offer SET state = 3 WHERE username_base = ?1 AND state = 0
+                     RETURNING conversation_id, seq, owner_id, recipient_id",
+                    params![base],
+                    |row| Ok(OwnershipOfferRef {
+                        chat: Ulid::from_bytes(row.get(0)?), seq: unsigned(row.get(1)?),
+                        owner: Ulid::from_bytes(row.get(2)?), recipient: Ulid::from_bytes(row.get(3)?),
+                    }),
+                ).optional()?;
+                connection.execute(
+                    "INSERT INTO ownership_offer
+                     (conversation_id, seq, owner_id, recipient_id, username_base, chat_first,
+                      chat_second, signature, invite_list, saved_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![chat.bytes(), seq, message.account.bytes(), recipient,
+                        base, first.bytes(), second, message.signature, invite_list, message.now],
+                )?;
+                replaced
+            } else {
+                None
+            };
             if message.slow {
                 let topic = message.topic.unwrap_or(GENERAL_TOPIC);
                 connection.execute(
@@ -4652,6 +5103,13 @@ impl Storage for Sqlite {
             // the people it brought in too, holds the key the newest share is sealed under.
             let mut profile = None;
             if let (Some(key), Some(epoch)) = (message.chat_key, message.epoch) {
+                if message.action.is_none() {
+                    connection.execute(
+                        "DELETE FROM invitation WHERE conversation_id = ?1 AND account_id = ?2
+                         AND accepted = 1",
+                        params![chat.bytes(), message.account.bytes()],
+                    )?;
+                }
                 profile = connection
                     .query_row(
                         "UPDATE conversation_profile SET key = ?2, key_epoch = ?3
@@ -4668,6 +5126,7 @@ impl Storage for Sqlite {
                 line_list,
                 gone_list,
                 profile,
+                replaced_offer: replaced_offer.map(Box::new),
             })
         })
         .await

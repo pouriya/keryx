@@ -184,6 +184,15 @@ class MainActivity : ComponentActivity() {
     private val stickersGone = mutableStateMapOf<String, Boolean>()
     private var loadingOlder = false
     private val happened = mutableStateListOf<String>()
+
+    private data class OwnershipDraft(
+        val account: String,
+        val chats: List<OwnershipOfferChat>,
+        val tag: Long,
+        val direct: String? = null,
+    )
+
+    private var ownershipDraft: OwnershipDraft? = null
     private var lookingFor: String? = null
     private lateinit var engine: Engine
     private lateinit var platform: Platform
@@ -944,13 +953,14 @@ class MainActivity : ComponentActivity() {
                 people = people,
                 known = known,
                 found = found,
-                onSearch = ::searchPeople,
+                onSearch = ::searchDirectory,
                 onBack = { groupOpen.value = null },
                 onProfile = { profileOf.value = it },
                 onMessage = { account ->
                     groupOpen.value = null
                     actionsOf(account).onMessage?.invoke()
                 },
+                onOffer = ::startOwnershipOffer,
             )
         }
         invitationOpen.value?.let { chat -> InvitationPage(chat, people) { invitationOpen.value = null } }
@@ -1214,6 +1224,7 @@ class MainActivity : ComponentActivity() {
             list.clear()
             folders.clear()
             groups.clear()
+            ownershipDraft = null
             people.clear()
             messages.clear()
             notices.clear()
@@ -1241,7 +1252,18 @@ class MainActivity : ComponentActivity() {
         engine = next
         profiles = Profiles(next, people)
         agentAccounts = AgentAccounts(next)
-        groupHost = GroupHost(groups, next) { me.value }
+        groupHost =
+            GroupHost(
+                groups,
+                next,
+                me = { me.value },
+                connected = { linkState.value in setOf(Link.Connected, Link.Updating) },
+                tagged = { command ->
+                    val tag = nextAccountTag++
+                    next.send(tag, command)
+                    tag
+                },
+            )
         accountScreen.value += 1
         engine.inApp(foreground.value)
     }
@@ -1517,6 +1539,7 @@ class MainActivity : ComponentActivity() {
             CONTENT_SUGGESTION -> text ?: suggestionPreview(bubble.suggestion)
             CONTENT_ACTIVITY -> text ?: getString(R.string.activity_label)
             CONTENT_GRAPH -> graphPreview(bubble.graph)
+            CONTENT_OWNERSHIP_OFFER -> getString(R.string.ownership_offer)
             else -> text.orEmpty()
         }
     }
@@ -1539,6 +1562,7 @@ class MainActivity : ComponentActivity() {
             CONTENT_SUGGESTION -> text ?: suggestionPreview(message.suggestion)
             CONTENT_ACTIVITY -> text ?: getString(R.string.activity_label)
             CONTENT_GRAPH -> graphPreview(message.graph)
+            CONTENT_OWNERSHIP_OFFER -> getString(R.string.ownership_offer)
             CONTENT_SCRIPT_REQUEST -> message.script_request?.title?.let(::firstLine) ?: getString(R.string.script_request)
             else -> text.orEmpty()
         }
@@ -2102,6 +2126,11 @@ class MainActivity : ComponentActivity() {
                 probeGen++
             }
             is Event.Offline -> {
+                if (ownershipDraft != null) {
+                    ownershipDraft = null
+                    groups.sendingOffer = false
+                    groups.offerError = "offline"
+                }
                 linkState.value = if (netUp) Link.Connecting else Link.Waiting
                 if (linkState.value == Link.Connecting && place.value == Place.Chats) probe()
             }
@@ -2184,7 +2213,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
             // A group joined by Welcome may bring only lines, so a chat not listed yet asks for the list.
-            is Event.ChatReady -> if (list.rows.none { it.id == event.chat }) engine.send(Command.ChatList)
+            is Event.ChatReady -> {
+                ownershipDraft?.takeIf { it.direct == event.chat }?.let { sendOwnershipOffer(it, event.chat) }
+                if (list.rows.none { it.id == event.chat }) engine.send(Command.ChatList)
+            }
             is Event.Line -> {
                 if (list.rows.none { it.id == event.chat }) engine.send(Command.ChatList)
                 list.line(
@@ -2299,7 +2331,10 @@ class MainActivity : ComponentActivity() {
             }
             is Event.Started -> {
                 // A group or channel made here shows on top of the list with nothing opened, chosen by the author.
-                if (groups.creating == event.chat) {
+                val offer = ownershipDraft?.takeIf { it.account == event.account && it.direct == null }
+                if (offer != null) {
+                    ownershipDraft = offer.copy(direct = event.chat)
+                } else if (groups.creating == event.chat) {
                     groups.creating = null
                     creatingType.value = null
                     groups.fresh = event.chat
@@ -2311,6 +2346,12 @@ class MainActivity : ComponentActivity() {
                 engine.send(Command.ChatList)
             }
             is Event.Error -> {
+                val offer = ownershipDraft
+                if (offer != null && offer.tag == event.tag) {
+                    ownershipDraft = null
+                    groups.sendingOffer = false
+                    groups.offerError = event.code
+                }
                 happened[0] = "Error: ${event.code}"
                 if (place.value == Place.Setup || place.value == Place.Words) return
                 if (event.code == "not_joined" || event.code == "no_device") {
@@ -2632,6 +2673,40 @@ class MainActivity : ComponentActivity() {
             ringing.value = null
             engine.send(Command.JoinCall(incoming.chat, incoming.seq, record = callDevices.record))
         }
+    }
+
+    private fun startOwnershipOffer(
+        account: String,
+        chats: List<OwnershipOfferChat>,
+    ) {
+        if (groups.sendingOffer) return
+        groups.offerError = null
+        groups.sendingOffer = true
+        val tag = nextAccountTag++
+        ownershipDraft = OwnershipDraft(account, chats, tag)
+        engine.send(tag, Command.StartChat(account))
+    }
+
+    private fun sendOwnershipOffer(
+        draft: OwnershipDraft,
+        direct: String,
+    ) {
+        ownershipDraft = null
+        val worker = engine
+        worker.submit(
+            Command.SendOwnershipOffer(direct, draft.account, draft.chats.map { it.chat }),
+            finished = { event ->
+                if (engine === worker) {
+                    groups.sendingOffer = false
+                    if (event.status.state == "succeeded") {
+                        groupOpen.value = null
+                        openChat(direct)
+                    } else {
+                        groups.offerError = event.failureCode() ?: "storage_io"
+                    }
+                }
+            },
+        )
     }
 
     /**

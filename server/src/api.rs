@@ -70,7 +70,8 @@ use tracing::Instrument;
 
 use crate::captcha;
 use crate::chat::{
-    Hub, Job, Out, Work, answer_of, encode, push, push_events, push_folders, push_lines,
+    Hub, Job, Out, Work, answer_of, encode, ownership_offer_gone, push, push_events, push_folders,
+    push_lines,
 };
 use crate::file;
 use crate::moq;
@@ -181,10 +182,11 @@ const CHAT_PERMISSION_LIST: &[&str] = &[
     VIEW_RECEIVED_OTHERS,
     VIEW_SEEN_OTHERS,
 ];
-const DIRECT_SCRIPT_PERMISSIONS: &[&str] = &[
+const DIRECT_ONLY_PERMISSIONS: &[&str] = &[
     "message.send.script_request",
     "message.send.script_result",
     "message.send.script_capability",
+    "message.send.ownership_offer",
 ];
 const VIEWS_OF_OTHERS: &[&str] = &[VIEW_RECEIVED_OTHERS, VIEW_SEEN_OTHERS];
 
@@ -258,7 +260,7 @@ pub fn permission_list() -> Vec<String> {
         }
     }
     list.extend(
-        DIRECT_SCRIPT_PERMISSIONS
+        DIRECT_ONLY_PERMISSIONS
             .iter()
             .map(|name| format!("direct.{name}")),
     );
@@ -298,6 +300,7 @@ pub fn send_permission(content_kind: ContentKind) -> &'static str {
         ContentKind::ScriptRequest => "message.send.script_request",
         ContentKind::ScriptResult => "message.send.script_result",
         ContentKind::ScriptCapability => "message.send.script_capability",
+        ContentKind::OwnershipOffer => "message.send.ownership_offer",
     }
 }
 
@@ -561,6 +564,7 @@ pub struct BodyLimits {
     pub script_request: u64,
     pub script_result: u64,
     pub script_capability: u64,
+    pub ownership_offer: u64,
     /// An account's sealed draft in one chat, which is not a message.
     pub draft: u64,
     /// One sealed folder name.
@@ -592,6 +596,7 @@ impl Default for BodyLimits {
             script_request: 64 * 1024,
             script_result: 64 * 1024,
             script_capability: 64 * 1024,
+            ownership_offer: 64 * 1024,
             draft: 64 * 1024,
             folder_name: 256,
             kv_value: 4 * 1024,
@@ -622,6 +627,7 @@ impl BodyLimits {
             ContentKind::ScriptRequest => self.script_request,
             ContentKind::ScriptResult => self.script_result,
             ContentKind::ScriptCapability => self.script_capability,
+            ContentKind::OwnershipOffer => self.ownership_offer,
         }
     }
 }
@@ -2650,7 +2656,11 @@ async fn run_create_group(
             event,
             line,
             profile,
+            invalidated_offer,
         } => {
+            if let Some(offer) = invalidated_offer {
+                ownership_offer_gone(app, offer);
+            }
             let members = [account];
             app.hub
                 .deliver(&members, Some(device), &ServerFrame::ChatEvent(event));
@@ -2712,6 +2722,9 @@ async fn adders(app: &App, chat: Ulid, chat_type: ChatType) -> Result<Vec<Ulid>,
 /// A whole chat gone for everyone: its members told, out of their folders, and its files' bytes
 /// removed.
 async fn chat_gone(app: &App, chat: Ulid, actor: Ulid, removed: Removed) -> Result<(), Refused> {
+    if let Some(offer) = removed.invalidated_offer {
+        ownership_offer_gone(app, offer);
+    }
     app.hub.deliver(
         &removed.member_list,
         None,
@@ -2770,7 +2783,7 @@ pub async fn run_chat_remove(
     if access.role != ChatRole::Owner && !app.storage.is_admin(session.account).await? {
         return Err(refused(403, "no_permission", "You may not do this"));
     }
-    let Some(removed) = app.storage.remove_chat(chat).await? else {
+    let Some(removed) = app.storage.remove_chat(chat, session.account).await? else {
         return Err(refused(404, "not_member", "You are not in that chat"));
     };
     chat_gone(app, chat, session.account, removed).await?;
@@ -2809,7 +2822,11 @@ async fn leave_as(app: &App, chat: Ulid, account: Ulid, device: Ulid) -> Result<
             push_folders(app, &[account]).await?;
             Ok(())
         }
-        Left::Removed(removed) => chat_gone(app, chat, account, removed).await,
+        Left::Owner => Err(refused(
+            409,
+            "ownership_confirmation_required",
+            "Transfer ownership or confirm removal of the chats you own",
+        )),
     }
 }
 
@@ -2840,6 +2857,11 @@ pub async fn run_chat_role(
             404,
             "not_member",
             "That account is not in this chat",
+        )),
+        RoleSet::OfferRequired => Err(refused(
+            409,
+            "ownership_offer_required",
+            "Send an ownership offer to transfer ownership",
         )),
         RoleSet::LastOwner => Err(refused(
             409,
@@ -3054,6 +3076,7 @@ pub async fn run_invite(
                 sealed: input.sealed,
                 signature: Bytes(signature.to_vec()),
                 at: now,
+                accepted: false,
             }),
         },
     );
@@ -3078,7 +3101,7 @@ pub async fn run_invite_answer(
         .own_invitations(session.account, expire_before)
         .await?
     {
-        if item.chat == chat {
+        if item.chat == chat && !item.accepted {
             chat_type = Some(item.chat_type);
         }
     }
@@ -5006,6 +5029,100 @@ async fn run_script_claim(
     })
 }
 
+/// Reads a direct chat's offer, or commits the successor's answer to its exact pair.
+async fn run_ownership_offer(
+    app: &App,
+    caller: &Caller,
+    reference: Ulid,
+    chat: Ulid,
+    seq: u64,
+    answer: Option<(bool, Vec<Ulid>)>,
+) -> Result<ServerFrame, Refused> {
+    use crate::storage::OwnershipAnswer;
+
+    check(app, caller, Need::Device).await?;
+    let session = caller.session()?;
+    let answering = answer.is_some();
+    let update = match app
+        .storage
+        .ownership_offer(
+            chat,
+            seq,
+            session,
+            answer,
+            (
+                app.settings.limits.group_members,
+                app.settings.limits.channel_members,
+            ),
+            app.storage.saved_now(),
+        )
+        .await?
+    {
+        OwnershipAnswer::State(update) => update,
+        OwnershipAnswer::Unavailable => {
+            return Err(refused(
+                404,
+                "ownership_offer_unavailable",
+                "This ownership offer is unavailable",
+            ));
+        }
+        OwnershipAnswer::PairChanged => {
+            return Err(refused(
+                409,
+                "ownership_pair_changed",
+                "The chats in this offer have changed",
+            ));
+        }
+        OwnershipAnswer::Full => {
+            return Err(refused(
+                409,
+                "chat_full",
+                "One of these chats has no room for you",
+            ));
+        }
+    };
+    if answering {
+        app.hub.deliver(
+            &[update.offer.owner, update.offer.recipient],
+            session.device,
+            &ServerFrame::OwnershipOfferState {
+                reference: None,
+                chat,
+                seq,
+                state: update.state,
+                joined_list: update.joined_list.clone(),
+            },
+        );
+    }
+    for invitation in update.invitation_list {
+        app.hub.deliver(
+            &[update.offer.recipient],
+            None,
+            &ServerFrame::Invitation {
+                chat: invitation.chat,
+                invitation: Some(invitation),
+            },
+        );
+    }
+    for transfer in update.transferred {
+        push_events(
+            app,
+            transfer.chat,
+            &transfer.member_list,
+            transfer.event_list,
+        )
+        .await?;
+        push_lines(app, &transfer.member_list, transfer.line_list);
+    }
+    Ok(ServerFrame::OwnershipOfferState {
+        reference: Some(reference),
+        chat,
+        seq,
+        state: update.state,
+        joined_list: update.joined_list,
+    })
+}
+
 /// What a device's frames do: reads answer here, and everything else goes through the chat's task.
 pub async fn run_frame(
     app: &Arc<App>,
@@ -5051,6 +5168,66 @@ pub async fn run_frame(
                 run_script_claim(app, &caller, reference, *chat, *seq, None)
             );
             return Some(answer_of(reference, result));
+        }
+        ClientFrame::OwnershipOfferStatus {
+            reference,
+            chat,
+            seq,
+        } => {
+            let result = operation!(
+                "OwnershipOfferStatus",
+                "ownership_offer_status",
+                run_ownership_offer(app, &caller, *reference, *chat, *seq, None)
+            );
+            return Some(answer_of(*reference, result));
+        }
+        ClientFrame::OwnershipOfferAnswer {
+            reference,
+            chat,
+            seq,
+            accept,
+            chat_list,
+        } => {
+            let result = operation!(
+                "OwnershipOfferAnswer",
+                "ownership_offer_answer",
+                run_ownership_offer(
+                    app,
+                    &caller,
+                    *reference,
+                    *chat,
+                    *seq,
+                    Some((*accept, chat_list.clone()))
+                )
+            );
+            return Some(answer_of(*reference, result));
+        }
+        ClientFrame::ChatRemovePair {
+            reference,
+            chat,
+            chat_list,
+        } => {
+            let result = operation!("ChatRemovePair", "chat_remove_pair", async {
+                let (session, _) = group_access(app, &caller, *chat).await?;
+                let removed = app
+                    .storage
+                    .remove_owned_pair(*chat, chat_list.clone(), session)
+                    .await?
+                    .ok_or_else(|| {
+                        refused(
+                            409,
+                            "ownership_pair_changed",
+                            "Review the current chats before confirming removal",
+                        )
+                    })?;
+                for (id, item) in removed {
+                    chat_gone(app, id, session.account, item).await?;
+                }
+                Ok(ServerFrame::Done {
+                    reference: *reference,
+                })
+            });
+            return Some(answer_of(*reference, result));
         }
         ClientFrame::Times {
             reference,
@@ -7324,7 +7501,7 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
                 }
             }
             permission_list.extend(
-                DIRECT_SCRIPT_PERMISSIONS
+                DIRECT_ONLY_PERMISSIONS
                     .iter()
                     .map(|name| format!("direct.{name}")),
             );

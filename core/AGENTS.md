@@ -660,3 +660,15 @@ day and the icon's own tile by night. Checks, online and an unread time at night
 
 **No unit tests. Integration tests only, in `tests/`.** See
 [tests/AGENTS.md](tests/AGENTS.md), including its rule about the coverage table.
+
+
+## Group and channel ownership offers
+
+Core sends ownership offers through the durable signed-message queue. Kind 20
+holds the exact chat IDs, types, usernames and sealed invitations. The server
+keeps the existing signed invitation format for the chats a successor joins.
+An accepted invitation arrives live or in sync. Core opens it with the account
+invitation key, installs the chat profile key, and joins MLS using the same
+invitation commit as usual. The original card receives WebSocket status events.
+Core retries the confirmed exact-pair removal through the management outbox
+and treats a synchronized absence of all reviewed chats as complete.

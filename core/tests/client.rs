@@ -1602,6 +1602,9 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
         ClientFrame::WelcomeReceived { .. } => "welcome_received",
         ClientFrame::ScriptClaim { .. } => "script_claim",
         ClientFrame::ScriptClaimStatus { .. } => "script_claim_status",
+        ClientFrame::OwnershipOfferStatus { .. } => "ownership_offer_status",
+        ClientFrame::OwnershipOfferAnswer { .. } => "ownership_offer_answer",
+        ClientFrame::ChatRemovePair { .. } => "chat_remove_pair",
         ClientFrame::Seen { .. } => "seen",
         ClientFrame::Received { .. } => "received",
         ClientFrame::Typing { .. } => "typing",
@@ -1650,6 +1653,9 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
         | ClientFrame::MessageRange { reference, .. }
         | ClientFrame::ScriptClaim { reference, .. }
         | ClientFrame::ScriptClaimStatus { reference, .. }
+        | ClientFrame::OwnershipOfferStatus { reference, .. }
+        | ClientFrame::OwnershipOfferAnswer { reference, .. }
+        | ClientFrame::ChatRemovePair { reference, .. }
         | ClientFrame::Times { reference, .. }
         | ClientFrame::Draft { reference, .. }
         | ClientFrame::FolderId { reference }
@@ -3728,6 +3734,9 @@ impl World {
             // These operations are driven by the server's tests.
             ClientFrame::ScriptClaim { .. }
             | ClientFrame::ScriptClaimStatus { .. }
+            | ClientFrame::OwnershipOfferStatus { .. }
+            | ClientFrame::OwnershipOfferAnswer { .. }
+            | ClientFrame::ChatRemovePair { .. }
             | ClientFrame::ChatRemove { .. }
             | ClientFrame::Leave { .. }
             | ClientFrame::ChatRole { .. }

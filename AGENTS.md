@@ -309,7 +309,7 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   is a recorded note, chosen by the author.** It is numbered 4, right after image, and every kind
   from video on moved up one, so the numbers are text 0, voice 1, reaction 2, image 3, music 4,
   video 5, doc 6, file 7, call 8, media_bundle 9, question 10, answer 11, sticker 12, suggestion 13 and
-  ack 14, activity 15, graph 16, script_request 17, script_result 18 and script_capability 19.
+  ack 14, activity 15, graph 16, script_request 17, script_result 18, script_capability 19 and ownership_offer 20.
 - **A reaction is content.** It does not affect the unread count, but it brings the chat up in
   the sorted list and shows as the preview, like "Sara reacted 👍", until the next message.
 - **After a call, clients show the recording if it exists, and either person can remove it.** How the
@@ -517,8 +517,18 @@ The author approved this first release design and chose to build server and core
   the owner free to offer the chats to someone else.
   Acceptance transfers both chats under the base to the same account when both exist.
   The former owner becomes a member and can leave. If the owner leaves without a
-  transfer, the removal decision covers both chats when both exist. The ownership-offer
-  protocol and recipient flow are still open.
+  transfer, the removal decision covers both chats when both exist. The author chose
+  kind 20 for an encrypted, immutable, deletable direct-chat message with its own
+  `direct.message.send.ownership_offer` permission and a 64 KiB sealed-body limit.
+  The server saves the message and exact pair together. The original card lists the
+  usernames and shows Accept or Decline while pending. Replacement, deletion of the
+  message and changes to the pair make a pending offer unavailable. The recipient
+  answers over WebSocket and both participants can refresh status there.
+  Acceptance transfers the roles and adds any missing memberships in one transaction.
+  The existing account-sealed invitations carry the new members into MLS and survive
+  reconnects until the join is committed. A person whose encryption is missing cannot
+  receive an offer. The author chose an exact-pair confirmation before removing the
+  chats. If the confirmed pair changes, the owner reviews it again.
 - **Group and channel creation, chosen by the author.** A base of 1–24 lowercase ASCII
   characters uses the account username character rules and reserves both `<base>_group`
   and `<base>_channel`. A base may itself end with a reserved suffix. An existing chat owner
@@ -532,8 +542,8 @@ The author approved this first release design and chose to build server and core
   and adding or inviting members are separate actions.
   The creation receipt stays until the creating account is removed. An exact retry returns the original chat ID,
   even after deletion. A retry with different input under the same action ID is refused.
-- **When the last owner leaves, the group or channel is removed for everyone.** So a group
-  always has an owner, and the last member to leave is always its owner.
+- **An owner can leave after an accepted transfer or after confirming removal of
+  the exact chats.** Removing the pair deletes its live chats together.
 - **Leaving a group or channel means not seeing it** until joining again. **On rejoining, a
   person sees what they had before and everything from then on.** Messages from while they
   were away stay unreadable, because no key was wrapped for them.
@@ -1730,8 +1740,8 @@ about groups and channels stands; this section adds what the author decides as t
 - **Creating chats is `direct.create`, `group.create` and `channel.create`, chosen by the author**, each
   held by member, moderator and admin; `chat.create_direct` is renamed and `chat.create_group` becomes
   `group.create`.
-- **Only owners make or unmake moderators and owners, another owner included, chosen by the author**, and
-  the last owner cannot step down without making someone else owner first.
+- **Only owners make or unmake moderators, chosen by the author.** An accepted
+  ownership offer changes the sole owner of both chats in the pair together.
 - **The "may others add me" switch is two `kv` keys, `privacy.add.group` and `privacy.add.channel`,
   chosen by the author**, each `"everyone"` or `"nobody"`, everyone by default.
 - **Direct chats stay as they are, chosen by the author:** topics, threads, mentions, slow mode, options

@@ -186,6 +186,29 @@ internal class GroupState {
     /** When slow mode lets this account write again in each chat, from the server's refusal or this phone's own send. */
     val slowUntil = mutableStateMapOf<String, Long>()
 
+    val ownershipOffers = mutableStateMapOf<Pair<String, Long>, Int>()
+    val ownershipErrors = mutableStateMapOf<Pair<String, Long>, String>()
+    val ownershipWaiting = mutableStateMapOf<Pair<String, Long>, Long>()
+    var sendingOffer by mutableStateOf(false)
+    var offerError by mutableStateOf<String?>(null)
+
+    fun ownedPair(chat: String): List<OwnershipOfferChat> {
+        val info = infos[chat] ?: return emptyList()
+        val handle = info.username ?: return emptyList()
+        if (info.role != "owner") return emptyList()
+        val group = info.type == TYPE_GROUP
+        val base = handle.removeSuffix(if (group) "_group" else "_channel")
+        val counterpart = base + if (group) "_channel" else "_group"
+        return infos.mapNotNull { (id, other) ->
+            val username = other.username
+            if (username != null && other.role == "owner" && (id == chat || username == counterpart)) {
+                OwnershipOfferChat(id, username, other.type)
+            } else {
+                null
+            }
+        }.sortedBy { it.type }
+    }
+
     fun info(chat: String) = infos[chat]
 
     fun isGroupish(chat: String) = infos[chat]?.type.let { it == TYPE_GROUP || it == TYPE_CHANNEL }
@@ -397,7 +420,23 @@ internal class GroupState {
                 found.clear()
                 found.addAll(event.chat_list)
             }
-            is Event.Error -> if (event.code in GROUP_CODES) refusal = event.code
+            is Event.OwnershipOfferState -> {
+                val key = event.chat to event.seq
+                if (event.state != 0 || ownershipOffers[key] in listOf(null, 0)) ownershipOffers[key] = event.state
+                ownershipWaiting.remove(key)
+                ownershipErrors.remove(key)
+            }
+            is Event.Error -> {
+                if (event.code in GROUP_CODES) refusal = event.code
+                ownershipWaiting.entries.firstOrNull { it.value == event.tag }?.key?.let { key ->
+                    ownershipWaiting.remove(key)
+                    if (event.code == "ownership_offer_unavailable" || event.code == "ownership_pair_changed") {
+                        ownershipOffers[key] = 3
+                    } else {
+                        ownershipErrors[key] = event.code
+                    }
+                }
+            }
             is Event.Failed -> {
                 val seconds = event.seconds
                 if (event.code == "slow_mode" && seconds != null) slowUntil[event.chat] = System.currentTimeMillis() + seconds * 1000
@@ -424,6 +463,11 @@ internal class GroupState {
         copies.clear()
         joining.clear()
         slowUntil.clear()
+        ownershipOffers.clear()
+        ownershipErrors.clear()
+        ownershipWaiting.clear()
+        sendingOffer = false
+        offerError = null
         unread = Unread()
         creating = null
         creationFailure = null
@@ -1783,6 +1827,7 @@ internal fun PeoplePicker(
     ink: Ink,
     modifier: Modifier = Modifier,
     leaveOut: Set<String> = emptySet(),
+    single: Boolean = false,
 ) {
     val wanted = query.trim()
     val mine =
@@ -1792,6 +1837,16 @@ internal fun PeoplePicker(
     val strangers = if (wanted.isEmpty()) emptyList() else found.filter { it.id != me && it.id !in known && it.id !in leaveOut }
     val names = remember { mutableStateMapOf<String, String>() }
     for (brief in found) names[brief.id] = brief.display_name?.takeIf { it.isNotBlank() } ?: brief.username
+
+    fun pick(account: String) {
+        if (account in picked) {
+            picked.remove(account)
+        } else {
+            if (single) picked.clear()
+            picked.add(account)
+        }
+    }
+
     val kit = kit()
     Column(modifier) {
         Field(
@@ -1837,7 +1892,7 @@ internal fun PeoplePicker(
             if (mine.isNotEmpty() && wanted.isNotEmpty()) item { SectionTitle(stringResource(R.string.group_your_chats), ink) }
             items(mine, key = { "k$it" }) { account ->
                 PickRow(account, personName(account, people), people[account]?.username, account in picked, ink, account != mine.first()) {
-                    if (account in picked) picked.remove(account) else picked.add(account)
+                    pick(account)
                 }
             }
             if (strangers.isNotEmpty()) {
@@ -1851,7 +1906,7 @@ internal fun PeoplePicker(
                         ink,
                         brief != strangers.first(),
                     ) {
-                        if (brief.id in picked) picked.remove(brief.id) else picked.add(brief.id)
+                        pick(brief.id)
                     }
                 }
             }
@@ -1931,6 +1986,8 @@ internal class GroupHost(
     val state: GroupState,
     val engine: Engine,
     val me: () -> String?,
+    val connected: () -> Boolean,
+    val tagged: (Command) -> Long,
 )
 
 internal val LocalGroups = staticCompositionLocalOf<GroupHost?> { null }
@@ -2008,6 +2065,7 @@ internal fun GroupPage(
     onBack: () -> Unit,
     onProfile: (String) -> Unit,
     onMessage: (String) -> Unit,
+    onOffer: (String, List<OwnershipOfferChat>) -> Unit,
 ) {
     val host = LocalGroups.current ?: return
     val groups = host.state
@@ -2027,7 +2085,8 @@ internal fun GroupPage(
         GroupSub.Options -> OptionsPage(chat, info, ink, back)
         GroupSub.Edit -> EditGroupPage(chat, type, ink, back)
         GroupSub.Add -> AddPeoplePage(chat, me, people, known, found, onSearch, ink, back)
-        GroupSub.Page, GroupSub.Members -> MainGroupPage(chat, info, people, ink, onBack, onProfile, onMessage) { sub = it }
+        GroupSub.Page, GroupSub.Members ->
+            MainGroupPage(chat, info, people, known, found, onSearch, ink, onBack, onProfile, onMessage, onOffer) { sub = it }
     }
 }
 
@@ -2036,10 +2095,14 @@ private fun MainGroupPage(
     chat: String,
     info: GroupInfo,
     people: Map<String, AccountBrief>,
+    known: List<String>,
+    found: List<AccountBrief>,
+    onSearch: (String) -> Unit,
     ink: Ink,
     onBack: () -> Unit,
     onProfile: (String) -> Unit,
     onMessage: (String) -> Unit,
+    onOffer: (String, List<OwnershipOfferChat>) -> Unit,
     onSub: (GroupSub) -> Unit,
 ) {
     val host = LocalGroups.current ?: return
@@ -2057,13 +2120,18 @@ private fun MainGroupPage(
     var query by remember { mutableStateOf("") }
     var acting by remember { mutableStateOf<MemberItem?>(null) }
     var asking by remember { mutableStateOf<String?>(null) }
-    var picking by remember { mutableStateOf(false) }
+    var picking by remember(chat) { mutableStateOf(false) }
+    var successor by remember(chat) { mutableStateOf<String?>(null) }
+    var reviewedPair by remember(chat) { mutableStateOf<List<OwnershipOfferChat>>(emptyList()) }
     val context = LocalContext.current
     Over(onBack, kit.ground) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 12.dp)) {
             GroupCover(chat, name, info, onBack, if (groups.managing(chat)) ({ onSub(GroupSub.Edit) }) else null)
             Spacer(Modifier.height(6.dp))
             if (asking == null) saving.Status(ink)
+            groups.offerError?.let { code ->
+                Text(stringResource(ownershipError(code)), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = kit.red)
+            }
             val bio = profile?.bio?.takeIf { it.isNotBlank() }
             val links = profile?.link_list.orEmpty()
             if (info?.username != null || bio != null || links.isNotEmpty()) {
@@ -2228,8 +2296,20 @@ private fun MainGroupPage(
                     ink,
                     tone = kit.red,
                     icon = GroupGlyphs.out,
-                ) { asking = "leave" }
+                ) {
+                    reviewedPair = groups.ownedPair(chat)
+                    asking = "leave"
+                }
                 if (groups.owning(chat)) {
+                    ValueLine(
+                        stringResource(R.string.ownership_transfer),
+                        null,
+                        ink,
+                        icon = GroupGlyphs.crown,
+                    ) {
+                        groups.offerError = null
+                        picking = true
+                    }
                     ValueLine(
                         stringResource(if (channel) R.string.channel_delete else R.string.group_delete),
                         null,
@@ -2242,20 +2322,49 @@ private fun MainGroupPage(
         }
     }
     acting?.let { member ->
-        MemberSheet(chat, type, member, people, ink, { acting = null }, { onProfile(member.account) }) { onMessage(member.account) }
+        MemberSheet(
+            chat, type, member, people, ink, { acting = null }, { onProfile(member.account) },
+            onOffer = {
+                acting = null
+                reviewedPair = groups.ownedPair(chat)
+                successor = member.account
+            },
+            onMessage = { onMessage(member.account) },
+        )
     }
     if (picking) {
-        OwnerPicker(members.orEmpty(), me, people, ink, { picking = false }) { account ->
+        OwnerPicker(me, people, known, found, onSearch, ink, { picking = false }) { account ->
             picking = false
-            saving.write(Command.SetRole(chat, account, "owner"))
+            reviewedPair = groups.ownedPair(chat)
+            successor = account
         }
     }
+    successor?.let { account ->
+        val close = { successor = null }
+        AskDialog(
+            stringResource(R.string.ownership_confirm, personName(account, people)),
+            stringResource(R.string.ownership_offer_explain),
+            close,
+            listOf(
+                DialogAct(stringResource(R.string.group_cancel), onClick = close),
+                DialogAct(stringResource(R.string.ownership_send), enabled = !groups.sendingOffer && reviewedPair.isNotEmpty()) {
+                    onOffer(account, reviewedPair)
+                    successor = null
+                },
+            ),
+        ) { OwnershipHandles(reviewedPair, ink.text) }
+    }
     asking?.let { what ->
-        val owners = members.orEmpty().count { it.role == "owner" }
-        val last = what == "leave" && groups.owning(chat) && owners <= 1
+        val last = what == "leave" && reviewedPair.isNotEmpty()
         val close = { asking = null }
         val act = {
-            saving.write(if (what == "delete") Command.RemoveChat(chat) else Command.Leave(chat)) {
+            val command =
+                when {
+                    what == "delete" -> Command.RemoveChat(chat)
+                    last -> Command.RemoveOwnedPair(chat, reviewedPair.map { it.chat })
+                    else -> Command.Leave(chat)
+                }
+            saving.write(command) {
                 asking = null
                 onBack()
             }
@@ -2275,17 +2384,20 @@ private fun MainGroupPage(
             last ->
                 AskDialog(
                     stringResource(R.string.group_leave_last_title),
-                    stringResource(R.string.group_leave_last, name),
+                    stringResource(R.string.ownership_remove_explain),
                     close,
                     listOf(
                         cancel,
-                        DialogAct(stringResource(R.string.group_pick_owner)) {
+                        DialogAct(stringResource(R.string.ownership_transfer)) {
                             asking = null
                             picking = true
                         },
                         DialogAct(stringResource(R.string.group_delete_leave), red = true, enabled = !saving.busy, onClick = act),
                     ),
-                ) { saving.Status(ink) }
+                ) {
+                    OwnershipHandles(reviewedPair, ink.text)
+                    saving.Status(ink)
+                }
             else ->
                 AskDialog(
                     stringResource(R.string.group_leave_ask, name),
@@ -2300,46 +2412,141 @@ private fun MainGroupPage(
     }
 }
 
-/**
- * The only owner's Pick an owner: the members as a list, tapping one making them owner, chosen by the author. The
- * person stays in the group and taps Leave again afterwards.
- */
 @Composable
 private fun OwnerPicker(
-    members: List<MemberItem>,
     me: String?,
     people: Map<String, AccountBrief>,
+    known: List<String>,
+    found: List<AccountBrief>,
+    onSearch: (String) -> Unit,
     ink: Ink,
     onClose: () -> Unit,
     onPick: (String) -> Unit,
 ) {
-    val list = members.filter { it.account != me && it.role != "owner" }.sortedBy { personName(it.account, people).lowercase() }
-    AskDialog(
-        stringResource(R.string.group_pick_owner),
-        null,
-        onClose,
-        listOf(DialogAct(stringResource(R.string.group_cancel), onClick = onClose)),
-    ) {
-        Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-            for (member in list) {
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button) {
-                        onPick(member.account)
-                    }.padding(vertical = 10.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BidiLabel(
-                        bidiName(personName(member.account, people)),
-                        Modifier.weight(1f),
-                        color = ink.text,
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+    val picked = remember { mutableStateListOf<String>() }
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(query) {
+        delay(300)
+        onSearch(query.trim())
+    }
+    Over(onClose) {
+        PageBar(stringResource(R.string.group_pick_owner), ink, onClose) {
+            BarWord(stringResource(R.string.ownership_review), picked.size == 1) {
+                picked.singleOrNull()?.let(onPick)
             }
         }
-        Spacer(Modifier.height(8.dp))
+        PeoplePicker(
+            me, people, known.filter { people[it]?.username?.endsWith("_agent") == false },
+            found.filterNot { it.username.endsWith("_agent") }, picked, query, { query = it }, ink,
+            Modifier.weight(1f), single = true,
+        )
+    }
+}
+
+@Composable
+private fun OwnershipHandles(
+    chats: List<OwnershipOfferChat>,
+    color: Color,
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        for (chat in chats) {
+            Text(
+                "@${chat.username}",
+                color = color,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                style = TextStyle(textDirection = TextDirection.Ltr),
+            )
+        }
+    }
+}
+
+internal fun ownershipError(code: String): Int =
+    when (code) {
+        "ownership_pair_changed", "ownership_offer_unavailable", "bad_ownership_offer" -> R.string.ownership_review_current
+        "no_keys", "no_profile", "bad_keys", "not_joined" -> R.string.ownership_setup_needed
+        "chat_full" -> R.string.ownership_chat_full
+        else -> R.string.ownership_retry
+    }
+
+@Composable
+internal fun OwnershipOfferCard(
+    chat: String,
+    seq: Long,
+    chats: List<OwnershipOfferChat>,
+    mine: Boolean,
+    selecting: Boolean,
+    stamp: @Composable () -> Unit,
+    modifier: Modifier,
+) {
+    val host = LocalGroups.current ?: return
+    val key = chat to seq
+    val ink = ink()
+    val colors = kit()
+    val online = host.connected()
+    val state = host.state.ownershipOffers[key]
+    val error = host.state.ownershipErrors[key]
+    val waiting = online && host.state.ownershipWaiting.containsKey(key)
+
+    fun request(command: Command) {
+        host.state.ownershipErrors.remove(key)
+        host.state.ownershipWaiting[key] = host.tagged(command)
+    }
+    LaunchedEffect(host, key, online) {
+        if (online) request(Command.OwnershipOfferStatus(chat, seq))
+    }
+    Column(modifier.padding(start = 11.dp, end = 11.dp, top = 10.dp, bottom = 5.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Glyph(GroupGlyphs.crown, accentText(), 16.dp)
+            Text(stringResource(R.string.ownership_offer), color = ink.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        }
+        OwnershipHandles(chats, ink.text)
+        val label =
+            when (state) {
+                1 -> R.string.ownership_accepted
+                2 -> R.string.ownership_declined
+                3 -> R.string.ownership_unavailable
+                else -> if (online) R.string.ownership_pending else R.string.ownership_offline
+            }
+        Text(stringResource(label), color = ink.muted, fontSize = 13.sp)
+        if (error != null) {
+            Text(stringResource(ownershipError(error)), Modifier.padding(top = 5.dp), color = colors.red, fontSize = 13.sp)
+        }
+        if (!selecting && state == 0 && !mine) {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val ids = chats.map { it.chat }
+                OwnershipButton(R.string.ownership_decline, colors.red, Modifier.weight(1f), online && !waiting) {
+                    request(Command.AnswerOwnershipOffer(chat, seq, false, ids))
+                }
+                OwnershipButton(R.string.ownership_accept, accentText(), Modifier.weight(1f), online && !waiting) {
+                    request(Command.AnswerOwnershipOffer(chat, seq, true, ids))
+                }
+            }
+        } else if (!selecting && state == null && online && !waiting && error != null) {
+            OwnershipButton(R.string.ownership_check_status, accentText(), Modifier.fillMaxWidth().padding(top = 8.dp), true) {
+                request(Command.OwnershipOfferStatus(chat, seq))
+            }
+        }
+        Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.CenterEnd) { stamp() }
+    }
+}
+
+@Composable
+private fun OwnershipButton(
+    label: Int,
+    color: Color,
+    modifier: Modifier,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier.heightIn(min = 48.dp).clip(shape).background(color.copy(alpha = 0.10f))
+            .border(1.dp, color.copy(alpha = if (enabled) 0.55f else 0.25f), shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(stringResource(label), color = color.copy(alpha = if (enabled) 1f else 0.55f), fontSize = 13.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -2482,6 +2689,7 @@ private fun MemberSheet(
     ink: Ink,
     onClose: () -> Unit,
     onProfile: () -> Unit,
+    onOffer: () -> Unit,
     onMessage: () -> Unit,
 ) {
     val host = LocalGroups.current ?: return
@@ -2515,7 +2723,9 @@ private fun MemberSheet(
                 ValueLine(stringResource(R.string.group_make_moderator), null, ink, icon = GroupGlyphs.shield) { role("moderator") }
             }
             if (member.role != "owner") {
-                ValueLine(stringResource(R.string.group_make_owner), null, ink, icon = GroupGlyphs.crown) { role("owner") }
+                if (people[member.account]?.username?.endsWith("_agent") == false) {
+                    ValueLine(stringResource(R.string.ownership_transfer), null, ink, icon = GroupGlyphs.crown, onClick = onOffer)
+                }
             }
             if (member.role != "member") {
                 ValueLine(
@@ -2814,7 +3024,10 @@ private fun GroupSave.Status(ink: Ink) {
                     ?: if (failed.status.state == "outcome_unknown") {
                         stringResource(R.string.queue_outcome_unknown)
                     } else {
-                        stringResource(R.string.queue_failed, failed.failureCode().orEmpty())
+                        when (val code = failed.failureCode()) {
+                            "ownership_pair_changed", "ownership_offer_unavailable" -> stringResource(ownershipError(code))
+                            else -> stringResource(R.string.queue_failed, code.orEmpty())
+                        }
                     }
             busy -> stringResource(R.string.queue_queued)
             else -> null

@@ -49,14 +49,14 @@ use crate::protocol::{
     FoundChat, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem, InvitationPlain,
     InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply, KeyPackagesBody, Kind,
     KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem, MemberItem,
-    MemberListReply, MessageFrame, NamesBody, PhotoReply, PresenceItem, ProfileBody,
-    ProfileKeyItem, ProfileKeyShare, ProfileLink, ProfilePhoto, ProfileReply, PutProfileBody,
-    Question, RefusedReply, RegisterBody, RegisterDeviceBody, RequestItem, RequestListReply,
-    RequestState, ScriptClaim, ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply,
-    SignedBody, SignedProfile, StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem,
-    TopicItem, TopicName, TopicOptionsBody, TopicProfileItem, TopicProfilePlain, TopicsBody,
-    UpdateAgentBody, VersionReply, WelcomeItem, WrapEntry, WrapItem, WrapListReply,
-    call_text_header,
+    MemberListReply, MessageFrame, NamesBody, OwnershipInvite, OwnershipOfferChat, PhotoReply,
+    PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink, ProfilePhoto,
+    ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody, RegisterDeviceBody,
+    RequestItem, RequestListReply, RequestState, ScriptClaim, ScriptClaimAction, SendFrame,
+    ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile, StickerListReply, StickerPack,
+    Suggestion, SyncPosition, TimesItem, TopicItem, TopicName, TopicOptionsBody, TopicProfileItem,
+    TopicProfilePlain, TopicsBody, UpdateAgentBody, VersionReply, WelcomeItem, WrapEntry, WrapItem,
+    WrapListReply, call_text_header,
 };
 use crate::queue::{
     InboxPriority, InboxRecord, Level, OutboxPriority, OutboxRecord, Queue, Target,
@@ -863,6 +863,25 @@ pub enum Command {
         agent: Ulid,
         request: u64,
         api_version: u32,
+    },
+    SendOwnershipOffer {
+        chat: Ulid,
+        account: Ulid,
+        chat_list: Vec<Ulid>,
+    },
+    OwnershipOfferStatus {
+        chat: Ulid,
+        seq: u64,
+    },
+    AnswerOwnershipOffer {
+        chat: Ulid,
+        seq: u64,
+        accept: bool,
+        chat_list: Vec<Ulid>,
+    },
+    RemoveOwnedPair {
+        chat: Ulid,
+        chat_list: Vec<Ulid>,
     },
     ScriptClaim {
         chat: Ulid,
@@ -1889,6 +1908,8 @@ pub struct Shown {
     pub script_result: Option<Box<ScriptResult>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_capability: Option<Box<ScriptCapability>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership_offer: Vec<OwnershipOfferChat>,
     /// A suggestion message's action, once it holds together, or `Unknown` from a newer keryx. Its
     /// text is `text`.
     #[serde(default)]
@@ -2007,6 +2028,12 @@ pub enum Event {
         chat: Ulid,
         seq: u64,
         claim: Option<ScriptClaim>,
+    },
+    OwnershipOfferState {
+        chat: Ulid,
+        seq: u64,
+        state: crate::protocol::OwnershipOfferState,
+        joined_list: Vec<Ulid>,
     },
     /// The offline chat list and its archive previews, published together on reopen.
     ChatPreviews {
@@ -3433,6 +3460,7 @@ fn message_intent(command: &Command) -> Option<(Ulid, Option<Pointer>)> {
         Command::SendAnswer { chat, .. }
         | Command::SendActivity { chat, .. }
         | Command::SendScriptResult { chat, .. }
+        | Command::SendOwnershipOffer { chat, .. }
         | Command::RequestScriptCapabilities { chat }
         | Command::ReplyScriptCapabilities { chat, .. }
         | Command::DeclineSuggestion { chat, .. } => Some((*chat, None)),
@@ -3471,6 +3499,7 @@ fn durable_frame(frame: &ClientFrame) -> bool {
             | ClientFrame::FolderId { .. }
             | ClientFrame::KvSet { .. }
             | ClientFrame::ChatRemove { .. }
+            | ClientFrame::ChatRemovePair { .. }
             | ClientFrame::Leave { .. }
             | ClientFrame::ChatRole { .. }
             | ClientFrame::JoinRequest { .. }
@@ -3500,6 +3529,7 @@ fn management_scope(command: &Command) -> Option<Option<Ulid>> {
         | Command::SetRole { chat, .. }
         | Command::Leave { chat }
         | Command::RemoveChat { chat }
+        | Command::RemoveOwnedPair { chat, .. }
         | Command::AskToJoin { chat, .. }
         | Command::CancelAsk { chat }
         | Command::DeclineAsk { chat, .. }
@@ -4546,6 +4576,7 @@ struct Opened {
     script_request: Option<Box<ScriptRequest>>,
     script_result: Option<Box<ScriptResult>>,
     script_capability: Option<Box<ScriptCapability>>,
+    ownership_offer: Vec<OwnershipOfferChat>,
     ai_generated: bool,
     suggestion: Option<Suggestion>,
     ack: Option<Ack>,
@@ -4597,6 +4628,8 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
         graph: Option<serde_json::Value>,
         #[serde(default)]
         ai_generated: bool,
+        #[serde(default)]
+        ownership_offer: Vec<OwnershipOfferChat>,
     }
     match serde_json::from_slice::<Plain>(plaintext) {
         Ok(plain) => {
@@ -4659,9 +4692,22 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
             } else {
                 None
             };
+            let ownership_offer = if content_kind == Some(ContentKind::OwnershipOffer)
+                && (1..=2).contains(&plain.ownership_offer.len())
+                && plain.ownership_offer.iter().all(|item| {
+                    item.chat_type.username_base(&item.username).is_some()
+                        && !item.sealed.0.is_empty()
+                        && item.signature.0.len() == 64
+                }) {
+                plain.ownership_offer
+            } else {
+                Vec::new()
+            };
             let problem = if content_kind == Some(ContentKind::Graph) && graph.is_none() {
                 Some(Problem::BadGraph)
-            } else if (content_kind == Some(ContentKind::ScriptRequest) && script_request.is_none())
+            } else if (content_kind == Some(ContentKind::OwnershipOffer)
+                && ownership_offer.is_empty())
+                || (content_kind == Some(ContentKind::ScriptRequest) && script_request.is_none())
                 || (content_kind == Some(ContentKind::ScriptResult) && script_result.is_none())
                 || (content_kind == Some(ContentKind::ScriptCapability)
                     && script_capability.is_none())
@@ -4691,6 +4737,7 @@ fn content_of(plaintext: &[u8], content_kind: Option<ContentKind>) -> Opened {
                 script_request,
                 script_result,
                 script_capability,
+                ownership_offer,
                 ai_generated: content_kind == Some(ContentKind::Text) && plain.ai_generated,
                 suggestion: match content_kind {
                     Some(ContentKind::Suggestion) => Suggestion::from_plaintext(plaintext),
@@ -4759,6 +4806,7 @@ fn shown(
         script_request,
         script_result,
         script_capability,
+        ownership_offer,
         ai_generated,
         suggestion,
         ack,
@@ -4791,6 +4839,7 @@ fn shown(
         script_request,
         script_result,
         script_capability,
+        ownership_offer,
         suggestion: suggestion.map(Box::new),
         ack: ack.map(Box::new),
         topic: message.topic,
@@ -7364,6 +7413,56 @@ impl Client {
                         fields: Some(Secret(fields)),
                         ..Content::default()
                     },
+                );
+            }
+            Command::SendOwnershipOffer {
+                chat,
+                account,
+                chat_list,
+            } => {
+                self.send_ownership_offer(chat, account, chat_list);
+            }
+            Command::OwnershipOfferStatus { chat, seq } => {
+                let reference = reference();
+                self.ask_done(
+                    ClientFrame::OwnershipOfferStatus {
+                        reference,
+                        chat,
+                        seq,
+                    },
+                    reference,
+                    Waiting::Done,
+                );
+            }
+            Command::AnswerOwnershipOffer {
+                chat,
+                seq,
+                accept,
+                chat_list,
+            } => {
+                let reference = reference();
+                self.ask_done(
+                    ClientFrame::OwnershipOfferAnswer {
+                        reference,
+                        chat,
+                        seq,
+                        accept,
+                        chat_list,
+                    },
+                    reference,
+                    Waiting::Done,
+                );
+            }
+            Command::RemoveOwnedPair { chat, chat_list } => {
+                let reference = reference();
+                self.ask_done(
+                    ClientFrame::ChatRemovePair {
+                        reference,
+                        chat,
+                        chat_list,
+                    },
+                    reference,
+                    Waiting::Done,
                 );
             }
             Command::ScriptClaim { chat, seq, action } => {
@@ -11489,6 +11588,9 @@ impl Client {
         }
         let invitation_list: Vec<InvitationItem> = self.invitations.values().cloned().collect();
         for invitation in invitation_list {
+            if invitation.accepted {
+                continue;
+            }
             self.know([invitation.inviter]);
             let invitation_shown = self.invitation_shown(&invitation);
             self.event(Event::Invitation {
@@ -12590,6 +12692,16 @@ impl Client {
                     Recovery::Unknown
                 }
             }
+            ClientFrame::ChatRemovePair { chat_list, .. } => {
+                if chat_list
+                    .iter()
+                    .all(|chat| !self.chat_cache.iter().any(|item| item.chat == *chat))
+                {
+                    Recovery::Confirmed
+                } else {
+                    Recovery::Retry
+                }
+            }
             ClientFrame::Leave { chat, .. }
                 if !self.chat_cache.iter().any(|item| item.chat == *chat) =>
             {
@@ -13521,6 +13633,23 @@ impl Client {
         } else {
             Vec::new()
         };
+        let offer = if content_kind == Some(ContentKind::OwnershipOffer) {
+            let Some(chats) = fields
+                .as_ref()
+                .and_then(|fields| serde_json::from_str::<serde_json::Value>(&fields.0).ok())
+                .and_then(|mut value| {
+                    value
+                        .get_mut("ownership_offer")
+                        .map(serde_json::Value::take)
+                })
+                .and_then(|value| serde_json::from_value::<Vec<OwnershipOfferChat>>(value).ok())
+            else {
+                return self.fail(chat, local, "bad_ownership_offer");
+            };
+            chats
+        } else {
+            Vec::new()
+        };
         let sealed = match (kind, text) {
             (Kind::Content, _) if call.is_some() => {
                 let plaintext = match serde_json::to_vec(&call) {
@@ -13604,6 +13733,15 @@ impl Client {
             thread_seq,
             action: None,
             chat_key: None,
+            ownership_chat_list: offer.iter().map(|item| item.chat).collect(),
+            ownership_invite_list: offer
+                .into_iter()
+                .map(|item| OwnershipInvite {
+                    chat: item.chat,
+                    sealed: item.sealed,
+                    signature: item.signature,
+                })
+                .collect(),
         };
         self.signed_attempt(
             local,
@@ -13901,6 +14039,8 @@ impl Client {
             thread_seq: None,
             action,
             chat_key,
+            ownership_chat_list: Vec::new(),
+            ownership_invite_list: Vec::new(),
             record: false,
         };
         if self.outbox(local).is_some() {
@@ -14452,24 +14592,103 @@ impl Client {
         );
     }
 
+    fn send_ownership_offer(&mut self, chat: Ulid, account: Ulid, mut chat_list: Vec<Ulid>) {
+        if !(1..=2).contains(&chat_list.len()) || self.account == Some(account) {
+            return self.error(
+                "bad_ownership_offer",
+                "Select the exact chats and a successor",
+            );
+        }
+        let direct_peer = self.chats.get(&chat).is_some_and(|state| {
+            state.chat_type == Some(ChatType::Direct) && state.member_list.contains(&account)
+        });
+        if !direct_peer {
+            return self.error(
+                "bad_ownership_offer",
+                "Open a direct chat with the successor first",
+            );
+        }
+        chat_list.sort_unstable();
+        let mut offer = Vec::new();
+        for id in chat_list {
+            let Some(item) = self.chat_cache.iter().find(|item| item.chat == id) else {
+                return self.error("ownership_pair_changed", "Review the chats you own");
+            };
+            let Some(username) = item.username.clone() else {
+                return self.error("ownership_pair_changed", "Review the chats you own");
+            };
+            let chat_type = item.chat_type;
+            if item.role != Some(ChatRole::Owner) {
+                return self.error("ownership_pair_changed", "Review the chats you own");
+            }
+            let Some(invite) = self.make_invitation(id, account) else {
+                return;
+            };
+            offer.push(OwnershipOfferChat {
+                chat: id,
+                username,
+                chat_type,
+                sealed: invite.sealed,
+                signature: invite.signature,
+            });
+        }
+        self.push_content(
+            chat,
+            Kind::Content,
+            None,
+            Content {
+                content_kind: Some(ContentKind::OwnershipOffer),
+                fields: Some(Secret(
+                    serde_json::json!({ "ownership_offer": offer }).to_string(),
+                )),
+                ..Content::default()
+            },
+        );
+    }
+
     /// Invites an account whose switch turns every add into an invitation, signed by this device
     /// so members accept the join it makes.
     /// The group's name and its photo's BlurHash are sealed to the account's invite key, once its
     /// stamp checks out against the pinned master key, so it waits for the account's keys.
     fn invite(&mut self, chat: Ulid, account: Ulid) {
-        let Some(info) = self.accounts.get(&account) else {
+        if !self.accounts.contains_key(&account) {
             self.inviting.push((chat, account));
             return self.ask_account(account);
+        }
+        let Some(invite) = self.make_invitation(chat, account) else {
+            return;
+        };
+        let reference = reference();
+        let frame = ClientFrame::Invite {
+            reference,
+            chat,
+            account,
+            sealed: invite.sealed,
+            signature: invite.signature,
+        };
+        self.ask_done(frame, reference, Waiting::Done);
+    }
+
+    fn make_invitation(&mut self, chat: Ulid, account: Ulid) -> Option<OwnershipInvite> {
+        let Some(info) = self.accounts.get(&account) else {
+            self.error(
+                "no_keys",
+                "The successor's encryption keys are still loading",
+            );
+            self.ask_account(account);
+            return None;
         };
         let (Some(master), Some(public), Some(stamp)) =
             (&info.master_public, &info.invite_public, &info.invite_stamp)
         else {
-            return self.error("no_keys", "That account has not set up its words yet");
+            self.error("no_keys", "That account has not set up its words yet");
+            return None;
         };
         let (Some(master_public), Some(invite_public), Some(stamp)) =
             (fixed(&master.0), fixed(&public.0), fixed(&stamp.0))
         else {
-            return self.error("bad_keys", "That account's keys are not the right size");
+            self.error("bad_keys", "That account's keys are not the right size");
+            return None;
         };
         let invitee = InviteKey {
             account,
@@ -14482,10 +14701,12 @@ impl Client {
             .get(&chat)
             .and_then(|state| state.profile.as_ref())
         else {
-            return self.error("no_profile", "This chat's name is not known yet");
+            self.error("no_profile", "This chat's name is not known yet");
+            return None;
         };
         let Some(Ok(key)) = self.device.as_ref().map(|device| device.chat_key(chat)) else {
-            return self.error("no_profile", "This chat's profile key is not known yet");
+            self.error("no_profile", "This chat's profile key is not known yet");
+            return None;
         };
         let plain = InvitationPlain {
             name: profile.name.clone(),
@@ -14494,29 +14715,30 @@ impl Client {
             note: self.invite_notes.remove(&(chat, account)),
         };
         let Ok(plain) = serde_json::to_vec(&plain) else {
-            return self.error("internal", "An invitation could not be written");
+            self.error("internal", "An invitation could not be written");
+            return None;
         };
-        let Some(device) = self.device.as_mut() else {
-            return;
-        };
+        let device = self.device.as_mut()?;
         let sealed = match device.seal_invitation(chat, &invitee, &plain) {
             Ok(sealed) => sealed,
-            Err(error) => return self.error("seal_failed", &error.to_string()),
+            Err(error) => {
+                self.error("seal_failed", &error.to_string());
+                return None;
+            }
         };
         let signature = match device.sign_invite(&chat, &account) {
             Ok(signature) => signature,
-            Err(error) => return self.error("sign_failed", &error.to_string()),
+            Err(error) => {
+                self.error("sign_failed", &error.to_string());
+                return None;
+            }
         };
         self.dirty = true;
-        let reference = reference();
-        let frame = ClientFrame::Invite {
-            reference,
+        Some(OwnershipInvite {
             chat,
-            account,
             sealed: Bytes(sealed),
             signature: Bytes(signature.to_vec()),
-        };
-        self.ask_done(frame, reference, Waiting::Done);
+        })
     }
 
     /// Accepted, this account is a member on the server, and this device joins by itself with the
@@ -14558,6 +14780,42 @@ impl Client {
         self.chat_cache.retain(|item| item.chat != chat);
         self.dirty = true;
         self.event(Event::ChatLeft { chat });
+    }
+
+    fn invitation_in(&mut self, invitation: InvitationItem) {
+        let chat = invitation.chat;
+        self.know([invitation.inviter]);
+        if invitation.accepted {
+            if self.joined(chat) {
+                return;
+            }
+            let Some(device) = self.device.as_mut() else {
+                return;
+            };
+            let Some(key) = device
+                .open_invitation(chat, &invitation.sealed.0)
+                .ok()
+                .and_then(|opened| serde_json::from_slice::<InvitationPlain>(&opened).ok())
+                .and_then(|plain| fixed::<16>(&plain.key.0))
+            else {
+                return self.error(
+                    "bad_invitation",
+                    "The ownership invitation could not be opened",
+                );
+            };
+            device.set_chat_key(chat, key);
+            self.invitations.insert(chat, invitation);
+            self.dirty = true;
+            self.invite_answered(chat, true);
+            return;
+        }
+        let shown = self.invitation_shown(&invitation);
+        self.invitations.insert(chat, invitation);
+        self.dirty = true;
+        self.event(Event::Invitation {
+            chat,
+            invitation: Some(shown),
+        });
     }
 
     /// An invitation with its sealed name and BlurHash opened, or without them if they do not open.
@@ -15789,17 +16047,14 @@ impl Client {
                 }
             }
             ServerFrame::Invitation { chat, invitation } => {
-                self.know(invitation.iter().map(|item| item.inviter));
-                let shown = invitation.as_ref().map(|item| self.invitation_shown(item));
                 match invitation {
-                    Some(item) => self.invitations.insert(chat, item),
-                    None => self.invitations.remove(&chat),
-                };
-                self.dirty = true;
-                self.event(Event::Invitation {
-                    chat,
-                    invitation: shown,
-                });
+                    Some(invitation) => self.invitation_in(invitation),
+                    None => {
+                        self.invitations.remove(&chat);
+                        self.dirty = true;
+                        self.event(Event::Invitation { chat, invitation: None });
+                    }
+                }
             }
             ServerFrame::Features {
                 ping_after,
@@ -15945,6 +16200,14 @@ impl Client {
                     self.event(Event::ScriptClaimState { chat, seq, claim });
                 }
             }
+            ServerFrame::OwnershipOfferState { reference, chat, seq, state, joined_list } => {
+                if let Some(reference) = reference
+                    && !matches!(self.waiting.remove(&reference), Some(Waiting::Done))
+                {
+                    return;
+                }
+                self.event(Event::OwnershipOfferState { chat, seq, state, joined_list });
+            }
             ServerFrame::Message(message) => self.live(*message),
             ServerFrame::MessageRange {
                 reference,
@@ -16018,15 +16281,7 @@ impl Client {
                     self.asked(request);
                 }
                 for invitation in invitation_list {
-                    let chat = invitation.chat;
-                    self.know([invitation.inviter]);
-                    let shown = self.invitation_shown(&invitation);
-                    self.invitations.insert(chat, invitation);
-                    self.dirty = true;
-                    self.event(Event::Invitation {
-                        chat,
-                        invitation: Some(shown),
-                    });
+                    self.invitation_in(invitation);
                 }
                 self.synced(reference, chat_list, rows, more, inbox)
             }

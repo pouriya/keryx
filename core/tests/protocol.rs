@@ -20,6 +20,8 @@ fn send_frame() -> SendFrame {
     SendFrame {
         action: None,
         chat_key: None,
+        ownership_chat_list: Vec::new(),
+        ownership_invite_list: Vec::new(),
         record: false,
         thread_seq: None,
         topic: None,
@@ -323,6 +325,59 @@ fn every_client_frame_has_the_agreed_shape() {
 }
 
 #[test]
+fn an_ownership_offer_and_its_decision_keep_the_exact_chat_ids_on_the_wire() {
+    use keryx_core::protocol::{OwnershipInvite, OwnershipOfferState};
+
+    let mut offer = send_frame();
+    offer.content_kind = Some(ContentKind::OwnershipOffer);
+    offer.ownership_chat_list = vec![ulid(ID)];
+    offer.ownership_invite_list = vec![OwnershipInvite {
+        chat: ulid(ID),
+        sealed: Bytes(vec![1]),
+        signature: Bytes(vec![2]),
+    }];
+    let frame = ClientFrame::Send(Box::new(offer));
+    let value = to_value(&frame).unwrap();
+    assert_eq!(value["content_kind"], 20);
+    assert_eq!(value["ownership_chat_list"], json!([ID]));
+    assert_eq!(
+        value["ownership_invite_list"],
+        json!([{"chat": ID, "sealed": "AQ==", "signature": "Ag=="}])
+    );
+    assert_eq!(from_str::<ClientFrame>(&value.to_string()).unwrap(), frame);
+
+    let accept = ClientFrame::OwnershipOfferAnswer {
+        reference: ulid(REF),
+        chat: ulid(CHAT),
+        seq: 5,
+        accept: true,
+        chat_list: vec![ulid(ID)],
+    };
+    assert_eq!(
+        to_value(accept).unwrap(),
+        json!({
+            "type": "ownership_offer_answer", "ref": REF, "chat": CHAT, "seq": 5,
+            "accept": true, "chat_list": [ID],
+        })
+    );
+    let state = ServerFrame::OwnershipOfferState {
+        reference: Some(ulid(REF)),
+        chat: ulid(CHAT),
+        seq: 5,
+        state: OwnershipOfferState::Accepted,
+        joined_list: vec![ulid(ID)],
+    };
+    assert_eq!(state.reference(), Some(ulid(REF)));
+    assert_eq!(
+        to_value(state).unwrap(),
+        json!({
+            "type": "ownership_offer_state", "ref": REF, "chat": CHAT, "seq": 5,
+            "state": 1, "joined_list": [ID],
+        })
+    );
+}
+
+#[test]
 fn every_server_frame_has_the_agreed_shape() {
     let removed = MessageFrame {
         hidden: false,
@@ -535,7 +590,7 @@ fn bad_frames_are_refused() {
     let good = to_value(ClientFrame::Send(Box::new(send_frame()))).unwrap();
     for (field, value) in [
         ("kind", json!(99)),
-        ("content_kind", json!(20)),
+        ("content_kind", json!(21)),
         ("body", json!("not base64!")),
         ("chat", json!("not a ulid")),
         ("type", json!("no_such_type")),

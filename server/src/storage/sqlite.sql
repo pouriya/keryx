@@ -454,9 +454,7 @@ CREATE TABLE member (
     -- [Read state, Marks] the highest "received up to N": a device of this member holds those
     -- messages. Drives the second mark in a direct chat.
     received_seq     INTEGER NOT NULL DEFAULT 0,
-    -- [Owners, RBAC] groups and channels can have several owners, and
-    -- ownership can be transferred. Recorded inside MLS too, which is what clients trust, so a
-    -- server cannot make someone an owner. When the last owner leaves, the chat is removed.
+    -- [Owners, RBAC] the one owner of a group or channel. Changing it needs an accepted offer.
     is_owner         INTEGER NOT NULL DEFAULT 0 CHECK (is_owner IN (0, 1)),
     -- [Remove conversation] direct chats only: hidden from this account, as of this seq, and from
     -- nobody else. NULL means not hidden. The next message clears it and everything comes back,
@@ -476,8 +474,8 @@ CREATE TABLE member (
 
 -- [Chat list] the list and state for all of a person's chats, in one query.
 CREATE INDEX member_account ON member (account_id, conversation_id);
--- [Owners] whether someone leaving is the last owner.
-CREATE INDEX member_owner ON member (conversation_id) WHERE is_owner = 1;
+-- [Owners] at most one owner per chat.
+CREATE UNIQUE INDEX member_owner ON member (conversation_id) WHERE is_owner = 1;
 -- [Read state, Seen counts] who has or has not seen message N, and how many.
 CREATE INDEX member_seen ON member (conversation_id, seen_seq);
 
@@ -659,6 +657,8 @@ CREATE TABLE invitation (
     signature        BLOB NOT NULL,
     -- [Invitations, Expiry] when invited.
     at               INTEGER NOT NULL,
+    -- [Ownership offers] the recipient is already a member and can join MLS.
+    accepted         INTEGER NOT NULL DEFAULT 0 CHECK (accepted IN (0, 1)),
     PRIMARY KEY (conversation_id, account_id)
 ) WITHOUT ROWID, STRICT;
 
@@ -700,8 +700,8 @@ CREATE TABLE message (
     -- one of the server's stickers inside its encryption), 13 suggestion (what to do with its chat,
     -- such as its folder), 14 ack (one account's accepting or declining one; moves neither
     -- `last_at` nor the preview), 15 activity (one step an agent says it is taking), 16 graph
-    -- (a chart with inline CSV), 17 script request, 18 script result and 19 script capability.
-    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 19),
+    -- (a chart with inline CSV), 17 script request, 18 script result 19 script capability and 20 ownership offer.
+    content_kind       INTEGER CHECK (content_kind BETWEEN 0 AND 20),
     -- [Unencrypted messages] the flag that tells a client how to read the body.
     encrypted          INTEGER CHECK (encrypted IN (0, 1)),
     -- [Restore, Commit order] the key this was encrypted under, and for a commit, the step it
@@ -738,6 +738,7 @@ CREATE TABLE message (
     CHECK (kind <> 3 OR epoch IS NOT NULL),
     CHECK (kind NOT IN (1, 2) OR pointer_seq IS NOT NULL),
     CHECK (content_kind IS NOT 2 OR encrypted = 1 OR pointer_seq IS NOT NULL),
+    CHECK (content_kind IS NOT 20 OR encrypted = 1),
     CHECK (kind <> 4 OR encrypted = 0),
     CHECK (kind <> 4 OR expires_at IS NULL),
     -- A row is either a whole message or only its seq, never partly wiped.
@@ -794,6 +795,62 @@ CREATE TRIGGER script_claim_removed AFTER UPDATE OF content_kind ON message
 WHEN OLD.content_kind = 17 AND NEW.content_kind IS NULL
 BEGIN
     DELETE FROM script_claim WHERE conversation_id = OLD.conversation_id AND seq = OLD.seq;
+END;
+
+-- [Ownership offers] the consent and exact pair for one encrypted direct-chat message.
+CREATE TABLE ownership_offer (
+    -- [Ownership offers] the direct chat where the successor received the offer.
+    conversation_id BLOB NOT NULL,
+    -- [Ownership offers] the offer's message sequence.
+    seq             INTEGER NOT NULL,
+    -- [Ownership offers] the owner who made it.
+    owner_id        BLOB NOT NULL REFERENCES account (id),
+    -- [Ownership offers] the one account that may answer.
+    recipient_id    BLOB NOT NULL REFERENCES account (id),
+    -- [Ownership offers] the shared group and channel username base.
+    username_base   TEXT NOT NULL,
+    -- [Ownership offers] the first displayed ID in canonical order.
+    chat_first      BLOB NOT NULL,
+    -- [Ownership offers] the second displayed ID, absent for a single chat.
+    chat_second     BLOB CHECK (chat_second IS NULL OR chat_first < chat_second),
+    -- [Ownership offers] acceptance added the recipient to the first chat.
+    joined_first    INTEGER NOT NULL DEFAULT 0 CHECK (joined_first IN (0, 1)),
+    -- [Ownership offers] acceptance added the recipient to the second chat.
+    joined_second   INTEGER NOT NULL DEFAULT 0 CHECK (joined_second IN (0, 1)),
+    -- [Ownership offers] 0 pending, 1 accepted, 2 declined, 3 unavailable.
+    state           INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),
+    -- [Ownership offers, Resend] a retry of the signed offer recovers the existing message.
+    signature       BLOB NOT NULL,
+    -- [Ownership offers] invitation material sealed to the successor for each chat.
+    invite_list     BLOB NOT NULL,
+    -- [Ownership offers, Resend] when the signed message first landed.
+    saved_at        INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, seq),
+    UNIQUE (conversation_id, signature),
+    FOREIGN KEY (conversation_id, seq) REFERENCES message (conversation_id, seq) ON DELETE CASCADE
+) WITHOUT ROWID, STRICT;
+
+-- [Ownership offers] replacing an offer invalidates the previous one, even across direct chats.
+CREATE UNIQUE INDEX ownership_offer_pending ON ownership_offer (username_base) WHERE state = 0;
+
+-- [Ownership offers] a hidden placeholder cannot still be answered.
+CREATE TRIGGER ownership_offer_message_removed AFTER UPDATE OF content_kind ON message
+WHEN OLD.content_kind = 20 AND NEW.content_kind IS NULL
+BEGIN
+    UPDATE ownership_offer SET state = 3
+    WHERE conversation_id = OLD.conversation_id AND seq = OLD.seq AND state = 0;
+END;
+
+-- [Ownership offers] a successor must see the exact current pair before accepting.
+CREATE TRIGGER ownership_offer_chat_added AFTER INSERT ON conversation
+WHEN NEW.username_base IS NOT NULL
+BEGIN
+    UPDATE ownership_offer SET state = 3 WHERE username_base = NEW.username_base AND state = 0;
+END;
+CREATE TRIGGER ownership_offer_chat_removed AFTER DELETE ON conversation
+WHEN OLD.username_base IS NOT NULL
+BEGIN
+    UPDATE ownership_offer SET state = 3 WHERE username_base = OLD.username_base AND state = 0;
 END;
 
 -- [Calls, Sync] everything about a call, many rows per call and never chat rows: joins, leaves and

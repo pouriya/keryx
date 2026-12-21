@@ -118,6 +118,7 @@ numbered!(
         ScriptRequest = 17,
         ScriptResult = 18,
         ScriptCapability = 19,
+        OwnershipOffer = 20,
     }
 );
 
@@ -304,6 +305,12 @@ pub struct SendFrame {
     /// checks and applies in the same step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<CommitAction>,
+    /// The exact chats named in an ownership offer's encrypted body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership_chat_list: Vec<Ulid>,
+    /// Invitation material sealed to the successor, kept until the new membership can join MLS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership_invite_list: Vec<OwnershipInvite>,
     /// An add commit's, or the commit of a device joining by invitation: the group's or channel's
     /// profile key sealed at the epoch it moves to, which everyone it leaves in the chat holds.
     /// Saved in the same step, replacing the one kept, and pushed after the commit with the profile.
@@ -358,6 +365,37 @@ pub struct ScriptClaim {
     pub at: i64,
 }
 
+numbered!(
+    /// The durable state of an ownership offer in its original direct-chat message.
+    OwnershipOfferState {
+        Pending = 0,
+        Accepted = 1,
+        Declined = 2,
+        Unavailable = 3,
+    }
+);
+
+/// The same account-sealed invitation material sent with an ownership offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipInvite {
+    pub chat: Ulid,
+    pub sealed: Bytes,
+    pub signature: Bytes,
+}
+
+/// One chat named in a sealed ownership offer.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipOfferChat {
+    pub chat: Ulid,
+    pub username: String,
+    #[serde(rename = "type")]
+    pub chat_type: ChatType,
+    /// The standard invitation encrypted to the intended successor.
+    pub sealed: Bytes,
+    pub signature: Bytes,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
@@ -384,6 +422,26 @@ pub enum ClientFrame {
         reference: Ulid,
         chat: Ulid,
         seq: u64,
+    },
+    OwnershipOfferStatus {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        seq: u64,
+    },
+    OwnershipOfferAnswer {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        seq: u64,
+        accept: bool,
+        chat_list: Vec<Ulid>,
+    },
+    ChatRemovePair {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        chat_list: Vec<Ulid>,
     },
     Seen {
         #[serde(rename = "ref")]
@@ -1859,6 +1917,9 @@ pub struct InvitationItem {
     pub sealed: Bytes,
     pub signature: Bytes,
     pub at: i64,
+    /// The ownership transaction already made this account a member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
 }
 
 /// Whether topics show, and the live topics in order. Also the body of `PUT
@@ -2195,6 +2256,16 @@ pub enum ServerFrame {
         seq: u64,
         claim: Option<ScriptClaim>,
     },
+    OwnershipOfferState {
+        #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+        reference: Option<Ulid>,
+        chat: Ulid,
+        seq: u64,
+        state: OwnershipOfferState,
+        /// Chats the successor joined by accepting the offer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        joined_list: Vec<Ulid>,
+    },
     /// A `times` request's answer: who got and saw the message, and when, one page of them.
     Times {
         #[serde(rename = "ref")]
@@ -2389,7 +2460,9 @@ impl ServerFrame {
             | Self::TopicId { reference, .. }
             | Self::Members { reference, .. }
             | Self::PresenceOf { reference, .. } => Some(*reference),
-            Self::Kv { reference, .. } | Self::ScriptClaimState { reference, .. } => *reference,
+            Self::Kv { reference, .. }
+            | Self::ScriptClaimState { reference, .. }
+            | Self::OwnershipOfferState { reference, .. } => *reference,
             _ => None,
         }
     }

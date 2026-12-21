@@ -709,6 +709,37 @@ sealed interface Command {
 
     /** Removes a whole group or channel for everyone. Owners only. */
     @Serializable
+    @SerialName("send_ownership_offer")
+    data class SendOwnershipOffer(
+        val chat: String,
+        val account: String,
+        val chat_list: List<String>,
+    ) : Command
+
+    @Serializable
+    @SerialName("ownership_offer_status")
+    data class OwnershipOfferStatus(
+        val chat: String,
+        val seq: Long,
+    ) : Command
+
+    @Serializable
+    @SerialName("answer_ownership_offer")
+    data class AnswerOwnershipOffer(
+        val chat: String,
+        val seq: Long,
+        val accept: Boolean,
+        val chat_list: List<String>,
+    ) : Command
+
+    @Serializable
+    @SerialName("remove_owned_pair")
+    data class RemoveOwnedPair(
+        val chat: String,
+        val chat_list: List<String>,
+    ) : Command
+
+    @Serializable
     @SerialName("remove_chat")
     data class RemoveChat(
         val chat: String,
@@ -1754,6 +1785,13 @@ data class ScriptPolicy(
 data class ScriptCompletion(val chat: String, val request: Long, val status: String, val result: Long, val device: String)
 
 @Serializable
+data class OwnershipOfferChat(
+    val chat: String,
+    val username: String,
+    val type: Int,
+)
+
+@Serializable
 data class Shown(
     val chat: String,
     val seq: Long,
@@ -1779,6 +1817,7 @@ data class Shown(
     /** The validated chart payload passed back to core to render. Its caption is `text`. */
     val graph: JsonObject? = null,
     val script_request: ScriptRequest? = null,
+    val ownership_offer: List<OwnershipOfferChat> = emptyList(),
     val script_result: ScriptResult? = null,
     val ai_generated: Boolean = false,
     /** A suggestion's action. Its text is `text`. */
@@ -2058,6 +2097,14 @@ sealed interface Event {
     @SerialName("message")
     data class Message(
         val message: Shown,
+    ) : Event
+
+    @Serializable
+    @SerialName("ownership_offer_state")
+    data class OwnershipOfferState(
+        val chat: String,
+        val seq: Long,
+        val state: Int,
     ) : Event
 
     @Serializable

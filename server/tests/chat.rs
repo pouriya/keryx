@@ -19,9 +19,10 @@ use keryx_core::protocol::{
     ChatFolders, ChatOptions, ChatProfileBody, ChatProfilePlain, ChatRole, ChatType, ClientFrame,
     ContentKind, CreateGroupBody, FindableItem, FolderItem, FolderSuggestion, GENERAL_TOPIC,
     Header, InvitationItem, InvitationShown, Kind, KvChange, KvItem, LineAction, MessageFrame,
-    PresenceItem, PresenceState, ProfileKeyShare, ProfileLink, Question, RequestItem, RequestState,
-    ScriptClaimAction, SendFrame, ServerFrame, Suggestion, SyncPosition, TimesItem, TopicName,
-    TopicOptionsBody, TopicWrite, WelcomeItem, WrapItem,
+    OwnershipInvite, OwnershipOfferState, PresenceItem, PresenceState, ProfileKeyShare,
+    ProfileLink, Question, RequestItem, RequestState, ScriptClaimAction, SendFrame, ServerFrame,
+    Suggestion, SyncPosition, TimesItem, TopicName, TopicOptionsBody, TopicWrite, WelcomeItem,
+    WrapItem,
 };
 use keryx_core::ulid::Ulid;
 use person::{
@@ -79,9 +80,9 @@ fn reference_of(frame: &ServerFrame) -> Option<Ulid> {
         | ServerFrame::MessageRange { reference, .. }
         | ServerFrame::FolderId { reference, .. }
         | ServerFrame::PresenceOf { reference, .. } => Some(*reference),
-        ServerFrame::Kv { reference, .. } | ServerFrame::ScriptClaimState { reference, .. } => {
-            *reference
-        }
+        ServerFrame::Kv { reference, .. }
+        | ServerFrame::ScriptClaimState { reference, .. }
+        | ServerFrame::OwnershipOfferState { reference, .. } => *reference,
         _ => None,
     }
 }
@@ -255,6 +256,8 @@ fn sealed_as(
         thread_seq: None,
         action: None,
         chat_key: None,
+        ownership_chat_list: Vec::new(),
+        ownership_invite_list: Vec::new(),
         record: false,
     }
 }
@@ -313,6 +316,8 @@ fn commit_frame(
         thread_seq: None,
         action: None,
         chat_key: None,
+        ownership_chat_list: Vec::new(),
+        ownership_invite_list: Vec::new(),
         record: false,
     }
 }
@@ -791,6 +796,8 @@ fn a_new_device_cannot_remove_its_notice_but_an_older_one_can() {
             thread_seq: None,
             action: None,
             chat_key: None,
+            ownership_chat_list: Vec::new(),
+            ownership_invite_list: Vec::new(),
             record: false,
         }
     };
@@ -6703,8 +6710,19 @@ fn leaving_is_at_once_and_a_member_takes_the_leaver_out_of_the_group() {
     let removed = chat_event_seen(&mut sara, &server, chat, ChatAction::Removed);
     assert_eq!(removed.target, Some(babak.id()));
 
-    // The last owner leaving removes the whole chat.
+    // The owner must confirm the exact set before removing the chat.
     sara.command(&server, Command::Leave { chat });
+    sara.wait(&server, |event| {
+        matches!(event, Event::Error { code, .. }
+        if code == "ownership_confirmation_required")
+    });
+    sara.command(
+        &server,
+        Command::RemoveOwnedPair {
+            chat,
+            chat_list: vec![chat],
+        },
+    );
     sara.wait(
         &server,
         |event| matches!(event, Event::ChatLeft { chat: left } if *left == chat),
@@ -6760,14 +6778,346 @@ fn roles_live_on_the_server_and_only_owners_change_them() {
     let token = sara.token.clone().unwrap();
     let route = format!("/api/v1/chats/{chat}/members/{}/role", babak.id());
     let (status, _) = raw(&server, "PUT", &route, &token, Some(br#"{"role":"owner"}"#));
-    assert_eq!(status, 200);
-    chat_event_seen(&mut babak, &server, chat, ChatAction::MadeOwner);
+    assert_eq!(status, 409);
     let route = format!(
         "/api/v1/chats/{chat}/members/{}/role",
         Ulid::from_bytes([7; 16])
     );
     let (status, _) = raw(&server, "PUT", &route, &token, Some(br#"{"role":"owner"}"#));
     assert_eq!(status, 404);
+}
+
+#[test]
+fn ownership_offer_to_an_outside_successor_transfers_both_and_recovers_encrypted_joins() {
+    let server = open_server();
+    let (mut owner, mut successor, direct) = apps_on(&server);
+    let account = successor.id();
+    let group = make_group(&mut owner, &server, ChatType::Group, Vec::new());
+    let channel = make_group(&mut owner, &server, ChatType::Channel, Vec::new());
+    owner.command(&server, Command::ChatList);
+    owner.wait(&server, |event| {
+        matches!(event, Event::Chats { chat_list }
+        if chat_list.iter().any(|item| item.chat == group)
+        && chat_list.iter().any(|item| item.chat == channel))
+    });
+    owner.command(
+        &server,
+        Command::SendOwnershipOffer {
+            chat: direct,
+            account,
+            chat_list: vec![group, channel],
+        },
+    );
+    let sent = owner.wait(&server, |event| {
+        matches!(event,
+            Event::Sent { chat, .. } if *chat == direct
+        ) || matches!(event, Event::Error { .. })
+    });
+    assert!(matches!(sent, Event::Sent { .. }), "{sent:?}");
+    let offer = shown(successor.wait(&server, |event| {
+        matches!(event, Event::Message { message }
+        if message.chat == direct && message.content_kind == Some(ContentKind::OwnershipOffer))
+    }));
+    assert_eq!(
+        offer
+            .ownership_offer
+            .iter()
+            .map(|item| item.username.as_str())
+            .collect::<Vec<_>>(),
+        vec!["apollo_group", "apollo_channel"]
+    );
+    let seq = offer.seq;
+    successor.command(&server, Command::OwnershipOfferStatus { chat: direct, seq });
+    successor.wait(&server, |event| {
+        matches!(event, Event::OwnershipOfferState {
+        chat, seq: id, state: OwnershipOfferState::Pending, ..
+    } if *chat == direct && *id == seq)
+    });
+
+    // A failure in the later half must undo roles, memberships, invitations and events.
+    let database = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_second_owner BEFORE UPDATE OF is_owner ON member
+        WHEN NEW.is_owner = 1 AND (SELECT type FROM conversation WHERE id = NEW.conversation_id) = 3
+        BEGIN SELECT RAISE(ABORT, 'test late transfer failure'); END;",
+        )
+        .unwrap();
+    let answer = Command::AnswerOwnershipOffer {
+        chat: direct,
+        seq,
+        accept: true,
+        chat_list: vec![channel, group],
+    };
+    successor.command(&server, answer.clone());
+    successor.wait(
+        &server,
+        |event| matches!(event, Event::Error { code, .. } if code == "internal"),
+    );
+    for id in [group, channel] {
+        let (owner_id, count): (Vec<u8>, i64) = database.query_row(
+            "SELECT (SELECT account_id FROM member WHERE conversation_id = ?1 AND is_owner = 1),
+             (SELECT COUNT(*) FROM member WHERE conversation_id = ?1)",
+            [id.bytes()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(owner_id, owner.id().bytes());
+        assert_eq!(count, 1);
+    }
+    let pending: i64 = database
+        .query_row("SELECT state FROM ownership_offer", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
+    database
+        .execute_batch("DROP TRIGGER fail_second_owner;")
+        .unwrap();
+
+    successor.command(&server, answer.clone());
+    owner.wait(&server, |event| {
+        matches!(event, Event::OwnershipOfferState {
+        chat, seq: id, state: OwnershipOfferState::Accepted, ..
+    } if *chat == direct && *id == seq)
+    });
+
+    // The successor closed before reading the reply or getting the invitations from the socket.
+    // The pending encrypted joins are still present on the server for the next sync.
+    let tickets: i64 = database
+        .query_row(
+            "SELECT COUNT(*) FROM invitation WHERE account_id = ?1 AND accepted = 1",
+            [successor.id().bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tickets, 2);
+    let mut successor = reopen_offline(&server, successor);
+    successor.offline = false;
+    successor.command(&server, Command::NetworkBack);
+    successor.wait(&server, |event| matches!(event, Event::Online));
+    ready_in(&mut successor, &server, group);
+    ready_in(&mut successor, &server, channel);
+    for id in [group, channel] {
+        let owner_id: Vec<u8> = database
+            .query_row(
+                "SELECT account_id FROM member WHERE conversation_id = ?1 AND is_owner = 1",
+                [id.bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner_id, successor.id().bytes());
+    }
+    successor.command(&server, answer);
+    successor.wait(&server, |event| {
+        matches!(event, Event::OwnershipOfferState {
+        chat, seq: id, state: OwnershipOfferState::Accepted, ..
+    } if *chat == direct && *id == seq)
+    });
+    send_text(&mut successor, &server, group, "new owner in the group");
+    read_text(&mut owner, &server, group, "new owner in the group");
+    send_text(&mut successor, &server, channel, "new owner in the channel");
+    read_text(&mut owner, &server, channel, "new owner in the channel");
+}
+
+#[test]
+fn ownership_offer_replacement_decline_deletion_and_pair_changes_invalidate_original_cards() {
+    let Pair {
+        server,
+        mut sara,
+        babak,
+        mut sara_socket,
+        mut babak_socket,
+        chat,
+    } = pair();
+    let group = prepared_group(&mut sara, ChatType::Group, "apollo_group");
+    done(publish_group(&mut sara_socket, &group));
+    let epoch = sara.device.epoch(chat).unwrap();
+    let offer_frame = |targets: &[Ulid]| {
+        let mut frame = sealed_as(
+            &sara,
+            chat,
+            Kind::Content,
+            Some(ContentKind::OwnershipOffer),
+            epoch,
+            None,
+            br#"{"ownership_offer":[]}"#,
+        );
+        frame.ownership_chat_list = targets.to_vec();
+        frame.ownership_invite_list = targets
+            .iter()
+            .map(|id| OwnershipInvite {
+                chat: *id,
+                sealed: Bytes(vec![8; 64]),
+                signature: Bytes(
+                    sara.device
+                        .sign_invite(id, &babak.key.account)
+                        .unwrap()
+                        .to_vec(),
+                ),
+            })
+            .collect();
+        frame
+    };
+    let inquire = |socket: &mut Socket, seq| {
+        let reference = reference();
+        socket.request(
+            &ClientFrame::OwnershipOfferStatus {
+                reference,
+                chat,
+                seq,
+            },
+            reference,
+        )
+    };
+    let respond = |socket: &mut Socket, seq, accept, chat_list| {
+        let reference = reference();
+        socket.request(
+            &ClientFrame::OwnershipOfferAnswer {
+                reference,
+                chat,
+                seq,
+                accept,
+                chat_list,
+            },
+            reference,
+        )
+    };
+    let mut huge = sealed_as(
+        &sara,
+        chat,
+        Kind::Content,
+        Some(ContentKind::OwnershipOffer),
+        epoch,
+        None,
+        &vec![b'a'; 64 * 1024],
+    );
+    let prepared = offer_frame(&[group.chat]);
+    huge.ownership_chat_list = prepared.ownership_chat_list;
+    huge.ownership_invite_list = prepared.ownership_invite_list;
+    assert_refused(post(&mut sara_socket, huge), "body_too_large");
+    let mut bad = offer_frame(&[group.chat]);
+    bad.ownership_invite_list[0].signature.0[0] ^= 1;
+    assert_refused(post(&mut sara_socket, bad), "bad_signature");
+
+    let original = offer_frame(&[group.chat]);
+    let ServerFrame::Sent { seq: first, .. } = post(&mut sara_socket, original.clone()) else {
+        panic!("offer was refused");
+    };
+    let mut retry = original;
+    retry.reference = reference();
+    assert!(matches!(post(&mut sara_socket, retry), ServerFrame::Sent { seq, .. } if seq == first));
+    assert_refused(
+        respond(&mut sara_socket, first, true, vec![group.chat]),
+        "ownership_offer_unavailable",
+    );
+    assert_refused(
+        respond(&mut babak_socket, first, true, vec![]),
+        "ownership_pair_changed",
+    );
+    assert!(matches!(
+        respond(&mut babak_socket, first, false, vec![group.chat]),
+        ServerFrame::OwnershipOfferState {
+            state: OwnershipOfferState::Declined,
+            ..
+        }
+    ));
+
+    // Distinct sends may share plaintext. They still occupy separate immutable messages.
+    let mut newer = offer_frame(&[group.chat]);
+    newer.reference = reference();
+    let ServerFrame::Sent { seq: second, .. } = post(&mut sara_socket, newer) else {
+        panic!("replacement was refused");
+    };
+    let ServerFrame::Sent { seq: third, .. } = post(&mut sara_socket, offer_frame(&[group.chat]))
+    else {
+        panic!("replacement was refused");
+    };
+    assert!(third > second && second > first);
+    assert!(matches!(
+        inquire(&mut babak_socket, second),
+        ServerFrame::OwnershipOfferState {
+            state: OwnershipOfferState::Unavailable,
+            ..
+        }
+    ));
+    assert_refused(
+        post(
+            &mut sara_socket,
+            sealed(&sara, chat, Kind::Edit, Some(third), b"changed"),
+        ),
+        "cannot_edit",
+    );
+    assert!(matches!(
+        post(
+            &mut sara_socket,
+            sealed(&sara, chat, Kind::Delete, Some(third), b"")
+        ),
+        ServerFrame::Sent { .. }
+    ));
+    assert!(matches!(
+        respond(&mut babak_socket, third, true, vec![group.chat]),
+        ServerFrame::OwnershipOfferState {
+            state: OwnershipOfferState::Unavailable,
+            ..
+        }
+    ));
+
+    let ServerFrame::Sent { seq: fourth, .. } = post(&mut sara_socket, offer_frame(&[group.chat]))
+    else {
+        panic!("offer was refused");
+    };
+    let channel = prepared_group(&mut sara, ChatType::Channel, "apollo_channel");
+    done(publish_group(&mut sara_socket, &channel));
+    babak_socket.next_where(|frame| {
+        matches!(frame, ServerFrame::OwnershipOfferState {
+        reference: None, chat: direct, seq, state: OwnershipOfferState::Unavailable, ..
+    } if *direct == chat && *seq == fourth)
+    });
+    assert!(matches!(
+        inquire(&mut babak_socket, fourth),
+        ServerFrame::OwnershipOfferState {
+            state: OwnershipOfferState::Unavailable,
+            ..
+        }
+    ));
+    let remove = |socket: &mut Socket, chat_list| {
+        let reference = reference();
+        socket.request(
+            &ClientFrame::ChatRemovePair {
+                reference,
+                chat: group.chat,
+                chat_list,
+            },
+            reference,
+        )
+    };
+    assert_refused(
+        remove(&mut sara_socket, vec![group.chat]),
+        "ownership_pair_changed",
+    );
+    let database = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER fail_pair_remove BEFORE DELETE ON conversation
+         WHEN OLD.type = 3 BEGIN SELECT RAISE(ABORT, 'test late removal failure'); END;",
+        )
+        .unwrap();
+    assert_refused(
+        remove(&mut sara_socket, vec![group.chat, channel.chat]),
+        "internal",
+    );
+    let count = || {
+        database
+            .query_row(
+                "SELECT COUNT(*) FROM conversation WHERE username_base = 'apollo'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(), 2);
+    database
+        .execute_batch("DROP TRIGGER fail_pair_remove;")
+        .unwrap();
+    done(remove(&mut sara_socket, vec![channel.chat, group.chat]));
+    assert_eq!(count(), 0);
 }
 
 /// Waits until `app` is told that `them` reached `seq` in this chat, received or seen. Their client

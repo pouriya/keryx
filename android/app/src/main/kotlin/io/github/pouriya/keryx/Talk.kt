@@ -41,6 +41,7 @@ internal data class Bubble(
     /** A graph's chart payload. Its caption is `text`. */
     val graph: JsonObject? = null,
     val script: ScriptRequest? = null,
+    val ownershipOffer: List<OwnershipOfferChat> = emptyList(),
     val aiGenerated: Boolean = false,
     /** A suggestion message's action. Its text is `text`. */
     val suggestion: Suggestion? = null,
@@ -61,7 +62,7 @@ internal data class Bubble(
     val locked: Boolean get() =
         text == null && files.isEmpty() && call == null && kind != CONTENT_CALL &&
             sticker == null && question == null && answer == null && graph == null && problem != "bad_graph" &&
-            script == null && suggestion == null && line == null && notice == null
+            script == null && ownershipOffer.isEmpty() && suggestion == null && line == null && notice == null
 }
 
 /** A membership line: "added", "left" and so on, the actor being the bubble's account. */
@@ -113,6 +114,7 @@ internal const val CONTENT_GRAPH = 16
 internal const val CONTENT_SCRIPT_REQUEST = 17
 internal const val CONTENT_SCRIPT_RESULT = 18
 internal const val CONTENT_SCRIPT_CAPABILITY = 19
+internal const val CONTENT_OWNERSHIP_OFFER = 20
 
 /** The open chat's messages, oldest first, kept up to date from core's events. */
 internal class Talk {
@@ -303,6 +305,7 @@ internal class Talk {
                 answer = shown.answer,
                 graph = shown.graph,
                 script = shown.script_request,
+                ownershipOffer = shown.ownership_offer,
                 aiGenerated = shown.ai_generated,
                 suggestion = shown.suggestion,
                 topic = shown.topic,
