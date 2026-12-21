@@ -210,6 +210,9 @@ pub struct NewDevice {
 }
 
 pub enum Registered {
+    NoSession,
+    /// Another registration already attached a device to this session.
+    HasDevice,
     /// The id was not handed out to this account, was used, or expired.
     UnknownId,
     AtLimit(u64),

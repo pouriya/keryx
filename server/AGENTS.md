@@ -135,6 +135,11 @@ carry the expected token issue time and live device. SQLite compares both in the
 transaction and refuses a different target as `agent_target_changed`. The account keeps
 the last issued time after revocation, so renewal always changes the target.
 
+**Atomic device creation.** SQLite checks that the session is still eligible inside the
+registration transaction. A refused registration leaves its issued ID available until it
+expires. Successful registration consumes that ID and saves the device, session binding,
+and self-chat notice together.
+
 The trait in `storage.rs` is what the rest of the server sees, so that a Postgres
 implementation can be added later beside `storage/sqlite.rs`.
 

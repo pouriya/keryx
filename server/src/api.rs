@@ -2163,6 +2163,12 @@ pub async fn run_register_device(
         )
         .await?;
     match registered {
+        Registered::NoSession => Err(refused(401, "not_logged_in", "You are not logged in")),
+        Registered::HasDevice => Err(refused(
+            409,
+            "has_device",
+            "This session already has a device",
+        )),
         Registered::UnknownId => Err(refused(
             409,
             "unknown_device_id",

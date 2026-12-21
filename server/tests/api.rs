@@ -861,14 +861,17 @@ fn the_device_limit_blocks_a_new_device_until_one_is_terminated() {
         401,
         "not_logged_in",
     );
-    let third = add_device(&server, sara.id, &sara.keys, &token);
+    // The limit refusal left the same issued device ID available for retry.
+    let (status, reply) = server.call("POST", "/api/v1/devices", Some(&token), Some(&body));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["data"]["device"], json!(id));
     let (_, full) = server.call("GET", "/api/v1/devices", Some(&token), None);
     let device_list = full["data"]["device_list"].as_array().unwrap();
     assert_eq!(device_list.len(), 2);
     let mut live = 0;
     for device in device_list {
         if device.get("terminated_at").is_none() {
-            assert_eq!(device["id"], json!(third.record().device));
+            assert_eq!(device["id"], json!(id));
             live += 1;
         }
     }

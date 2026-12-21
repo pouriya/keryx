@@ -2023,10 +2023,23 @@ impl Storage for Sqlite {
         configured_limit: Option<u64>,
     ) -> Result<Registered> {
         self.write(move |connection| {
+            let bound: Option<Option<[u8; 16]>> = connection
+                .query_row(
+                    "SELECT device_id FROM login_session
+                     WHERE id = ?1 AND account_id = ?2 AND expires_at >= ?3",
+                    params![session.bytes(), device.account.bytes(), device.now],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match bound {
+                None => return Ok(Registered::NoSession),
+                Some(Some(_)) => return Ok(Registered::HasDevice),
+                Some(None) => {}
+            }
             let found: Option<i64> = connection
                 .query_row(
-                    "DELETE FROM challenge WHERE value = ?1 AND account_id = ?2 AND purpose = 2
-                     RETURNING expires_at",
+                    "SELECT expires_at FROM challenge
+                     WHERE value = ?1 AND account_id = ?2 AND purpose = 2",
                     params![device.id.bytes(), device.account.bytes()],
                     |row| row.get(0),
                 )
@@ -2041,6 +2054,10 @@ impl Storage for Sqlite {
             {
                 return Ok(Registered::AtLimit(limit));
             }
+            connection.execute(
+                "DELETE FROM challenge WHERE value = ?1",
+                params![device.id.bytes()],
+            )?;
             connection.execute(
                 "INSERT INTO device (id, account_id, signing_public_key, master_stamp, platform,
                  os, os_version, web_platform, web_platform_version, first_ip, last_ip, created_at,

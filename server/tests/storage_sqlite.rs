@@ -1,7 +1,9 @@
 //! The schema's rules, and the storage trait's own promises.
 
 use keryx::storage::sqlite::Sqlite;
-use keryx::storage::{BuiltInRole, NewAccount, SetupLink, Storage, SyncFrom};
+use keryx::storage::{
+    BuiltInRole, NewAccount, NewDevice, NewSession, Registered, SetupLink, Storage, SyncFrom,
+};
 use keryx_core::protocol::{CallEventKind, CallOutcome};
 use keryx_core::ulid::Ulid;
 use rusqlite::{Connection, params};
@@ -482,6 +484,145 @@ async fn a_setup_link_says_whether_it_is_unknown_used_or_expired() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn two_registrations_for_the_same_session_create_only_one_device_and_notice() {
+    let (_directory, storage, connection) = registration_world().await;
+    let session = Ulid::from_bytes(id(2));
+    let (a, b) = tokio::join!(
+        storage.register_device(new_device(11), session, None),
+        storage.register_device(new_device(12), session, None),
+    );
+    let notice = match (a.unwrap(), b.unwrap()) {
+        (Registered::Saved(notice), Registered::HasDevice)
+        | (Registered::HasDevice, Registered::Saved(notice)) => notice,
+        _ => panic!("one registration must win and one must find the bound session"),
+    };
+    let winner = notice.device.unwrap();
+    let loser = if winner == Ulid::from_bytes(id(11)) {
+        12
+    } else {
+        11
+    };
+    let account = Ulid::from_bytes(id(1));
+    let devices = storage.list_devices(account).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, winner);
+    let sessions = storage.list_sessions(account).await.unwrap();
+    assert_eq!(sessions[0].device, Some(winner));
+    assert_eq!(registration_counts(&connection), (1, 1));
+    let issued: Vec<u8> = connection
+        .query_row("SELECT value FROM challenge", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(issued, id(loser));
+}
+
+#[tokio::test]
+async fn a_revoked_session_cannot_consume_a_device_id_or_create_a_notice() {
+    let (_directory, storage, connection) = registration_world().await;
+    let account = Ulid::from_bytes(id(1));
+    let session = Ulid::from_bytes(id(2));
+    assert!(storage.delete_session(account, session).await.unwrap());
+    assert!(matches!(
+        storage
+            .register_device(new_device(11), session, None)
+            .await
+            .unwrap(),
+        Registered::NoSession
+    ));
+    assert!(storage.list_devices(account).await.unwrap().is_empty());
+    assert_eq!(registration_counts(&connection), (0, 2));
+}
+
+#[tokio::test]
+async fn failed_device_notice_rolls_back_the_device_session_and_issued_id() {
+    let (_directory, storage, connection) = registration_world().await;
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON message WHEN NEW.kind = 4
+             BEGIN SELECT RAISE(ABORT, 'test device notice failure'); END;",
+        )
+        .unwrap();
+    let session = Ulid::from_bytes(id(2));
+    assert!(
+        storage
+            .register_device(new_device(11), session, None)
+            .await
+            .is_err()
+    );
+    let account = Ulid::from_bytes(id(1));
+    assert!(storage.list_devices(account).await.unwrap().is_empty());
+    assert_eq!(
+        storage.list_sessions(account).await.unwrap()[0].device,
+        None
+    );
+    assert_eq!(registration_counts(&connection), (0, 2));
+    connection
+        .execute_batch("DROP TRIGGER fail_notice;")
+        .unwrap();
+    assert!(matches!(
+        storage.register_device(new_device(11), session, None).await.unwrap(),
+        Registered::Saved(notice) if notice.seq == 1
+    ));
+    assert_eq!(registration_counts(&connection), (1, 1));
+}
+
+async fn registration_world() -> (TempDir, Sqlite, Connection) {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("keryx.db");
+    let storage = Sqlite::open(&path).unwrap();
+    let connection = Connection::open(&path).unwrap();
+    account(&connection, 1, "sara_x");
+    let account = Ulid::from_bytes(id(1));
+    storage
+        .direct_chat(Ulid::from_bytes(id(30)), account, account, 1)
+        .await
+        .unwrap();
+    storage
+        .create_session(NewSession {
+            id: Ulid::from_bytes(id(2)),
+            token_hash: [4; 32],
+            account,
+            device: None,
+            now: 1,
+            expires_at: 20,
+        })
+        .await
+        .unwrap();
+    for candidate in [11, 12] {
+        storage
+            .create_challenge(id(candidate).to_vec(), account, 2, 20, 1)
+            .await
+            .unwrap();
+    }
+    (directory, storage, connection)
+}
+
+fn new_device(candidate: u8) -> NewDevice {
+    NewDevice {
+        id: Ulid::from_bytes(id(candidate)),
+        account: Ulid::from_bytes(id(1)),
+        public_key: vec![candidate; 32],
+        stamp: vec![candidate; 64],
+        platform: 0,
+        os: "test".to_string(),
+        os_version: String::new(),
+        web_platform: None,
+        web_platform_version: None,
+        ip: String::new(),
+        now: 10,
+    }
+}
+
+fn registration_counts(connection: &Connection) -> (i64, i64) {
+    connection
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM message WHERE kind = 4), (SELECT COUNT(*) FROM challenge)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
 }
 
 #[tokio::test]
