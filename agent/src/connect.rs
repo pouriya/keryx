@@ -1545,7 +1545,7 @@ impl Driver {
                     let _ = reply.send(Ok((hits, *more)));
                 }
             }
-            Event::NeedLogin => {
+            Event::NeedLogin { .. } => {
                 tracing::info!("logging in with the token");
                 self.later.push_back(Input::Command {
                     command: Command::LogInAgent {

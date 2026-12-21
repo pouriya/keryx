@@ -1993,7 +1993,7 @@ fn a_welcome_waits_for_an_offline_device() {
             token: None,
         },
     );
-    back.wait(&server, |event| matches!(event, Event::NeedLogin));
+    back.wait(&server, |event| matches!(event, Event::NeedLogin { .. }));
     back.command(
         &server,
         Command::LogIn {
@@ -2944,7 +2944,7 @@ fn a_device_comes_back_from_its_saved_state_and_logging_out_wipes_it() {
             token: None,
         },
     );
-    back.wait(&server, |event| matches!(event, Event::NeedLogin));
+    back.wait(&server, |event| matches!(event, Event::NeedLogin { .. }));
     back.command(
         &server,
         Command::LogIn {
@@ -3018,7 +3018,7 @@ fn a_device_shows_its_chats_with_no_network() {
             token: None,
         },
     );
-    back.wait(&server, |event| matches!(event, Event::NeedLogin));
+    back.wait(&server, |event| matches!(event, Event::NeedLogin { .. }));
     back.command(
         &server,
         Command::LogIn {

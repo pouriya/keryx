@@ -62,6 +62,20 @@ fonts/graph/      The graph renderer's two Noto families in regular and bold, an
 - **Words are generated from the operating system's random source, never chosen by a
   person and never derived from anything a person typed.**
 
+## Session and account failures
+
+The author chose to distinguish the reason a client needs sign-in. Opening a
+fresh client yields an initial login. A saved device with no token requires
+sign-in again. A declined saved session carries a rejection reason. A
+WebSocket handshake HTTP 401 is a rejection, and transport failures retain
+the normal retry and offline behavior. A rejected session keeps the device,
+archive and durable queue available for the next sign-in.
+
+Failures from account forms, recovery and presence identify their operation.
+A tagged request also carries its tag through the failure, including when a
+login waits for the platform to open the account's saved data. The display
+surface and localized wording belong to each client.
+
 ## Client Starlark
 
 **The client runner is in `src/script.rs`, chosen by the author.** Its `script` Cargo feature

@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use keryx_core::client::{
     ArchiveProblem, ArchiveRows, Attachment, AttachmentSource, Auth, Client, Command, Draft, Event,
-    EventStoreRequest, EventStoreResult, EventTransaction, FileSpec, FileStoreRequest,
-    FileStoreResult, Folder, Input, OutboxStatus, Output, Platform, Pointer, PreviewContent,
-    Problem, RulesSeen, Secret, Setting, ShownCallEvent, StorageError, StorageScope, Thumbnail,
-    TransferStatus,
+    EventStoreRequest, EventStoreResult, EventTransaction, FailureScope, FileSpec,
+    FileStoreRequest, FileStoreResult, Folder, Input, LoginReason, OutboxStatus, Output, Platform,
+    Pointer, PreviewContent, Problem, RulesSeen, Secret, Setting, ShownCallEvent, StorageError,
+    StorageScope, Thumbnail, TransferStatus,
 };
 use keryx_core::file::{self, FileInfo};
 use keryx_core::mls::{AccountKey, Device, sign_revocation, stamp_account_key};
@@ -498,7 +498,9 @@ fn a_refused_socket_stops_retrying_and_an_ended_device_wipes_itself() {
         },
         NOW,
     );
-    assert!(events(&out).contains(&Event::NeedLogin));
+    assert!(events(&out).contains(&Event::NeedLogin {
+        reason: LoginReason::RejectedSession
+    }));
     assert!(
         !out.iter()
             .any(|output| matches!(output, Output::WakeAt { .. }))
@@ -529,6 +531,163 @@ fn a_refused_socket_stops_retrying_and_an_ended_device_wipes_itself() {
 }
 
 #[test]
+fn an_http_refusal_to_resume_requires_sign_in_but_a_transport_failure_retries() {
+    let (client, _, _) = ready();
+    let saved = client
+        .into_device()
+        .unwrap()
+        .export()
+        .unwrap()
+        .bytes
+        .to_vec();
+
+    for status in [None, Some(503), Some(401)] {
+        let mut app = Client::new(Auth::Token, platform());
+        let starting = app.step(
+            Input::Loaded {
+                first: Some(saved.clone()),
+                second: None,
+                resume: true,
+                token: Some(Secret("a saved session".to_string())),
+            },
+            NOW,
+        );
+        assert!(
+            starting
+                .iter()
+                .any(|output| matches!(output, Output::Connect { .. }))
+        );
+
+        let failure = app.step(Input::ConnectFailed { status }, NOW);
+        assert!(app.device().is_some(), "keep the local device and archive");
+        assert!(!failure.iter().any(|output| matches!(output, Output::Wipe)));
+        if status == Some(401) {
+            assert!(events(&failure).contains(&Event::NeedLogin {
+                reason: LoginReason::RejectedSession
+            }));
+            assert!(events(&failure).contains(&Event::Token { token: None }));
+            assert!(
+                !command(&mut app, Command::NetworkBack)
+                    .iter()
+                    .any(|output| matches!(output, Output::Connect { .. }))
+            );
+        } else {
+            assert!(!events(&failure).iter().any(|event| matches!(
+                event,
+                Event::NeedLogin { .. } | Event::Token { token: None }
+            )));
+            assert!(
+                failure
+                    .iter()
+                    .any(|output| matches!(output, Output::WakeAt { .. }))
+            );
+            assert!(
+                command(&mut app, Command::NetworkBack)
+                    .iter()
+                    .any(|output| matches!(output, Output::Connect { .. }))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tagged_login_keeps_its_owner_through_open_and_a_presence_error_cannot_answer_it() {
+    let account = id();
+    let mut client = Client::new(Auth::Token, platform());
+    let tag = 42;
+    let login = client.step(
+        Input::Tagged {
+            tag,
+            command: Command::LogIn {
+                username: "mina".to_string(),
+                password: Secret("test password".to_string()),
+                captcha: None,
+            },
+        },
+        NOW,
+    );
+    let (asked, _, path, _) = request(&login);
+    assert_eq!(path, "/api/v1/challenge");
+
+    let out = command(&mut client, Command::PresenceOf { account });
+    assert!(matches!(events(&out).as_slice(), [Event::Error {
+        code, scope: Some(FailureScope::Presence), tag: None, ..
+    }] if code == "offline"));
+
+    let opened = ok(
+        &mut client,
+        asked,
+        json!({"challenge": Bytes(vec![1; 32]), "account": account}),
+    );
+    assert!(
+        opened
+            .iter()
+            .any(|output| matches!(output, Output::Open { account: got } if *got == account))
+    );
+    assert!(
+        !events(&opened)
+            .iter()
+            .any(|event| matches!(event, Event::Answered { .. }))
+    );
+
+    let login = client.step(
+        Input::Opened {
+            first: None,
+            second: None,
+        },
+        NOW,
+    );
+    let (asked, _, path, _) = request(&login);
+    assert_eq!(path, "/api/v1/login/token");
+    let result = client.step(
+        Input::Reply {
+            id: asked,
+            status: 401,
+            body: json!({"ok": false, "code": "bad_login", "message": "Test refusal"}).to_string(),
+        },
+        NOW,
+    );
+    assert!(
+        events(&result)
+            .iter()
+            .any(|event| matches!(event, Event::Error {
+        code: got, scope: Some(FailureScope::Account), tag: Some(42), ..
+    } if got == "bad_login"))
+    );
+    assert!(
+        events(&result)
+            .iter()
+            .any(|event| matches!(event, Event::Answered {
+        tag: 42, code: Some(got), ..
+    } if got == "bad_login"))
+    );
+    assert!(
+        !events(&result)
+            .iter()
+            .any(|event| matches!(event, Event::NeedLogin { .. }))
+    );
+}
+
+#[test]
+fn the_socket_can_refuse_a_presence_lookup_with_its_own_scope() {
+    let (mut client, account, _) = ready();
+    client.step(Input::Connected, NOW);
+    let requested = command(&mut client, Command::PresenceOf { account });
+    let ClientFrame::PresenceOf { reference, .. } = frames(&requested)[0] else {
+        panic!("presence lookup");
+    };
+    let out = client.step(
+        Input::Frame {
+            text: serde_json::to_string(&refused(reference, "no_permission")).unwrap(),
+        },
+        NOW,
+    );
+    assert!(matches!(events(&out).as_slice(), [Event::Error {
+        code, scope: Some(FailureScope::Presence), tag: None, ..
+    }] if code == "no_permission"));
+}
+
+#[test]
 fn a_key_package_count_refused_for_no_device_returns_to_login_without_an_error() {
     let (mut client, _, _) = ready();
     let out = client.step(Input::Connected, NOW);
@@ -544,7 +703,9 @@ fn a_key_package_count_refused_for_no_device_returns_to_login_without_an_error()
         },
         NOW,
     );
-    assert!(events(&out).contains(&Event::NeedLogin));
+    assert!(events(&out).contains(&Event::NeedLogin {
+        reason: LoginReason::RejectedSession
+    }));
     assert!(
         events(&out)
             .iter()
@@ -673,7 +834,12 @@ fn the_login_screen_reads_what_the_server_allows() {
         },
         NOW,
     );
-    assert_eq!(events(&out), vec![Event::NeedLogin]);
+    assert_eq!(
+        events(&out),
+        vec![Event::NeedLogin {
+            reason: LoginReason::Initial
+        }]
+    );
     let (asked, method, path, body) = request(&out);
     assert_eq!(method, "GET");
     assert_eq!(path, "/api/v1/public/features");
@@ -751,7 +917,12 @@ fn loading_saved_state_comes_back_or_asks_to_log_in() {
         },
         NOW,
     );
-    assert_eq!(events(&out), vec![Event::NeedLogin]);
+    assert_eq!(
+        events(&out),
+        vec![Event::NeedLogin {
+            reason: LoginReason::Initial
+        }]
+    );
     let out = client.step(
         Input::Loaded {
             first: Some(vec![1, 2, 3]),
@@ -798,7 +969,9 @@ fn loading_saved_state_comes_back_or_asks_to_log_in() {
     );
     assert_eq!(
         events(&out),
-        vec![Event::NeedLogin],
+        vec![Event::NeedLogin {
+            reason: LoginReason::MissingSession
+        }],
         "with no token handed back, it logs in again"
     );
 
@@ -942,7 +1115,9 @@ fn a_token_client_hands_out_its_token_takes_it_back_and_drops_it_when_the_sessio
         NOW,
     );
     assert_eq!(events(&out)[0], Event::Token { token: None });
-    assert!(events(&out).contains(&Event::NeedLogin));
+    assert!(events(&out).contains(&Event::NeedLogin {
+        reason: LoginReason::RejectedSession
+    }));
 
     let mut browser = Client::new(Auth::Cookie, platform());
     let out = browser.step(
@@ -3853,7 +4028,10 @@ fn has_limit(world: &World, phone: usize) -> bool {
 }
 
 fn has_login(world: &World, phone: usize) -> bool {
-    world.phones[phone].events.contains(&Event::NeedLogin)
+    world.phones[phone]
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::NeedLogin { .. }))
 }
 
 #[test]
@@ -9215,7 +9393,7 @@ fn a_message_holds_one_file_or_a_bundle_and_a_client_with_no_device_sends_none()
         );
         assert!(matches!(
             &world.phones[omid].events[before..],
-            [Event::Error { code, message }] if code == "bad_files" && message == expected
+            [Event::Error { code, message, .. }] if code == "bad_files" && message == expected
         ));
     }
     world.settle();

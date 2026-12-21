@@ -1531,6 +1531,10 @@ pub enum Input {
         code: u16,
         reason: String,
     },
+    /// The WebSocket handshake failed. Preserve the HTTP status when the server sent one.
+    ConnectFailed {
+        status: Option<u16>,
+    },
     Frame {
         text: String,
     },
@@ -1956,6 +1960,26 @@ pub enum PreviewContent {
     Unreadable,
 }
 
+/// Why the client needs a person's sign-in.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginReason {
+    Initial,
+    MissingSession,
+    RejectedSession,
+}
+
+/// A failure's operation when it needs to go to a particular part of the client.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureScope {
+    Account,
+    Recovery,
+    Presence,
+}
+
 /// What the platform shows.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(missing_as_null))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,7 +2036,9 @@ pub enum Event {
     Words {
         words: Secret,
     },
-    NeedLogin,
+    NeedLogin {
+        reason: LoginReason,
+    },
     /// What `GET /api/v1/public/features` said. Sign up is offered only when `registration` is set.
     /// `name` is the server's name, when one is set.
     Features {
@@ -2429,6 +2455,10 @@ pub enum Event {
     Error {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<FailureScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<u64>,
     },
 }
 
@@ -2684,6 +2714,7 @@ impl ArchiveRows {
 enum TagKey {
     Frame(Ulid),
     Request(u64),
+    Opening,
     Save(u64),
     Rows(u64),
     Upload(u64),
@@ -3227,6 +3258,7 @@ enum Waiting {
         epoch: u64,
     },
     Transient,
+    Presence,
     Done,
 }
 
@@ -4066,6 +4098,7 @@ pub struct Client {
     /// The tag of the [`Input::Tagged`] command this step works for, taken from the input or from
     /// what the input answers.
     tagging: Option<u64>,
+    failure_scope: Option<FailureScope>,
     /// What tagged commands asked and wait for, each with its command's tag.
     tag_keys: HashMap<TagKey, u64>,
     /// Each tagged command not yet answered.
@@ -4842,6 +4875,7 @@ impl Client {
             ping: None,
             waiting: HashMap::new(),
             tagging: None,
+            failure_scope: None,
             tag_keys: HashMap::new(),
             tagged: HashMap::new(),
             queue: Queue::default(),
@@ -5014,12 +5048,29 @@ impl Client {
             }
         }
         self.now = now;
+        self.failure_scope = match &input {
+            Input::Command { command } | Input::Tagged { command, .. } => match command {
+                Command::SignUp { .. }
+                | Command::LogIn { .. }
+                | Command::LogInAgent { .. }
+                | Command::Setup { .. }
+                | Command::Captcha => Some(FailureScope::Account),
+                Command::Restore { .. }
+                | Command::SetWords { .. }
+                | Command::GenerateWords { .. } => Some(FailureScope::Recovery),
+                Command::PresenceOf { .. } => Some(FailureScope::Presence),
+                _ => None,
+            },
+            Input::Opened { .. } => Some(FailureScope::Account),
+            _ => None,
+        };
         self.tagging = match &input {
             Input::Tagged { tag, .. } => {
                 self.tagged.entry(*tag).or_default();
                 Some(*tag)
             }
             Input::Reply { id, .. } | Input::Fetched { id, .. } => self.untag(TagKey::Request(*id)),
+            Input::Opened { .. } => self.untag(TagKey::Opening),
             Input::Saved { id } | Input::SaveFailed { id } => self.untag(TagKey::Save(*id)),
             Input::RowsSaved { id } | Input::RowsSaveFailed { id } => self.untag(TagKey::Rows(*id)),
             _ => None,
@@ -5192,6 +5243,14 @@ impl Client {
             Input::SaveFailed { id } => self.save_failed(id),
             Input::Connected => self.connected(),
             Input::Closed { code, reason } => self.closed(code, &reason),
+            Input::ConnectFailed { status } if self.socket == Socket::Connecting => {
+                if status == Some(401) {
+                    self.session_gone();
+                } else {
+                    self.closed(1006, "");
+                }
+            }
+            Input::ConnectFailed { .. } => {}
             Input::Frame { text } => {
                 self.last_heard = now;
                 self.ping_sent_at = None;
@@ -5372,6 +5431,7 @@ impl Client {
                 Output::Request { id, .. }
                 | Output::PutChunk { id, .. }
                 | Output::GetChunk { id, .. } => found.push(Tagging::Open(TagKey::Request(*id))),
+                Output::Open { .. } => found.push(Tagging::Open(TagKey::Opening)),
                 Output::Save { id, .. } => found.push(Tagging::Open(TagKey::Save(*id))),
                 Output::SaveRows { id, .. } => found.push(Tagging::Open(TagKey::Rows(*id))),
                 Output::Event { event } => match event.as_ref() {
@@ -5385,7 +5445,7 @@ impl Client {
                         seconds,
                         ..
                     } => found.push(Tagging::Failed(*local, code.clone(), *seconds)),
-                    Event::Error { code, message } => {
+                    Event::Error { code, message, .. } => {
                         found.push(Tagging::Error(code.clone(), message.clone()));
                     }
                     Event::TransferFailed { code, .. } => {
@@ -5480,6 +5540,8 @@ impl Client {
         self.event(Event::Error {
             code: code.to_string(),
             message: message.to_string(),
+            scope: self.failure_scope,
+            tag: self.tagging,
         });
     }
 
@@ -7018,7 +7080,7 @@ impl Client {
             Command::PresenceOf { account } => {
                 let reference = reference();
                 let frame = ClientFrame::PresenceOf { reference, account };
-                if !self.ask(frame, reference, Waiting::Transient) {
+                if !self.ask(frame, reference, Waiting::Presence) {
                     self.error(
                         "offline",
                         "Not connected, so the presence could not be read",
@@ -7929,6 +7991,7 @@ impl Client {
     /// whose slots a platform keeps by account id.
     fn log_in(&mut self, username: String, password: Secret, captcha: Option<CaptchaAnswer>) {
         self.opening = None;
+        self.untag(TagKey::Opening);
         let body = ChallengeBody {
             username: Some(username.clone()),
             account: None,
@@ -10948,7 +11011,7 @@ impl Client {
             // An agent has nobody to type a password: it logs in again with its token.
             match self.agent_token.clone() {
                 Some(token) => self.log_in_agent(token),
-                None => self.show_login(),
+                None => self.show_login(LoginReason::RejectedSession),
             }
         }
     }
@@ -11031,8 +11094,8 @@ impl Client {
     }
 
     /// The account screen is up, so ask what anyone can read before an account exists.
-    fn show_login(&mut self) {
-        self.event(Event::NeedLogin);
+    fn show_login(&mut self, reason: LoginReason) {
+        self.event(Event::NeedLogin { reason });
         self.public_features();
     }
 
@@ -11137,7 +11200,7 @@ impl Client {
                 storage.order = last_order;
                 storage.status = StorageStatus::Ready;
             }
-            return self.show_login();
+            return self.show_login(LoginReason::Initial);
         }
         let first = first.map(zeroize::Zeroizing::new);
         let second = second.map(zeroize::Zeroizing::new);
@@ -11280,7 +11343,7 @@ impl Client {
                     self.event(event);
                 }
                 if need_login {
-                    return self.show_login();
+                    return self.show_login(LoginReason::MissingSession);
                 }
                 if resume {
                     self.connect();
@@ -11289,7 +11352,7 @@ impl Client {
             Err(_) if self.storage.is_some() => self.storage_failed(StorageError::Corrupt),
             Err(error) => {
                 self.error("load_failed", &error.to_string());
-                self.show_login();
+                self.show_login(LoginReason::Initial);
             }
         }
     }
@@ -15526,6 +15589,7 @@ impl Client {
                         None
                         | Some(
                             Waiting::Transient
+                            | Waiting::Presence
                             | Waiting::RecordingKey { .. }
                             | Waiting::Members
                             | Waiting::ScriptClaim { .. }
@@ -16618,6 +16682,11 @@ impl Client {
                     self.dirty = true;
                     self.show_folders();
                 }
+            }
+            Waiting::Presence => {
+                self.failure_scope = Some(FailureScope::Presence);
+                self.error(code, message);
+                self.failure_scope = None;
             }
             Waiting::Kv => self.error(code, message),
             Waiting::KvSet => self.kv_refused(code, message, None, None),
@@ -18791,6 +18860,19 @@ impl Client {
             self.later.push((at, request));
             return;
         }
+        let scope = match &request.asked {
+            Asked::Setup { .. }
+            | Asked::Register { .. }
+            | Asked::Challenge { .. }
+            | Asked::Login { .. }
+            | Asked::Captcha => Some(FailureScope::Account),
+            Asked::AccountKeys
+            | Asked::KeysCheck
+            | Asked::DeviceId { .. }
+            | Asked::RegisterDevice { .. } => Some(FailureScope::Recovery),
+            _ => None,
+        };
+        let prior_scope = std::mem::replace(&mut self.failure_scope, scope);
         if !(200..300).contains(&status) {
             let (code, message) = if status == 0 {
                 (
@@ -18806,9 +18888,11 @@ impl Client {
                     ),
                 }
             };
-            return self.rest_refused(request, status, &code, &message);
+            self.rest_refused(request, status, &code, &message);
+        } else {
+            self.reply(request.asked, body);
         }
-        self.reply(request.asked, body);
+        self.failure_scope = prior_scope;
     }
 
     fn reply(&mut self, asked: Asked, body: &str) {

@@ -30,7 +30,7 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 | File | Lines | Covered | Coverage |
 |------|------:|--------:|---------:|
 | `src/call.rs` | 173 | 98 | 56.65% |
-| `src/client.rs` | 13862 | 9411 | 67.89% |
+| `src/client.rs` | 13895 | 9458 | 68.07% |
 | `src/file.rs` | 88 | 85 | 96.59% |
 | `src/graph.rs` | 907 | 753 | 83.02% |
 | `src/mls.rs` | 1959 | 1643 | 83.87% |
@@ -40,7 +40,7 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 | `src/seed.rs` | 98 | 87 | 88.78% |
 | `src/ulid.rs` | 81 | 77 | 95.06% |
 | `src/wrap.rs` | 104 | 99 | 95.19% |
-| **Total** | **18199** | **13147** | **72.24%** |
+| **Total** | **18232** | **13194** | **72.37%** |
 <!-- coverage:end -->
 
 ## ⚠️ To do later, marked very important by the author
