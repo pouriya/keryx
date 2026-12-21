@@ -27,14 +27,15 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{
     Account, AgentChange, AgentCreated, Answered, Appended, Asked, BuiltInRole, ChatAccess,
-    ChatProfileSaved, DeviceKey, DeviceUsage, Error, FileCreated, GroupCreated, GroupInfoPut,
-    KvChanged, Left, MessageBrief, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
-    NewChatOptions, NewChatProfile, NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation,
-    NewMessage, NewNames, NewPhoto, NewProfile, NewSession, NewSticker, NewTopicOptions,
-    NewTopicProfile, NewWrap, OwnershipAnswer, OwnershipOfferRef, OwnershipOfferUpdate,
-    OwnershipTransfer, Place, Position, PositionReport, PresenceTimes, ProfileSaved, Registered,
-    Removed, Result, RoleSet, ScriptClaimLookup, Session, SetupLink, Storage, StoredFile, SyncFrom,
-    SyncPage, TimesShown, TopicAccess, TopicCreated, TopicMods, TopicSaved, TopicsPut,
+    ChatProfileSaved, DeviceKey, DeviceUsage, DirectCreated, Error, FileCreated, GroupCreated,
+    GroupInfoPut, Invited, KvChanged, Left, MessageBrief, NamesSaved, NewAccount, NewAccountKeys,
+    NewAgent, NewChatOptions, NewChatProfile, NewDevice, NewDirect, NewFile, NewGroup,
+    NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto, NewProfile, NewSession,
+    NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, OwnershipAnswer, OwnershipOfferRef,
+    OwnershipOfferUpdate, OwnershipTransfer, Place, Position, PositionReport, PresenceTimes,
+    ProfileSaved, Registered, Removed, Result, RoleSet, ScriptClaimLookup, Session, SetupLink,
+    Storage, StoredFile, SyncFrom, SyncPage, TimesShown, TopicAccess, TopicCreated, TopicMods,
+    TopicSaved, TopicsPut,
 };
 
 /// How long a connection waits for a lock another process holds, such as a backup.
@@ -1248,6 +1249,16 @@ fn put_profile_keys(
         )?;
     }
     Ok(())
+}
+
+fn direct_id(connection: &Connection, low: Ulid, high: Ulid) -> rusqlite::Result<Option<Ulid>> {
+    connection
+        .query_row(
+            "SELECT id FROM conversation WHERE direct_low = ?1 AND direct_high = ?2",
+            params![low.bytes(), high.bytes()],
+            |row| Ok(Ulid::from_bytes(row.get(0)?)),
+        )
+        .optional()
 }
 
 /// Deletes the rows of the account's photos except `keep`, giving them so their bytes can go.
@@ -2587,37 +2598,92 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn direct_chat(&self, id: Ulid, low: Ulid, high: Ulid, now: i64) -> Result<(Ulid, bool)> {
+    async fn find_direct(&self, low: Ulid, high: Ulid) -> Result<Option<Ulid>> {
+        self.read(move |connection| direct_id(connection, low, high))
+            .await
+    }
+
+    async fn create_direct(&self, direct: NewDirect) -> Result<DirectCreated> {
         self.write(move |connection| {
-            let existing: Option<[u8; 16]> = connection
-                .query_row(
-                    "SELECT id FROM conversation WHERE direct_low = ?1 AND direct_high = ?2",
-                    params![low.bytes(), high.bytes()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                return Ok((Ulid::from_bytes(existing), false));
+            let NewDirect { account, peer, device, start, public_group, welcomes, request_hash, now } = direct;
+            let chat = start.chat;
+            if !active_device(connection, account, device)? {
+                return Ok(DirectCreated::DeviceChanged);
+            }
+            let low = account.min(peer);
+            let high = account.max(peer);
+            if let Some(existing) = direct_id(connection, low, high)? {
+                if existing == chat {
+                    let exact = connection.query_row(
+                        "SELECT account_id = ?2 AND device_id = ?3 AND request_hash = ?4
+                         FROM chat_creation WHERE chat_id = ?1",
+                        params![chat.bytes(), account.bytes(), device.bytes(), request_hash],
+                        |row| row.get::<_, bool>(0),
+                    ).optional()?;
+                    if exact != Some(true) {
+                        return Ok(DirectCreated::IdConflict);
+                    }
+                }
+                return Ok(DirectCreated::Existing(existing));
+            }
+            let taken = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation WHERE id = ?1)
+                        OR EXISTS(SELECT 1 FROM chat_creation WHERE chat_id = ?1)",
+                [chat.bytes()], |row| row.get::<_, bool>(0),
+            )?;
+            if taken {
+                return Ok(DirectCreated::IdConflict);
+            }
+            for (account, welcome) in &welcomes {
+                if !active_device(connection, *account, welcome.device)? {
+                    return Ok(DirectCreated::DeviceChanged);
+                }
             }
             connection.execute(
-                "INSERT INTO conversation (id, type, direct_low, direct_high, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    id.bytes(),
-                    if low == high { 0 } else { 1 },
-                    low.bytes(),
-                    high.bytes(),
-                    now
-                ],
+                "INSERT INTO conversation (id, type, direct_low, direct_high, created_at, last_seq, last_kind)
+                 VALUES (?1, 1, ?2, ?3, ?4, 1, ?5)",
+                params![chat.bytes(), low.bytes(), high.bytes(), now, Kind::Commit as u8],
             )?;
             connection.execute(
-                "INSERT OR IGNORE INTO member (conversation_id, account_id, joined_seq)
-                 VALUES (?1, ?2, 0), (?1, ?3, 0)",
-                params![id.bytes(), low.bytes(), high.bytes()],
+                "INSERT INTO member (conversation_id, account_id, joined_seq) VALUES (?1, ?2, 0), (?1, ?3, 0)",
+                params![chat.bytes(), low.bytes(), high.bytes()],
             )?;
-            Ok((id, true))
-        })
-        .await
+            connection.execute(
+                "INSERT INTO message (conversation_id, seq, kind, device_id, encrypted, epoch,
+                 client_sent_at, server_saved_at, signature, body) VALUES (?1, 1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7)",
+                params![chat.bytes(), Kind::Commit as u8, device.bytes(), start.client_sent_at, now,
+                        start.signature.0, start.body.0],
+            )?;
+            connection.execute(
+                "INSERT INTO mls_group (conversation_id, epoch, group_info, public_group, updated_at)
+                 VALUES (?1, 1, ?2, ?3, ?4)",
+                params![chat.bytes(), start.group_info.0, public_group, now],
+            )?;
+            for (epoch, wraps) in [(0, start.initial_wrap_list), (1, start.wrap_list)] {
+                for wrap in wraps {
+                    connection.execute(
+                        "INSERT INTO epoch_key (conversation_id, epoch, account_id, wrapped_key, wrapped_by)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![chat.bytes(), epoch, wrap.account.bytes(), wrap.wrapped.0, device.bytes()],
+                    )?;
+                }
+            }
+            let keys = start.profile_key_list.into_iter().map(|key| (key.account, key.sealed.0)).collect::<Vec<_>>();
+            put_profile_keys(connection, chat, 1, &keys)?;
+            for (_, welcome) in welcomes {
+                connection.execute(
+                    "INSERT INTO mls_welcome (id, device_id, conversation_id, body, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![welcome.id.bytes(), welcome.device.bytes(), chat.bytes(), welcome.body, now],
+                )?;
+            }
+            connection.execute(
+                "INSERT INTO chat_creation (chat_id, account_id, device_id, request_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![chat.bytes(), account.bytes(), device.bytes(), request_hash],
+            )?;
+            Ok(DirectCreated::Saved)
+        }).await
     }
 
     async fn group_receipt(
@@ -3346,7 +3412,7 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn invite(&self, invitation: NewInvitation) -> Result<bool> {
+    async fn invite(&self, invitation: NewInvitation) -> Result<Invited> {
         self.write(move |connection| {
             let member: bool = connection.query_row(
                 "SELECT EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1
@@ -3355,7 +3421,22 @@ impl Storage for Sqlite {
                 |row| row.get(0),
             )?;
             if member {
-                return Ok(false);
+                return Ok(Invited::AlreadyMember);
+            }
+            let identical: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM invitation WHERE conversation_id = ?1
+                 AND account_id = ?2 AND inviter = ?3 AND sealed = ?4 AND signature = ?5)",
+                params![
+                    invitation.chat.bytes(),
+                    invitation.account.bytes(),
+                    invitation.inviter.bytes(),
+                    invitation.sealed,
+                    invitation.signature
+                ],
+                |row| row.get(0),
+            )?;
+            if identical {
+                return Ok(Invited::Replay);
             }
             connection.execute(
                 "INSERT OR REPLACE INTO invitation (conversation_id, account_id, inviter, sealed,
@@ -3369,7 +3450,7 @@ impl Storage for Sqlite {
                     invitation.now
                 ],
             )?;
-            Ok(true)
+            Ok(Invited::Saved)
         })
         .await
     }
@@ -6021,6 +6102,17 @@ impl Storage for Sqlite {
                 )
                 .optional()?;
             Ok(account.map(Ulid::from_bytes))
+        })
+        .await
+    }
+
+    async fn has_photo_file(&self, account: Ulid, id: Ulid) -> Result<bool> {
+        self.read(move |connection| {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM file WHERE id = ?1 AND account_id = ?2)",
+                params![id.bytes(), account.bytes()],
+                |row| row.get(0),
+            )
         })
         .await
     }

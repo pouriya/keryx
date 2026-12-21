@@ -33,9 +33,9 @@ use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use hmac::{Hmac, KeyInit, Mac};
 use keryx_core::mls::{
-    verify_account_key, verify_chat_profile, verify_device_login, verify_device_stamp,
-    verify_group_start, verify_invite, verify_invite_key, verify_logout, verify_password_reset,
-    verify_revocation,
+    Leaf, verify_account_key, verify_chat_profile, verify_device_login, verify_device_stamp,
+    verify_direct_start, verify_group_start, verify_invite, verify_invite_key, verify_logout,
+    verify_message, verify_password_reset, verify_revocation,
 };
 use keryx_core::protocol::{
     AccountInfo, AccountKeysBody, AccountListReply, AccountReply, AgentCapabilities, AgentClaims,
@@ -44,16 +44,17 @@ use keryx_core::protocol::{
     ChatOptions, ChatProfileBody, ChatProfileItem, ChatReply, ChatRole, ChatType, ClaimBody,
     ClientFrame, ContentKind, CountReply, CreateAccountBody, CreateAgentBody, CreateChatBody,
     CreateFileBody, CreateGroupBody, CreatePackBody, CreateTopicBody, CreatedAccountReply,
-    CreatedAgentReply, DeviceListReply, DeviceProof, DeviceReply, DevicesReply, DraftBody,
-    DraftRequest, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody,
-    FindableItem, FolderReply, GENERAL_TOPIC, GroupInfoReply, InvitationItem, InviteAnswerBody,
-    InviteBody, KeyPackageListReply, KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply,
-    MemberItem, MemberListReply, NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem,
-    PresenceListReply, ProfileReply, PutProfileBody, ReducedDeviceItem, ReducedDeviceListReply,
-    RegisterBody, RegisterDeviceBody, RequestBody, RequestItem, RequestListReply, RequestState,
-    ResetBody, RoleBody, ScriptClaimAction, SelfChatReply, ServerFrame, SessionListReply,
-    SetupBody, SetupReply, SignedBody, StickerItem, StickerListReply, StickerReply, TimesReply,
-    TopicItem, TopicOptionsBody, TopicsChange, UpdateAgentBody, VersionReply, WrapListReply,
+    CreatedAgentReply, DeviceListReply, DeviceProof, DeviceReply, DevicesReply, DirectStart,
+    DraftBody, DraftRequest, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody,
+    FindableItem, FolderReply, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem,
+    InviteAnswerBody, InviteBody, KeyPackageListReply, KeyPackagesBody, Kind, KvChange, KvReply,
+    LoginBody, LoginReply, MemberItem, MemberListReply, NamesBody, PackReply, PhotoReply,
+    PresenceBody, PresenceItem, PresenceListReply, ProfileReply, PutProfileBody, ReducedDeviceItem,
+    ReducedDeviceListReply, RegisterBody, RegisterDeviceBody, RequestBody, RequestItem,
+    RequestListReply, RequestState, ResetBody, RoleBody, ScriptClaimAction, SelfChatReply,
+    ServerFrame, SessionListReply, SetupBody, SetupReply, SignedBody, StickerItem,
+    StickerListReply, StickerReply, TimesReply, TopicItem, TopicOptionsBody, TopicsChange,
+    UpdateAgentBody, VersionReply, WrapListReply,
 };
 use keryx_core::ulid::Ulid;
 use serde::de::DeserializeOwned;
@@ -77,11 +78,12 @@ use crate::moq;
 use crate::storage::sqlite::Sqlite;
 use crate::storage::{
     self, AgentChange, AgentCreated, Answered, Asked, BuiltInRole, ChatAccess, ChatProfileSaved,
-    FileCreated, GroupCreated, KvChanged, Left, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
-    NewChatOptions, NewChatProfile, NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation,
-    NewNames, NewPhoto, NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile,
-    ProfileSaved, Registered, Removed, RoleSet, Session, Storage, StoredFile, SyncFrom, TimesShown,
-    TopicAccess, TopicCreated, TopicSaved, TopicsPut,
+    DirectCreated, FileCreated, GroupCreated, Invited, KvChanged, Left, NamesSaved, NewAccount,
+    NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile, NewDevice, NewDirect, NewFile,
+    NewGroup, NewGroupStart, NewInvitation, NewNames, NewPhoto, NewProfile, NewSession, NewSticker,
+    NewTopicOptions, NewTopicProfile, NewWelcome, ProfileSaved, Registered, Removed, RoleSet,
+    Session, Storage, StoredFile, SyncFrom, TimesShown, TopicAccess, TopicCreated, TopicSaved,
+    TopicsPut,
 };
 
 pub const DIRECT_CREATE: &str = "direct.create";
@@ -2430,9 +2432,7 @@ fn check_findable(name: Option<String>, bio: Option<String>) -> Result<FindableI
     Ok(FindableItem { name, bio })
 }
 
-/// A direct chat with the pair, made if it is new. If two people start it at once they get the
-/// same id, and the first to upload epoch 0's group info wins, while the other waits for its
-/// Welcome.
+/// Looks up a direct chat or publishes a complete initial MLS state for its pair.
 pub async fn run_create_chat(
     app: &App,
     caller: &Caller,
@@ -2478,15 +2478,46 @@ pub async fn run_create_chat(
             "That person has no words yet",
         ));
     }
-    let (low, high) = if session.account <= account {
-        (session.account, account)
-    } else {
-        (account, session.account)
+    if other.disabled {
+        return Err(refused(
+            404,
+            "no_such_account",
+            "That account is unavailable",
+        ));
+    }
+    let low = session.account.min(account);
+    let high = session.account.max(account);
+    let existing = app.storage.find_direct(low, high).await?;
+    let Some(initial) = input.initial else {
+        return existing
+            .map(|chat| ChatReply {
+                chat,
+                created: false,
+            })
+            .ok_or_else(|| {
+                refused(
+                    404,
+                    "direct_missing",
+                    "The direct chat has not been started",
+                )
+            });
     };
-    let (chat, created) = app
-        .storage
-        .direct_chat(new_id()?, low, high, Ulid::now())
-        .await?;
+    if low == high {
+        return Err(refused(
+            400,
+            "bad_body",
+            "This account already has its saved messages",
+        ));
+    }
+    if let Some(chat) = existing
+        && initial.chat != chat
+    {
+        return Ok(ChatReply {
+            chat,
+            created: false,
+        });
+    }
+    let ChatReply { chat, created } = publish_direct(app, session, account, *initial).await?;
     // The two now share a chat: each is told where the other is, on its announced devices, as when
     // a presence changes, chosen by the author. The chat already exists, so a failure is only
     // written down.
@@ -2515,6 +2546,191 @@ pub async fn run_create_chat(
         }
     }
     Ok(ChatReply { chat, created })
+}
+
+/// Validates the complete first commit before any part of the chat becomes visible.
+async fn publish_direct(
+    app: &App,
+    session: Session,
+    peer: Ulid,
+    start: DirectStart,
+) -> Result<ChatReply, Refused> {
+    let chat = start.chat;
+    let account = session.account;
+    let device = session.device()?;
+    let invalid = || {
+        refused(
+            400,
+            "bad_direct_start",
+            "The direct chat's encryption setup is invalid",
+        )
+    };
+    let conflict = || {
+        refused(
+            409,
+            "creation_conflict",
+            "This creation ID was used for a different request",
+        )
+    };
+    let hash = sha256(&serde_json::to_vec(&(peer, &start)).map_err(|_| invalid())?);
+    match app
+        .storage
+        .group_receipt(chat, account, device, hash)
+        .await?
+    {
+        Some(true) => {
+            return Ok(ChatReply {
+                chat,
+                created: false,
+            });
+        }
+        Some(false) => return Err(conflict()),
+        None => {}
+    }
+    let key = app.storage.device_key(device).await?.ok_or_else(invalid)?;
+    if key.ended || key.account != account {
+        return Err(refused(403, "device_ended", "That device has ended"));
+    }
+    let public = stored_key(&key.public_key)?;
+    let signature = fixed(&start.signature, "signature")?;
+    let header = Header {
+        chat,
+        device,
+        kind: Kind::Commit,
+        content_kind: None,
+        encrypted: false,
+        epoch: Some(1),
+        pointer_seq: None,
+        call_seq: None,
+        topic: None,
+        thread_seq: None,
+        client_sent_at: start.client_sent_at,
+    };
+    verify_message(&header, &start.body.0, &signature, &public).map_err(|_| invalid())?;
+    let creator = Leaf {
+        account,
+        device,
+        device_public: public,
+    };
+    let (start, commit) = tokio::task::spawn_blocking(move || {
+        let commit = verify_direct_start(&start, creator);
+        (start, commit)
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(msg = "Could not check a direct chat's first commit", error = %error);
+        refused(500, "internal", "Something failed on the server")
+    })?;
+    let commit = commit.map_err(|_| invalid())?;
+    if commit.joined.is_some()
+        || !commit.removed.is_empty()
+        || !commit.added.iter().any(|leaf| leaf.account == peer)
+        || commit.added.len() != start.welcome_list.len()
+    {
+        return Err(invalid());
+    }
+    for list in [&start.initial_wrap_list, &start.wrap_list] {
+        let [first, second] = list.as_slice() else {
+            return Err(invalid());
+        };
+        if ![account, peer].contains(&first.account)
+            || ![account, peer].contains(&second.account)
+            || first.account == second.account
+            || first.wrapped.0.is_empty()
+            || second.wrapped.0.is_empty()
+        {
+            return Err(invalid());
+        }
+    }
+    let mut keys = HashSet::new();
+    if start.profile_key_list.iter().any(|key| {
+        ![account, peer].contains(&key.account)
+            || key.sealed.0.is_empty()
+            || !keys.insert(key.account)
+    }) {
+        return Err(invalid());
+    }
+    let mut leaves = HashMap::new();
+    for leaf in commit.added {
+        if ![account, peer].contains(&leaf.account)
+            || leaf.device == device
+            || leaves.insert(leaf.device, leaf).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    let mut welcomes = Vec::new();
+    let mut deliveries = Vec::new();
+    for welcome in &start.welcome_list {
+        let leaf = leaves.remove(&welcome.device).ok_or_else(invalid)?;
+        let known = app
+            .storage
+            .device_key(leaf.device)
+            .await?
+            .ok_or_else(invalid)?;
+        if known.ended
+            || known.account != leaf.account
+            || known.public_key.as_slice() != leaf.device_public
+        {
+            return Err(refused(
+                409,
+                "direct_devices_changed",
+                "That person's encryption changed. Try opening the chat again.",
+            ));
+        }
+        let id = new_id()?;
+        welcomes.push((
+            leaf.account,
+            NewWelcome {
+                id,
+                device: leaf.device,
+                body: welcome.body.0.clone(),
+            },
+        ));
+        deliveries.push((
+            leaf.account,
+            leaf.device,
+            ServerFrame::Welcome {
+                id,
+                chat,
+                body: welcome.body.clone(),
+            },
+        ));
+    }
+    match app
+        .storage
+        .create_direct(NewDirect {
+            account,
+            peer,
+            device,
+            start,
+            public_group: commit.state,
+            welcomes,
+            request_hash: hash,
+            now: app.storage.saved_now(),
+        })
+        .await?
+    {
+        DirectCreated::Saved => {
+            for (account, device, frame) in deliveries {
+                app.hub.deliver_to_device(account, device, &frame);
+            }
+            Ok(ChatReply {
+                chat,
+                created: true,
+            })
+        }
+        DirectCreated::Existing(chat) => Ok(ChatReply {
+            chat,
+            created: false,
+        }),
+        DirectCreated::IdConflict => Err(conflict()),
+        DirectCreated::DeviceChanged => Err(refused(
+            409,
+            "direct_devices_changed",
+            "Chat encryption changed. Try opening the chat again.",
+        )),
+    }
 }
 
 /// Publishes a fully initialized group or channel in one write.
@@ -3051,7 +3267,7 @@ pub async fn run_invite(
         ));
     }
     let now = Ulid::now();
-    if !app
+    match app
         .storage
         .invite(NewInvitation {
             chat,
@@ -3063,11 +3279,15 @@ pub async fn run_invite(
         })
         .await?
     {
-        return Err(refused(
-            409,
-            "already_member",
-            "That account is already in this chat",
-        ));
+        Invited::Replay => return Ok(EmptyReply {}),
+        Invited::AlreadyMember => {
+            return Err(refused(
+                409,
+                "already_member",
+                "That account is already in this chat",
+            ));
+        }
+        Invited::Saved => {}
     }
     app.hub.deliver(
         &[input.account],
@@ -5300,8 +5520,22 @@ pub async fn run_frame(
         });
         return Some(answer_of(reference, result));
     }
+    if let ClientFrame::CreateDirect { reference, direct } = frame {
+        let result = operation!("CreateDirect", "create_direct", async {
+            if *app.stopping.borrow() {
+                return Err(refused(503, "shutting_down", "The server is shutting down"));
+            }
+            let ChatReply { chat, created } = run_create_chat(app, &caller, *direct).await?;
+            Ok(ServerFrame::DirectCreated {
+                reference,
+                chat,
+                created,
+            })
+        });
+        return Some(answer_of(reference, result));
+    }
     let (chat, reference) = match &frame {
-        ClientFrame::CreateGroup { .. } => unreachable!(),
+        ClientFrame::CreateGroup { .. } | ClientFrame::CreateDirect { .. } => unreachable!(),
         ClientFrame::ScriptClaim {
             reference,
             chat,
@@ -7755,6 +7989,12 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
     captcha::start_sweep(Arc::clone(&app));
     if let Err(refusal) = file::sweep(&app, None).await {
         tracing::error!(msg = "Could not remove unused uploads", code = refusal.code);
+    }
+    if let Err(refusal) = file::sweep_assets(&app).await {
+        tracing::error!(
+            msg = "Could not remove unfinished photos or stickers",
+            code = refusal.code
+        );
     }
 
     let handle = axum_server::Handle::new();

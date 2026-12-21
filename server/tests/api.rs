@@ -6,7 +6,9 @@ use common::{OPERATOR_TOKEN, Server};
 use keryx_core::mls::{Device, sign_password_reset, sign_revocation};
 use keryx_core::protocol::Bytes;
 use keryx_core::ulid::Ulid;
-use person::{BABAK_WORDS, PASSWORD, SARA_WORDS, add_device, log_in, sign_up, ulid_of};
+use person::{
+    BABAK_WORDS, PASSWORD, SARA_WORDS, add_device, log_in, prepared_direct, sign_up, ulid_of,
+};
 use serde_json::{Value, json};
 
 fn open_server() -> Server {
@@ -1047,7 +1049,7 @@ fn key_packages_have_a_limit_and_a_claim_uses_one_up() {
 #[test]
 fn a_pair_has_one_chat_and_a_person_one_self_chat() {
     let server = open_server();
-    let sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let mut sara = sign_up(&server, "sara_x", SARA_WORDS);
     let babak = sign_up(&server, "babak_x", BABAK_WORDS);
     let mine = json!({"account": sara.id});
     let (_, reply) = server.call("POST", "/api/v1/chats", Some(&sara.token), Some(&mine));
@@ -1055,12 +1057,18 @@ fn a_pair_has_one_chat_and_a_person_one_self_chat() {
     assert_eq!(reply["data"]["created"], false);
 
     let with_babak = json!({"account": babak.id});
-    let (_, first) = server.call(
-        "POST",
-        "/api/v1/chats",
-        Some(&sara.token),
-        Some(&with_babak),
+    refused(
+        server.call(
+            "POST",
+            "/api/v1/chats",
+            Some(&sara.token),
+            Some(&with_babak),
+        ),
+        404,
+        "direct_missing",
     );
+    let creation = serde_json::to_value(prepared_direct(&server, &mut sara, &babak)).unwrap();
+    let (_, first) = server.call("POST", "/api/v1/chats", Some(&sara.token), Some(&creation));
     assert_eq!(first["data"]["created"], true);
     let with_sara = json!({"account": sara.id});
     let (_, second) = server.call(
@@ -1093,16 +1101,14 @@ fn a_pair_has_one_chat_and_a_person_one_self_chat() {
             "not_member",
         );
     }
-    refused(
-        server.call(
-            "GET",
-            &format!("/api/v1/chats/{chat}/group_info"),
-            Some(&sara.token),
-            None,
-        ),
-        404,
-        "no_group_info",
+    let (status, reply) = server.call(
+        "GET",
+        &format!("/api/v1/chats/{chat}/group_info"),
+        Some(&sara.token),
+        None,
     );
+    assert_eq!(status, 200);
+    assert_eq!(reply["data"]["epoch"], 1);
 }
 
 #[test]

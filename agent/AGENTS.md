@@ -697,6 +697,8 @@ and `seq` identify the suggestion in the owner's direct chat. On acceptance, the
 creates the chat, adds the agent and sets its role to moderator. The resulting chat ID is in the
 ordinary Ack's `chat` field, after the role is saved. `keryx.topic_create` saves its own topic ID
 and publishes the topic in one WebSocket request.
+An agent that accepts adds by invitation only receives a normal invitation. The owner sees its
+pending status on the proposal card. Declining ends the proposal and leaves the chat with the owner.
 
 ## `agent.toml`, approved by the author
 

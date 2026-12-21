@@ -399,6 +399,13 @@ pub struct OwnershipOfferChat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
+    /// Publishes a direct chat with its first commit and Welcomes.
+    CreateDirect {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        #[serde(flatten)]
+        direct: Box<CreateChatBody>,
+    },
     /// Publishes an initialized group or channel. Retries reuse the chat ID and body.
     CreateGroup {
         #[serde(rename = "ref")]
@@ -2256,6 +2263,12 @@ pub struct MarkItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    DirectCreated {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        chat: Ulid,
+        created: bool,
+    },
     /// The first frame on every connection: what this server does, under `server.toml`'s names. The
     /// ping settings are in seconds.
     Features {
@@ -2493,6 +2506,7 @@ impl ServerFrame {
     pub fn reference(&self) -> Option<Ulid> {
         match self {
             Self::Sent { reference, .. }
+            | Self::DirectCreated { reference, .. }
             | Self::Done { reference }
             | Self::Refused { reference, .. }
             | Self::Times { reference, .. }
@@ -3027,6 +3041,24 @@ pub struct CreateChatBody {
     /// Listed in the directory from the start, under this name and bio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub findable: Option<FindableItem>,
+    /// Absent to look up an existing direct chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<Box<DirectStart>>,
+}
+
+/// A saved candidate direct chat, including the first commit that adds the peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectStart {
+    pub chat: Ulid,
+    pub initial_group_info: Bytes,
+    pub initial_wrap_list: Vec<WrapItem>,
+    pub group_info: Bytes,
+    pub body: Bytes,
+    pub signature: Bytes,
+    pub client_sent_at: i64,
+    pub wrap_list: Vec<WrapItem>,
+    pub welcome_list: Vec<WelcomeItem>,
+    pub profile_key_list: Vec<ProfileKeyShare>,
 }
 
 /// One atomic group or channel creation. The client saves the exact body before sending.

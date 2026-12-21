@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use keryx_core::client::{Auth, Client, Command, Event, Input, Output, Platform, Secret};
 use keryx_core::mls::{AccountKey, Device, stamp_account_key};
-use keryx_core::protocol::{Bytes, CallEvent, ChatEvent, ChatType, Kind, MessageFrame};
+use keryx_core::protocol::{
+    Bytes, CallEvent, ChatEvent, ChatType, CreateChatBody, DirectStart, Header,
+    KeyPackageListReply, Kind, MessageFrame, ProfileKeyShare, WelcomeItem, WrapItem,
+};
 use keryx_core::seed::{AccountKeys, derive};
 use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
@@ -569,6 +572,88 @@ pub struct Person {
     pub self_chat: Ulid,
     pub token: String,
     pub device: Device,
+}
+
+/// A complete direct-chat request, prepared by the same MLS operations as the client.
+pub fn prepared_direct(server: &Server, sender: &mut Person, peer: &Person) -> CreateChatBody {
+    let (status, reply) = server.call(
+        "POST",
+        &format!("/api/v1/accounts/{}/key_packages/claim", peer.id),
+        Some(&sender.token),
+        None,
+    );
+    assert_eq!(status, 200, "{reply}");
+    let claimed: KeyPackageListReply = serde_json::from_value(reply["data"].clone()).unwrap();
+    let chat = Ulid::new().unwrap();
+    let now = Ulid::now();
+    let accounts = [sender.key.clone(), peer.key.clone()];
+    let created = sender.device.create_chat(chat, now, &accounts).unwrap();
+    let packages: Vec<_> = claimed
+        .key_package_list
+        .iter()
+        .map(|one| one.body.0.clone())
+        .collect();
+    let commit = sender
+        .device
+        .add_devices(chat, &packages, &accounts)
+        .unwrap();
+    let welcome = commit.welcome.unwrap();
+    let header = Header {
+        chat,
+        device: sender.device.record().device,
+        kind: Kind::Commit,
+        content_kind: None,
+        encrypted: false,
+        epoch: Some(1),
+        pointer_seq: None,
+        call_seq: None,
+        topic: None,
+        thread_seq: None,
+        client_sent_at: now,
+    };
+    let signature = sender.device.sign(&header, &commit.commit).unwrap();
+    sender.device.commit_accepted(chat, now).unwrap();
+    let wraps = |wraps: Vec<keryx_core::mls::AccountWrap>| {
+        wraps
+            .into_iter()
+            .map(|wrap| WrapItem {
+                account: wrap.account,
+                wrapped: Bytes(wrap.wrapped.to_vec()),
+            })
+            .collect()
+    };
+    CreateChatBody {
+        account: Some(peer.id),
+        chat_type: None,
+        topics: None,
+        findable: None,
+        initial: Some(Box::new(DirectStart {
+            chat,
+            initial_group_info: Bytes(created.group_info),
+            initial_wrap_list: wraps(created.wrap_list),
+            group_info: Bytes(commit.group_info),
+            body: Bytes(commit.commit),
+            signature: Bytes(signature.to_vec()),
+            client_sent_at: now,
+            wrap_list: wraps(commit.wrap_list),
+            welcome_list: claimed
+                .key_package_list
+                .into_iter()
+                .map(|package| WelcomeItem {
+                    device: package.device,
+                    body: Bytes(welcome.clone()),
+                })
+                .collect(),
+            profile_key_list: commit
+                .profile_key_list
+                .into_iter()
+                .map(|(account, sealed)| ProfileKeyShare {
+                    account,
+                    sealed: Bytes(sealed),
+                })
+                .collect(),
+        })),
+    }
 }
 
 pub fn ulid_of(value: &Value) -> Ulid {

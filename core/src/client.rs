@@ -44,14 +44,14 @@ use crate::protocol::{
     ChatFolders, ChatItem, ChatOptions, ChatProfileBody, ChatProfileItem, ChatProfilePlain,
     ChatReply, ChatRole, ChatType, ClaimBody, ClientFrame, CommitAction, ContentKind, CountReply,
     CreateAgentBody, CreateChatBody, CreateChatSuggestion, CreateFileBody, CreateGroupBody,
-    CreateTopicBody, CreatedAgentReply, DeviceProof, DeviceReply, DevicesReply, DraftBody,
-    DraftItem, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody, FindableItem,
-    FolderItem, FolderSuggestion, FoundChat, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem,
-    InvitationPlain, InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply,
-    KeyPackagesBody, Kind, KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem,
-    MemberItem, MemberListReply, MessageFrame, NamesBody, OwnershipInvite, OwnershipOfferChat,
-    PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink,
-    ProfilePhoto, ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody,
+    CreateTopicBody, CreatedAgentReply, DeviceProof, DeviceReply, DevicesReply, DirectStart,
+    DraftBody, DraftItem, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody,
+    FindableItem, FolderItem, FolderSuggestion, FoundChat, GENERAL_TOPIC, GroupInfoReply, Header,
+    InvitationItem, InvitationPlain, InvitationShown, InviteStatement, KeyPackageItem,
+    KeyPackageListReply, KeyPackagesBody, Kind, KvChange, KvItem, LineAction, LineBody, LoginBody,
+    LoginReply, MarkItem, MemberItem, MemberListReply, MessageFrame, NamesBody, OwnershipInvite,
+    OwnershipOfferChat, PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare,
+    ProfileLink, ProfilePhoto, ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody,
     RegisterDeviceBody, RequestItem, RequestListReply, RequestState, ScriptClaim,
     ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile,
     StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem, TopicItem, TopicName,
@@ -2838,6 +2838,15 @@ enum Asked {
     CreateChat {
         account: Ulid,
     },
+    DirectPackages {
+        peer: Ulid,
+        own: bool,
+        packages: Vec<KeyPackageItem>,
+    },
+    PublishDirect {
+        peer: Ulid,
+        candidate: Ulid,
+    },
     /// A chat or topic photo: its file made, then its one chunk put.
     ChatPhotoFile {
         chat: Ulid,
@@ -3173,6 +3182,10 @@ enum Which {
 /// What a frame's `ref` waits for.
 #[derive(Clone, Serialize, Deserialize)]
 enum Waiting {
+    CreatedDirect {
+        peer: Ulid,
+        candidate: Ulid,
+    },
     CreatedGroup {
         chat: Ulid,
         chat_type: ChatType,
@@ -3479,6 +3492,8 @@ fn durable_rest(asked: &Asked) -> bool {
     matches!(
         asked,
         Asked::CreateChat { .. }
+            | Asked::DirectPackages { .. }
+            | Asked::PublishDirect { .. }
             | Asked::PutProfile { .. }
             | Asked::AddPhoto { .. }
             | Asked::Names
@@ -3500,6 +3515,7 @@ fn durable_frame(frame: &ClientFrame) -> bool {
     matches!(
         frame,
         ClientFrame::CreateGroup { .. }
+            | ClientFrame::CreateDirect { .. }
             | ClientFrame::CreateTopic { .. }
             | ClientFrame::Seen { .. }
             | ClientFrame::Draft { .. }
@@ -3603,6 +3619,7 @@ pub enum OutboxStatus {
     Queued,
     Attempting,
     Retrying { at: i64, code: String },
+    WaitingForInvitation,
     NeedsPassword,
     AttachmentPaused { code: String },
     Discarded,
@@ -3739,6 +3756,8 @@ impl ManagementAttempt {
 enum ChatSuggestionStep {
     Create,
     AddMember,
+    Invite,
+    WaitForInvitation,
     SetModerator,
     Acknowledge,
 }
@@ -3792,7 +3811,10 @@ impl OutboxEntry {
             Some(progress)
                 if matches!(
                     progress.step,
-                    ChatSuggestionStep::AddMember | ChatSuggestionStep::SetModerator
+                    ChatSuggestionStep::AddMember
+                        | ChatSuggestionStep::Invite
+                        | ChatSuggestionStep::WaitForInvitation
+                        | ChatSuggestionStep::SetModerator
                 ) =>
             {
                 Some(progress.group)
@@ -6875,7 +6897,7 @@ impl Client {
             }
             Command::LoadOlder { chat } => self.load_older(chat),
             Command::StartChat { account } => {
-                if !self.starting.insert(account) {
+                if self.building_outbox.is_none() && !self.starting.insert(account) {
                     return;
                 }
                 if !self.accounts.contains_key(&account) {
@@ -6886,6 +6908,7 @@ impl Client {
                     chat_type: None,
                     topics: None,
                     findable: None,
+                    initial: None,
                 };
                 self.request(
                     "POST",
@@ -12524,6 +12547,7 @@ impl Client {
             entry.payload.status,
             OutboxStatus::Failed { .. }
                 | OutboxStatus::Retrying { .. }
+                | OutboxStatus::WaitingForInvitation
                 | OutboxStatus::OutcomeUnknown
                 | OutboxStatus::NeedsPassword
         ) {
@@ -12595,6 +12619,17 @@ impl Client {
         if status == 0 || status >= 500 {
             return self.wait_for_outbox_evidence(local);
         }
+        if status == 401
+            && matches!(
+                request.asked,
+                Asked::CreateChat { .. }
+                    | Asked::DirectPackages { .. }
+                    | Asked::PublishDirect { .. }
+            )
+        {
+            self.retry_management(local, "session_rejected".to_string(), None);
+            return self.session_gone();
+        }
         if status == 429 {
             let code = serde_json::from_str::<RefusedReply>(body)
                 .ok()
@@ -12603,11 +12638,15 @@ impl Client {
         }
         if (200..300).contains(&status) {
             let valid = match request.asked {
-                Asked::CreateChat { .. } => rest_reply_is::<ChatReply>(body),
+                Asked::CreateChat { .. } | Asked::PublishDirect { .. } => {
+                    rest_reply_is::<ChatReply>(body)
+                }
                 Asked::PutProfile { .. } => rest_reply_is::<VersionReply>(body),
                 Asked::AddPhoto { .. } => rest_reply_is::<PhotoReply>(body),
                 Asked::ChatPhotoFile { .. } => rest_reply_is::<FileReply>(body),
-                Asked::AddClaim { .. } => rest_reply_is::<KeyPackageListReply>(body),
+                Asked::AddClaim { .. } | Asked::DirectPackages { .. } => {
+                    rest_reply_is::<KeyPackageListReply>(body)
+                }
                 Asked::JoinInfo { .. } => rest_reply_is::<GroupInfoReply>(body),
                 Asked::OutboxAgentTarget { .. } => rest_reply_is::<AgentListReply>(body),
                 _ => rest_reply_is::<serde_json::Value>(body),
@@ -12631,9 +12670,6 @@ impl Client {
             let code = serde_json::from_str::<RefusedReply>(body)
                 .ok()
                 .map_or_else(|| format!("http_{status}"), |refused| refused.code);
-            if let Asked::CreateChat { account } = request.asked {
-                self.starting.remove(&account);
-            }
             match (status, code.as_str(), &request.asked) {
                 (401, "bad_password", Asked::Names) if password => {
                     self.set_outbox_status(local, OutboxStatus::NeedsPassword)
@@ -12643,6 +12679,15 @@ impl Client {
                     self.session_gone();
                 }
                 (_, "device_ended", _) => self.ended(),
+                (
+                    _,
+                    _,
+                    Asked::CreateChat { .. }
+                    | Asked::DirectPackages { .. }
+                    | Asked::PublishDirect { .. },
+                ) => {
+                    self.rest_refused(request, status, &code, "Could not open the direct chat");
+                }
                 (_, "no_key_packages", Asked::AddClaim { .. })
                     if self
                         .outbox(local)
@@ -12655,7 +12700,11 @@ impl Client {
                         .outbox(local)
                         .is_some_and(|entry| entry.payload.chat_suggestion.is_some()) =>
                 {
-                    self.set_outbox_status(local, OutboxStatus::Failed { code });
+                    self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::AddMember,
+                        ChatSuggestionStep::Invite,
+                    );
                 }
                 (_, "invite_needed", Asked::AddClaim { chat, account, .. }) => {
                     if let Some(OutboxIntent::User { command, .. }) =
@@ -12789,9 +12838,20 @@ impl Client {
         let current = self.frame_evidence(&frame);
         let decision = match &mut frame {
             ClientFrame::CreateGroup { .. }
+            | ClientFrame::CreateDirect { .. }
             | ClientFrame::CreateTopic { .. }
             | ClientFrame::Seen { .. }
             | ClientFrame::FolderId { .. } => Recovery::Retry,
+            ClientFrame::Invite { .. }
+                if self.outbox(local).is_some_and(|entry| {
+                    entry
+                        .payload
+                        .chat_suggestion
+                        .is_some_and(|progress| progress.step == ChatSuggestionStep::Invite)
+                }) =>
+            {
+                Recovery::Retry
+            }
             ClientFrame::Draft { draft, .. } => {
                 let wanted = serde_json::to_value(draft).ok();
                 check_evidence(base, current, wanted)
@@ -13113,6 +13173,8 @@ impl Client {
                 return self.apply_outbox_recovery(local, Recovery::Retry);
             }
             Asked::JoinInfo { .. }
+            | Asked::DirectPackages { .. }
+            | Asked::PublishDirect { .. }
             | Asked::OutboxAgentTarget { .. }
             | Asked::AddClaim { .. }
             | Asked::ChatPhotoFile { .. }
@@ -14242,6 +14304,194 @@ impl Client {
         }
     }
 
+    fn ask_direct_packages(&mut self, peer: Ulid, own: bool, packages: Vec<KeyPackageItem>) {
+        let Some(me) = self.account else { return };
+        let account = if own { me } else { peer };
+        self.request::<EmptyReply>(
+            "POST",
+            format!("/api/v1/accounts/{account}/key_packages/claim"),
+            None,
+            Asked::DirectPackages {
+                peer,
+                own,
+                packages,
+            },
+        );
+    }
+
+    fn publish_direct(&mut self, peer: Ulid, mut packages: Vec<KeyPackageItem>) {
+        let Some(me) = self.account else { return };
+        let account_list = self.account_keys(&[me, peer]);
+        if account_list.len() != 2 {
+            return self.direct_failed(
+                peer,
+                None,
+                "no_account_key",
+                "Chat encryption keys are unavailable",
+            );
+        }
+        let candidate = self
+            .building_outbox
+            .and_then(|local| self.outbox(local))
+            .map_or_else(reference, |entry| entry.record.id);
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        let own = device.record().device;
+        packages.retain(|package| package.device != own);
+        let packages_bytes = packages
+            .iter()
+            .map(|package| package.body.0.clone())
+            .collect::<Vec<_>>();
+        let prepared = (|| {
+            let initial = device.create_chat(candidate, self.now, &account_list)?;
+            let commit = device.add_devices(candidate, &packages_bytes, &account_list)?;
+            let welcome = commit.welcome.ok_or(MlsError::WrongMessage {
+                expected: "Welcome",
+            })?;
+            let header = Header {
+                chat: candidate,
+                device: own,
+                kind: Kind::Commit,
+                content_kind: None,
+                encrypted: false,
+                epoch: Some(commit.epoch),
+                pointer_seq: None,
+                call_seq: None,
+                topic: None,
+                thread_seq: None,
+                client_sent_at: self.now,
+            };
+            let signature = device.sign(&header, &commit.commit)?;
+            device.commit_accepted(candidate, self.now)?;
+            let wraps = |list: Vec<crate::mls::AccountWrap>| {
+                list.into_iter()
+                    .map(|wrap| WrapItem {
+                        account: wrap.account,
+                        wrapped: Bytes(wrap.wrapped.to_vec()),
+                    })
+                    .collect()
+            };
+            Ok::<_, MlsError>(DirectStart {
+                chat: candidate,
+                initial_group_info: Bytes(initial.group_info),
+                initial_wrap_list: wraps(initial.wrap_list),
+                group_info: Bytes(commit.group_info),
+                body: Bytes(commit.commit),
+                signature: Bytes(signature.to_vec()),
+                client_sent_at: self.now,
+                wrap_list: wraps(commit.wrap_list),
+                welcome_list: packages
+                    .into_iter()
+                    .map(|package| WelcomeItem {
+                        device: package.device,
+                        body: Bytes(welcome.clone()),
+                    })
+                    .collect(),
+                profile_key_list: commit
+                    .profile_key_list
+                    .into_iter()
+                    .map(|(account, sealed)| ProfileKeyShare {
+                        account,
+                        sealed: Bytes(sealed),
+                    })
+                    .collect(),
+            })
+        })();
+        let initial = match prepared {
+            Ok(initial) => initial,
+            Err(error) => {
+                return self.direct_failed(
+                    peer,
+                    Some(candidate),
+                    "start_failed",
+                    &error.to_string(),
+                );
+            }
+        };
+        let direct = CreateChatBody {
+            account: Some(peer),
+            chat_type: None,
+            topics: None,
+            findable: None,
+            initial: Some(Box::new(initial)),
+        };
+        self.dirty = true;
+        if self.socket == Socket::Up {
+            let reference = reference();
+            self.ask_done(
+                ClientFrame::CreateDirect {
+                    reference,
+                    direct: Box::new(direct),
+                },
+                reference,
+                Waiting::CreatedDirect { peer, candidate },
+            );
+        } else {
+            self.request(
+                "POST",
+                "/api/v1/chats".to_string(),
+                Some(&direct),
+                Asked::PublishDirect { peer, candidate },
+            );
+        }
+    }
+
+    fn open_direct(&mut self, peer: Ulid, chat: Ulid, candidate: Option<Ulid>) {
+        self.starting.remove(&peer);
+        if let Some(local) = self.building_outbox
+            && let Some(entry) = self
+                .storage
+                .as_mut()
+                .and_then(|storage| storage.outbox.get_mut(&local))
+        {
+            entry.payload.allocated.insert(entry.record.id, chat);
+        }
+        if let Some(other) = candidate.filter(|id| *id != chat)
+            && let Some(device) = self.device.as_mut()
+        {
+            let _ = device.forget_chat(other);
+            self.dirty = true;
+        }
+        let Some(me) = self.account else { return };
+        self.event(Event::Started {
+            chat,
+            account: peer,
+        });
+        let joined = self.joined(chat);
+        let state = self.chat(chat);
+        state.member_list = vec![me];
+        if peer != me {
+            state.member_list.push(peer);
+            state.chat_type = Some(ChatType::Direct);
+        } else {
+            state.chat_type = Some(ChatType::SelfChat);
+        }
+        if joined {
+            self.ready(chat);
+            if candidate == Some(chat) {
+                self.start_sync(None, self.since);
+            }
+        } else if !state.joining {
+            state.joining = true;
+            self.get(
+                format!("/api/v1/chats/{chat}/group_info"),
+                Asked::StartInfo { chat },
+            );
+        }
+    }
+
+    fn direct_failed(&mut self, peer: Ulid, candidate: Option<Ulid>, code: &str, message: &str) {
+        self.starting.remove(&peer);
+        if let Some(chat) = candidate
+            && let Some(device) = self.device.as_mut()
+        {
+            let _ = device.forget_chat(chat);
+            self.dirty = true;
+        }
+        self.error(code, message);
+    }
+
     /// Starts a chat's group: epoch 0's group info and wraps go up, then the claimed devices are
     /// added.
     fn create(&mut self, chat: Ulid, package_list: Vec<KeyPackageItem>) {
@@ -14710,6 +14960,19 @@ impl Client {
         self.dirty = true;
         self.in_flight.remove(&local);
         self.queue.drop_with_dependents(local);
+        if self.outbox(local).is_some_and(|entry| {
+            entry.payload.chat_suggestion.is_some_and(|progress| {
+                progress.step == ChatSuggestionStep::AddMember
+                    && account_list.contains(&progress.agent)
+            })
+        }) {
+            self.advance_chat_suggestion(
+                local,
+                ChatSuggestionStep::AddMember,
+                ChatSuggestionStep::Invite,
+            );
+            return;
+        }
         for account in &account_list {
             self.invite(chat, *account);
         }
@@ -14922,6 +15185,27 @@ impl Client {
     /// This account is out of the chat: its group, keys and state go, and the platform is told.
     fn drop_chat(&mut self, chat: Ulid) {
         self.cancel_downloads(|file| file.attachment.chat == chat);
+        let pending: Vec<_> = self
+            .storage
+            .iter()
+            .flat_map(|store| &store.outbox)
+            .filter_map(|(&local, entry)| {
+                (entry.payload.status == OutboxStatus::WaitingForInvitation
+                    && entry
+                        .payload
+                        .chat_suggestion
+                        .is_some_and(|progress| progress.group == chat))
+                .then_some(local)
+            })
+            .collect();
+        for local in pending {
+            self.set_outbox_status(
+                local,
+                OutboxStatus::Failed {
+                    code: "no_such_chat".to_string(),
+                },
+            );
+        }
         if let Some(device) = self.device.as_mut()
             && device.epoch(chat).is_ok()
         {
@@ -15041,7 +15325,12 @@ impl Client {
                 }
             }
             ChatAction::Added | ChatAction::LetIn | ChatAction::Joined => {
-                if let Some(target) = event.target {
+                let joined = if event.action == ChatAction::Joined {
+                    Some(event.actor)
+                } else {
+                    event.target
+                };
+                if let Some(target) = joined {
                     let state = self.chat(chat);
                     if !state.member_list.contains(&target) {
                         state.member_list.push(target);
@@ -15049,7 +15338,11 @@ impl Client {
                     if !self.accounts.contains_key(&target) {
                         self.ask_account(target);
                     }
+                    self.finish_suggestion_invitation(chat, target, true);
                 }
+            }
+            ChatAction::InvitationDeclined => {
+                self.finish_suggestion_invitation(chat, event.actor, false);
             }
             _ => {}
         }
@@ -15210,6 +15503,19 @@ impl Client {
             chat,
             profile: shown,
         });
+        // Sync may have brought the sealed topic profiles before this device could open the chat's
+        // profile key. Apply the saved profiles as soon as the key is available.
+        let topic_profiles: Vec<_> = self
+            .chat_cache
+            .iter()
+            .find(|item| item.chat == chat)
+            .into_iter()
+            .flat_map(|item| &item.topic_setting_list)
+            .filter_map(|item| Some((item.topic, item.profile.clone()?)))
+            .collect();
+        for (topic, profile) in topic_profiles {
+            self.topic_profile_in(chat, topic, profile);
+        }
     }
 
     /// Changes a group's or channel's name, bio and links, keeping its topics' names and photo.
@@ -15931,6 +16237,7 @@ impl Client {
                     Some((self.inbox_row_priority(message_list), None))
                 }
                 ServerFrame::Sent { reference, .. }
+                | ServerFrame::DirectCreated { reference, .. }
                 | ServerFrame::Done { reference, .. }
                 | ServerFrame::Refused { reference, .. }
                 | ServerFrame::FolderId { reference, .. }
@@ -16097,12 +16404,22 @@ impl Client {
                 self.set_outbox_status(local, OutboxStatus::Queued);
             }
             (ServerFrame::Refused { code, .. }, _) => {
+                if code == "already_member"
+                    && let ClientFrame::Invite { chat, account, .. } = sent.as_ref()
+                    && self.finish_suggestion_invitation(*chat, *account, true)
+                {
+                    self.building_outbox = None;
+                    return;
+                }
                 if code == "topics_changed"
                     && let ClientFrame::Topics { chat, .. } = sent.as_ref()
                 {
                     self.start_sync(Some(*chat), self.since);
                 }
-                if matches!(waiting, Waiting::KvSet | Waiting::CreatedGroup { .. }) {
+                if matches!(
+                    waiting,
+                    Waiting::KvSet | Waiting::CreatedGroup { .. } | Waiting::CreatedDirect { .. }
+                ) {
                     self.waiting.insert(id, waiting);
                     self.frame(frame.clone(), None);
                 }
@@ -16125,7 +16442,12 @@ impl Client {
                 self.waiting.insert(id, waiting);
                 self.frame(frame, None);
             }
-            (ServerFrame::Done { .. } | ServerFrame::FolderId { .. }, _) => {
+            (
+                ServerFrame::Done { .. }
+                | ServerFrame::DirectCreated { .. }
+                | ServerFrame::FolderId { .. },
+                _,
+            ) => {
                 self.waiting.insert(id, waiting);
                 self.frame(frame, None);
             }
@@ -16144,6 +16466,14 @@ impl Client {
                         ChatSuggestionStep::Create,
                         ChatSuggestionStep::AddMember,
                     );
+                }
+                (ChatSuggestionStep::Invite, ClientFrame::Invite { .. }) => {
+                    self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::Invite,
+                        ChatSuggestionStep::WaitForInvitation,
+                    );
+                    self.set_outbox_status(local, OutboxStatus::WaitingForInvitation);
                 }
                 (ChatSuggestionStep::SetModerator, ClientFrame::ChatRole { .. }) => {
                     self.advance_chat_suggestion(
@@ -16294,6 +16624,11 @@ impl Client {
                 {
                     // A saved success still identifies this live attempt after socket close.
                     self.keep_own(local, seq, server_saved_at);
+                }
+            }
+            ServerFrame::DirectCreated { reference, chat, .. } => {
+                if let Some(Waiting::CreatedDirect { peer, candidate }) = self.waiting.remove(&reference) {
+                    self.open_direct(peer, chat, Some(candidate));
                 }
             }
             ServerFrame::Done { reference } => {
@@ -16776,6 +17111,14 @@ impl Client {
 
     fn done(&mut self, waiting: Waiting) {
         match waiting {
+            Waiting::CreatedDirect { peer, candidate } => {
+                self.direct_failed(
+                    peer,
+                    Some(candidate),
+                    "bad_reply",
+                    "Could not open the direct chat",
+                );
+            }
             Waiting::CreatedGroup {
                 chat,
                 chat_type,
@@ -17093,6 +17436,9 @@ impl Client {
                     self.dirty = true;
                 }
                 self.error(code, message);
+            }
+            Waiting::CreatedDirect { peer, candidate } => {
+                self.direct_failed(peer, Some(candidate), code, message);
             }
         }
     }
@@ -17637,6 +17983,10 @@ impl Client {
                     self.add_members(group, vec![progress.agent], None);
                 }
             }
+            ChatSuggestionStep::Invite => self.invite(group, progress.agent),
+            ChatSuggestionStep::WaitForInvitation => {
+                self.set_outbox_status(local, OutboxStatus::WaitingForInvitation);
+            }
             ChatSuggestionStep::SetModerator => self.command(Command::SetRole {
                 chat: group,
                 account: progress.agent,
@@ -17675,11 +18025,44 @@ impl Client {
         }
         progress.step = to;
         entry.payload.signed = None;
+        entry.payload.management.clear();
         entry.payload.key_plan = None;
         entry.payload.status = OutboxStatus::Queued;
         storage.outbox_changes.insert(local, false);
         self.dirty = true;
         true
+    }
+
+    fn finish_suggestion_invitation(&mut self, chat: Ulid, account: Ulid, accepted: bool) -> bool {
+        let Some((local, step)) = self.storage.as_ref().and_then(|store| {
+            store.outbox.iter().find_map(|(&local, entry)| {
+                let progress = entry.payload.chat_suggestion?;
+                (progress.group == chat
+                    && progress.agent == account
+                    && matches!(
+                        progress.step,
+                        ChatSuggestionStep::Invite | ChatSuggestionStep::WaitForInvitation
+                    )
+                    && !matches!(
+                        entry.payload.status,
+                        OutboxStatus::Failed { .. } | OutboxStatus::Discarded
+                    ))
+                .then_some((local, progress.step))
+            })
+        }) else {
+            return false;
+        };
+        if accepted {
+            self.advance_chat_suggestion(local, step, ChatSuggestionStep::SetModerator)
+        } else {
+            self.set_outbox_status(
+                local,
+                OutboxStatus::Failed {
+                    code: "invitation_declined".to_string(),
+                },
+            );
+            true
+        }
     }
 
     fn send_ack(&mut self, chat: Ulid, ack: Ack) {
@@ -19691,34 +20074,50 @@ impl Client {
             }
             Asked::KeyPackageUpload => {}
             Asked::CreateChat { account } => {
-                self.starting.remove(&account);
                 let Some(ChatReply { chat, .. }) = self.data(body) else {
+                    self.starting.remove(&account);
                     return;
                 };
-                let Some(me) = self.account else {
-                    return;
+                self.open_direct(account, chat, None);
+            }
+            Asked::DirectPackages {
+                peer,
+                own,
+                mut packages,
+            } => {
+                let Some(KeyPackageListReply { key_package_list }) = self.data(body) else {
+                    return self.direct_failed(
+                        peer,
+                        None,
+                        "bad_reply",
+                        "Could not prepare chat encryption",
+                    );
                 };
-                self.event(Event::Started { chat, account });
-                let joined = self.joined(chat);
-                let state = self.chat(chat);
-                state.member_list = vec![me];
-                if account != me {
-                    state.member_list.push(account);
-                    state.chat_type = Some(ChatType::Direct);
+                if !own && key_package_list.is_empty() {
+                    return self.direct_failed(
+                        peer,
+                        None,
+                        "no_key_packages",
+                        "That person has no device ready to join the chat",
+                    );
+                }
+                packages.extend(key_package_list);
+                if own {
+                    self.publish_direct(peer, packages);
                 } else {
-                    state.chat_type = Some(ChatType::SelfChat);
+                    self.ask_direct_packages(peer, true, packages);
                 }
-                if joined {
-                    return self.ready(chat);
-                }
-                if state.joining {
-                    return;
-                }
-                state.joining = true;
-                self.get(
-                    format!("/api/v1/chats/{chat}/group_info"),
-                    Asked::StartInfo { chat },
-                );
+            }
+            Asked::PublishDirect { peer, candidate } => {
+                let Some(ChatReply { chat, .. }) = self.data(body) else {
+                    return self.direct_failed(
+                        peer,
+                        Some(candidate),
+                        "bad_reply",
+                        "Could not open the direct chat",
+                    );
+                };
+                self.open_direct(peer, chat, Some(candidate));
             }
             Asked::StartInfo { chat } | Asked::JoinInfo { chat } => {
                 let Some(GroupInfoReply { group_info, .. }) = self.data(body) else {
@@ -20271,9 +20670,22 @@ impl Client {
                 }
                 self.error(code, message);
             }
-            Asked::CreateChat { account } => {
-                self.starting.remove(&account);
-                self.error(code, message);
+            Asked::CreateChat { account }
+                if code == "direct_missing" && Some(account) != self.account =>
+            {
+                self.ask_direct_packages(account, false, Vec::new());
+            }
+            Asked::CreateChat { account } => self.direct_failed(account, None, code, message),
+            Asked::DirectPackages {
+                peer,
+                own: true,
+                packages,
+            } if code == "no_key_packages" => {
+                self.publish_direct(peer, packages);
+            }
+            Asked::DirectPackages { peer, .. } => self.direct_failed(peer, None, code, message),
+            Asked::PublishDirect { peer, candidate } => {
+                self.direct_failed(peer, Some(candidate), code, message)
             }
             Asked::UploadStatus { upload } | Asked::PutChunk { upload, .. }
                 if code == "no_such_file"

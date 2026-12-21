@@ -15,9 +15,9 @@ use keryx_core::mls::{AccountKey, Device, sign_revocation, stamp_account_key};
 use keryx_core::protocol::{
     AccountKeysBody, Bytes, CallBody, CallEvent, CallEventKind, CaptchaAnswer, ChatEvent, ChatItem,
     ChatOptions, ChatProfileItem, ChatProfilePlain, ChatType, ClientFrame, ContentKind,
-    CreateGroupBody, CreateTopicBody, DraftItem, Kind, KvItem, MarkItem, MessageFrame, SendFrame,
-    ServerFrame, SyncPosition, TopicItem, TopicOptionsBody, TopicProfileItem, TopicProfilePlain,
-    TopicsBody, WrapEntry,
+    CreateChatBody, CreateGroupBody, CreateTopicBody, DraftItem, Kind, KvItem, MarkItem,
+    MessageFrame, SendFrame, ServerFrame, SyncPosition, TopicItem, TopicOptionsBody,
+    TopicProfileItem, TopicProfilePlain, TopicsBody, WrapEntry,
 };
 use keryx_core::queue::{InboxPriority, InboxRecord, OutboxRecord};
 use keryx_core::seed::derive;
@@ -1552,6 +1552,7 @@ struct World {
     chats: Vec<HubChat>,
     group_attempts: Vec<CreateGroupBody>,
     topic_attempts: Vec<CreateTopicBody>,
+    atomic_direct_attempts: Option<Vec<CreateChatBody>>,
     welcomes: Vec<(Ulid, Ulid, Ulid, Vec<u8>)>,
     max_devices: Option<usize>,
     /// Every Welcome is stored as garbage.
@@ -1598,6 +1599,7 @@ fn parse(text: &str) -> Ulid {
 
 fn kind_of(frame: &ClientFrame) -> &'static str {
     match frame {
+        ClientFrame::CreateDirect { .. } => "create_direct",
         ClientFrame::CreateGroup { .. } => "create_group",
         ClientFrame::CreateTopic { .. } => "create_topic",
         ClientFrame::Send(send) if send.kind == Kind::Commit => "commit",
@@ -1648,7 +1650,8 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
 fn reference_of(frame: &ClientFrame) -> Ulid {
     match frame {
         ClientFrame::Send(send) => send.reference,
-        ClientFrame::CreateGroup { reference, .. }
+        ClientFrame::CreateDirect { reference, .. }
+        | ClientFrame::CreateGroup { reference, .. }
         | ClientFrame::CreateTopic { reference, .. }
         | ClientFrame::Seen { reference, .. }
         | ClientFrame::Received { reference, .. }
@@ -2093,6 +2096,7 @@ impl World {
             chats: Vec::new(),
             group_attempts: Vec::new(),
             topic_attempts: Vec::new(),
+            atomic_direct_attempts: None,
             welcomes: Vec::new(),
             max_devices: None,
             garble_welcomes: false,
@@ -3304,6 +3308,9 @@ impl World {
                 }
                 match self.direct_chat(me, other) {
                     Some(chat) => reply_ok(json!({"chat": chat, "created": false})),
+                    None if self.atomic_direct_attempts.is_some() => {
+                        reply_no(404, "direct_missing")
+                    }
                     None => {
                         let chat = self.new_chat(ChatType::Direct, vec![me, other]);
                         reply_ok(json!({"chat": chat, "created": true}))
@@ -3448,6 +3455,28 @@ impl World {
         let me = self.phones[p].account.unwrap();
         let device = self.phones[p].device.unwrap();
         match frame {
+            ClientFrame::CreateDirect { reference, direct }
+                if self.atomic_direct_attempts.is_some() =>
+            {
+                let peer = direct.account.unwrap();
+                let initial = direct.initial.as_ref().unwrap();
+                let candidate = initial.chat;
+                let existing = self.direct_chat(me, peer);
+                if existing.is_none() {
+                    let temporary = self.new_chat(ChatType::Direct, vec![me, peer]);
+                    let index = self.chat_index(temporary).unwrap();
+                    let group = &mut self.chats[index];
+                    group.id = candidate;
+                    group.epoch = Some(1);
+                    group.group_info = Some((1, initial.group_info.0.clone()));
+                }
+                self.atomic_direct_attempts.as_mut().unwrap().push(*direct);
+                Some(ServerFrame::DirectCreated {
+                    reference,
+                    chat: existing.unwrap_or(candidate),
+                    created: existing.is_none(),
+                })
+            }
             ClientFrame::CreateGroup { reference, group } => {
                 self.group_attempts.push(*group);
                 Some(ServerFrame::Done { reference })
@@ -3742,7 +3771,8 @@ impl World {
                 Some(ServerFrame::Done { reference })
             }
             // These operations are driven by the server's tests.
-            ClientFrame::ScriptClaim { .. }
+            ClientFrame::CreateDirect { .. }
+            | ClientFrame::ScriptClaim { .. }
             | ClientFrame::ScriptClaimStatus { .. }
             | ClientFrame::OwnershipOfferStatus { .. }
             | ClientFrame::OwnershipOfferAnswer { .. }
@@ -5359,6 +5389,100 @@ fn the_outbox_waits_for_intent_and_attempt_storage_and_recovers_a_lost_send() {
     );
     assert_eq!(world.sent_frames(omid, "send"), 0);
     assert_eq!(world.texts(mina, chat), [text]);
+}
+
+#[test]
+fn a_direct_create_replays_the_same_initial_state_after_a_lost_publication_reply() {
+    let mut world = World::new();
+    let owner = world.person("omid", OMID_WORDS);
+    let peer = world.person("mina", MINA_WORDS);
+    let account = world.account(peer);
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    world.atomic_direct_attempts = Some(Vec::new());
+    world.phones[owner]
+        .frame_faults
+        .push(("create_direct", Fault::Lose));
+    let job = id();
+    world.submit(owner, job, Command::StartChat { account }, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(owner, job),
+        Some(&OutboxStatus::Attempting)
+    );
+    let sent = world.atomic_direct_attempts.as_ref().unwrap()[0].clone();
+    let initial = sent.initial.as_ref().unwrap();
+    assert_eq!(initial.chat, job);
+    assert!(!initial.welcome_list.is_empty());
+    assert_eq!(initial.wrap_list.len(), 2);
+
+    let another = id();
+    world.submit(owner, another, Command::StartChat { account }, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(owner, another),
+        Some(&OutboxStatus::Queued)
+    );
+
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    assert_eq!(
+        world.atomic_direct_attempts.as_deref().unwrap(),
+        [sent.clone(), sent]
+    );
+    assert_eq!(
+        world.outbox_status(owner, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert!(world.phones[owner].events.iter().any(|event| matches!(
+        event,
+        Event::Outbox { id, status: OutboxStatus::Succeeded { seq: None }, allocated, .. }
+            if *id == job && allocated.get(&job) == Some(&job)
+    )));
+    assert!(world.phones[owner].events.iter().any(|event| matches!(
+        event,
+        Event::Outbox { id, status: OutboxStatus::Succeeded { seq: None }, allocated, .. }
+            if *id == another && allocated.get(&another) == Some(&job)
+    )));
+    assert!(world.ready(owner, job));
+}
+
+#[test]
+fn a_direct_create_resumes_its_saved_key_claim_after_signing_in_again() {
+    let mut world = World::new();
+    let owner = world.person("omid", OMID_WORDS);
+    let peer = world.person("mina", MINA_WORDS);
+    let account = world.account(peer);
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    world.atomic_direct_attempts = Some(Vec::new());
+    world.fail_rest(
+        owner,
+        &format!("POST /api/v1/accounts/{account}/key_packages/claim"),
+        RestFault::Answer(401, "bad_token"),
+    );
+    let job = id();
+    world.submit(owner, job, Command::StartChat { account }, Vec::new());
+    world.settle();
+    assert!(has_login(&world, owner));
+    assert!(world.atomic_direct_attempts.as_ref().unwrap().is_empty());
+
+    world.command(
+        owner,
+        Command::LogIn {
+            username: "omid".to_string(),
+            password: Secret("a long enough password".to_string()),
+            captcha: None,
+        },
+    );
+    world.settle();
+    world.advance(5_000);
+    assert_eq!(world.atomic_direct_attempts.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        world.outbox_status(owner, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert!(world.ready(owner, job));
 }
 
 #[test]

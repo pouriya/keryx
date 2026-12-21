@@ -867,6 +867,7 @@ class MainActivity : ComponentActivity() {
             "queued" -> getString(R.string.queue_queued)
             "attempting" -> getString(R.string.queue_sending)
             "retrying" -> getString(R.string.queue_retrying)
+            "waiting_for_invitation" -> getString(R.string.suggestion_chat_invitation_pending)
             "needs_password" -> getString(R.string.queue_enter_password)
             "outcome_unknown" -> getString(R.string.queue_outcome_unknown)
             else ->
@@ -1936,6 +1937,8 @@ class MainActivity : ComponentActivity() {
         "bad_words" -> getString(R.string.bad_checksum)
         "bad_password" -> getString(R.string.profile_password_wrong)
         "keys_set" -> getString(R.string.keys_set)
+        "no_key_packages", "words_not_set" -> getString(R.string.direct_peer_keys_missing)
+        "direct_devices_changed" -> getString(R.string.direct_keys_changed)
         else -> message
     }
 
@@ -2043,11 +2046,14 @@ class MainActivity : ComponentActivity() {
                 }
                 talk.outbox(event, me.value)
                 showQueuedSend(event)
-                if (event.status.state == "unsaved" || event.failureCode() != null) {
+                if (event.status.state == "unsaved" || event.failureCode()?.let { it != "invitation_declined" } == true) {
                     val code = event.failureCode() ?: "storage_io"
                     val message = statusLine(event)
                     talk.refused(code)
-                    if (place.value == Place.Chats && profileOf.value == null && !agentsOpen.value &&
+                    val command = (event.command?.get("type") as? JsonPrimitive)?.contentOrNull
+                    if (place.value == Place.Chats && command == "start_chat") {
+                        actionNotice.value = message
+                    } else if (place.value == Place.Chats && profileOf.value == null && !agentsOpen.value &&
                         (!creating || creatingType.value == null)
                     ) {
                         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
@@ -2294,6 +2300,9 @@ class MainActivity : ComponentActivity() {
                     startingLocal = null
                     outgoingCall = null
                     callDevices = CallDevices()
+                    if (event.code == "call_setup_failed") {
+                        actionNotice.value = getString(R.string.call_setup_failed)
+                    }
                 }
             }
             is Event.CallEvent -> callEvent(event.event)
@@ -3111,7 +3120,7 @@ class MainActivity : ComponentActivity() {
                         talk.answering(seq, accepting = true)
                         engine.send(command)
                     } else if (ownsAgent && seq !in talk.pendingChatSuggestions) {
-                        talk.pendingChatSuggestions[seq] = engine.submit(command)
+                        talk.pendingChatSuggestions[seq] = engine.submit(command) to OutboxStatus("queued")
                         talk.refusals.remove(seq)
                     }
                 }

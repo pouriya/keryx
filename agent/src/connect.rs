@@ -1713,9 +1713,9 @@ impl Driver {
     fn outbox_event(&mut self, id: Ulid, status: &OutboxStatus, allocated: &BTreeMap<Ulid, Ulid>) {
         let (state, seq, code) = match status {
             OutboxStatus::Queued => (OutgoingState::Queued, None, None),
-            OutboxStatus::Attempting | OutboxStatus::Retrying { .. } => {
-                (OutgoingState::Sent, None, None)
-            }
+            OutboxStatus::Attempting
+            | OutboxStatus::Retrying { .. }
+            | OutboxStatus::WaitingForInvitation => (OutgoingState::Sent, None, None),
             OutboxStatus::Succeeded { seq } => (OutgoingState::Done, *seq, None),
             OutboxStatus::Failed { code } | OutboxStatus::AttachmentPaused { code } => {
                 (OutgoingState::Refused, None, Some(code.as_str()))

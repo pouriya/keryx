@@ -418,13 +418,8 @@ fn sticker_path(directory: &Path, sticker: Ulid) -> PathBuf {
 
 /// Writes a sticker's bytes, and waits until they are on disk.
 pub async fn write_sticker(app: &App, sticker: Ulid, bytes: &[u8]) -> Result<(), Refused> {
-    let path = sticker_path(&app.settings.files.directory, sticker);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(failed)?;
-    }
-    let mut handle = tokio::fs::File::create(&path).await.map_err(failed)?;
-    handle.write_all(bytes).await.map_err(failed)?;
-    handle.sync_data().await.map_err(failed)
+    let root = &app.settings.files.directory;
+    write_asset(root, &sticker_path(root, sticker), bytes).await
 }
 
 pub async fn read_sticker(app: &App, sticker: Ulid) -> Result<Vec<u8>, Refused> {
@@ -456,13 +451,93 @@ pub async fn write_photo(
     photo: Ulid,
     bytes: &[u8],
 ) -> Result<(), Refused> {
-    let path = photo_path(&app.settings.files.directory, account, photo);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(failed)?;
+    let root = &app.settings.files.directory;
+    write_asset(root, &photo_path(root, account, photo), bytes).await
+}
+
+/// Flushes and renames a private upload before its metadata is published. Startup can remove any
+/// staged file, or a renamed file that never got its metadata.
+async fn write_asset(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), Refused> {
+    let parent = path.parent().expect("asset paths have a parent directory");
+    debug_assert!(path.starts_with(root));
+    tokio::fs::create_dir_all(parent).await.map_err(failed)?;
+    let staged = path.with_extension("staged");
+    let mut handle = tokio::fs::File::create_new(&staged).await.map_err(failed)?;
+    let written = async {
+        handle.write_all(bytes).await?;
+        handle.sync_all().await?;
+        drop(handle);
+        tokio::fs::rename(&staged, path).await?;
+        #[cfg(unix)]
+        for directory in parent.ancestors() {
+            tokio::fs::File::open(directory).await?.sync_all().await?;
+            if Some(directory) == root.parent() {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
     }
-    let mut handle = tokio::fs::File::create(&path).await.map_err(failed)?;
-    handle.write_all(bytes).await.map_err(failed)?;
-    handle.sync_data().await.map_err(failed)
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&staged).await;
+    }
+    written.map_err(failed)
+}
+
+/// Checks only server-owned names before accepting uploads on startup.
+pub async fn sweep_assets(app: &App) -> Result<(), Refused> {
+    let root = &app.settings.files.directory;
+    sweep_asset_dir(app, &root.join("stickers"), None).await?;
+    if let Some(mut accounts) = asset_dir(&root.join("accounts")).await? {
+        while let Some(entry) = accounts.next_entry().await.map_err(failed)? {
+            if entry.file_type().await.map_err(failed)?.is_dir()
+                && let Some(account) = entry.file_name().to_str().and_then(asset_id)
+            {
+                sweep_asset_dir(app, &entry.path(), Some(account)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn asset_dir(path: &Path) -> Result<Option<tokio::fs::ReadDir>, Refused> {
+    match tokio::fs::read_dir(path).await {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+fn asset_id(text: &str) -> Option<Ulid> {
+    Ulid::parse(text).ok().filter(|id| id.to_string() == text)
+}
+
+async fn sweep_asset_dir(app: &App, dir: &Path, account: Option<Ulid>) -> Result<(), Refused> {
+    let Some(mut entries) = asset_dir(dir).await? else {
+        return Ok(());
+    };
+    while let Some(entry) = entries.next_entry().await.map_err(failed)? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let staged = name.strip_suffix(".staged");
+        let Some(id) = asset_id(staged.unwrap_or(name)) else {
+            continue;
+        };
+        if !entry.file_type().await.map_err(failed)?.is_file() {
+            continue;
+        }
+        let keep = if staged.is_some() {
+            false
+        } else if let Some(account) = account {
+            app.storage.has_photo_file(account, id).await?
+        } else {
+            app.storage.sticker(id).await?.is_some()
+        };
+        if !keep {
+            tokio::fs::remove_file(entry.path()).await.map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn read_photo(app: &App, account: Ulid, photo: Ulid) -> Result<Vec<u8>, Refused> {

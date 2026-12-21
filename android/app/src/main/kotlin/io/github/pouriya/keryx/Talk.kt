@@ -137,7 +137,7 @@ internal class Talk {
 
     /** Why accepting a suggestion was refused, by its sequence id: core's code, until Accept or Decline is tapped again. */
     val refusals = mutableStateMapOf<Long, String>()
-    val pendingChatSuggestions = mutableStateMapOf<Long, String>()
+    val pendingChatSuggestions = mutableStateMapOf<Long, Pair<String, OutboxStatus>>()
 
     /** Messages removed for everyone, so a reply to one can say so. */
     val gone = mutableStateMapOf<Long, Boolean>()
@@ -432,12 +432,12 @@ internal class Talk {
             }
         if (command is Command.AcceptSuggestion && command.suggestion.createChat != null) {
             when (status.state) {
-                "queued", "attempting", "retrying" -> {
-                    pendingChatSuggestions[command.seq] = id
+                "queued", "attempting", "retrying", "waiting_for_invitation" -> {
+                    pendingChatSuggestions[command.seq] = id to status
                     refusals.remove(command.seq)
                 }
                 else -> {
-                    if (pendingChatSuggestions[command.seq] == id) pendingChatSuggestions.remove(command.seq)
+                    if (pendingChatSuggestions[command.seq]?.first == id) pendingChatSuggestions.remove(command.seq)
                     val code = event.failureCode() ?: "storage_io".takeIf { status.state == "unsaved" }
                     if (code != null) refusals[command.seq] = code
                 }

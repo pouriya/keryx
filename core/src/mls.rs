@@ -11,7 +11,7 @@
 
 use crate::call::{self, CallIndex, CallKey};
 use crate::graph::{Graph, GraphImage, GraphImageError, RENDERER_VERSION, Theme};
-use crate::protocol::{Bytes, CommitData, Header, InviteStatement};
+use crate::protocol::{Bytes, CommitData, DirectStart, Header, InviteStatement};
 use crate::seed::AccountKeys;
 use crate::ulid::Ulid;
 use crate::wrap::{self, WRAP_SIZE, WrapError};
@@ -846,7 +846,7 @@ fn public_state(chat: Ulid, provider: &OpenMlsRustCrypto) -> Result<Vec<u8>, Mls
 /// openmls checks every member's key lifetime when it builds one, and a member who has been quiet
 /// for 12 weeks would fail that.
 pub fn public_group_start(chat: Ulid, group_info: &[u8]) -> Result<Vec<u8>, MlsError> {
-    public_group_start_for(chat, group_info, None)
+    public_group_start_for(chat, group_info, None).map(|(state, _)| state)
 }
 
 /// Verifies that an initial group contains exactly the authenticated creating device.
@@ -858,13 +858,14 @@ pub fn verify_group_start(
     public_key: [u8; 32],
 ) -> Result<Vec<u8>, MlsError> {
     public_group_start_for(chat, group_info, Some((account, device, public_key)))
+        .map(|(state, _)| state)
 }
 
 fn public_group_start_for(
     chat: Ulid,
     group_info: &[u8],
     creator: Option<(Ulid, Ulid, [u8; 32])>,
-) -> Result<Vec<u8>, MlsError> {
+) -> Result<(Vec<u8>, GroupContext), MlsError> {
     let verifiable = match wire_in("group info", group_info)?.extract() {
         MlsMessageBodyIn::GroupInfo(verifiable) => verifiable,
         _ => {
@@ -905,7 +906,47 @@ fn public_group_start_for(
             return Err(MlsError::Credential);
         }
     }
-    public_state(chat, &provider)
+    Ok((
+        public_state(chat, &provider)?,
+        group.group_context().clone(),
+    ))
+}
+
+/// Checks that the saved group info is for the exact epoch produced by the first commit.
+pub fn verify_direct_start(start: &DirectStart, creator: Leaf) -> Result<CommitRead, MlsError> {
+    let chat = start.chat;
+    let initial = verify_group_start(
+        chat,
+        &start.initial_group_info.0,
+        creator.account,
+        creator.device,
+        creator.device_public,
+    )?;
+    let (commit, expected) = read_public_group_commit(chat, &initial, &start.body.0)?;
+    let (_, signed) = public_group_start_for(chat, &start.group_info.0, None)?;
+    if signed != expected {
+        return Err(MlsError::WrongMessage {
+            expected: "group info from the first commit",
+        });
+    }
+    let Some(welcome) = start.welcome_list.first() else {
+        return Err(MlsError::WrongMessage {
+            expected: "a Welcome for the new members",
+        });
+    };
+    if !matches!(
+        wire_in("Welcome", &welcome.body.0)?.extract(),
+        MlsMessageBodyIn::Welcome(_)
+    ) || start
+        .welcome_list
+        .iter()
+        .any(|item| item.body != welcome.body)
+    {
+        return Err(MlsError::WrongMessage {
+            expected: "one Welcome shared with the new members",
+        });
+    }
+    Ok(commit)
 }
 
 /// Reads a commit against the chat's public group, which checks its signature and shape, and
@@ -915,6 +956,14 @@ pub fn public_group_commit(
     state: &[u8],
     commit: &[u8],
 ) -> Result<CommitRead, MlsError> {
+    read_public_group_commit(chat, state, commit).map(|(read, _)| read)
+}
+
+fn read_public_group_commit(
+    chat: Ulid,
+    state: &[u8],
+    commit: &[u8],
+) -> Result<(CommitRead, GroupContext), MlsError> {
     let provider = OpenMlsRustCrypto::default();
     {
         let Ok(mut values) = provider.storage().values.write() else {
@@ -981,7 +1030,7 @@ pub fn public_group_commit(
         return Err(group_error("move a public group on", source));
     }
     read.state = public_state(chat, &provider)?;
-    Ok(read)
+    Ok((read, group.group_context().clone()))
 }
 
 /// The authenticated data of an external join, carrying the invitation that lets an account not

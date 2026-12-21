@@ -119,7 +119,7 @@ and photo are yours to set, through the routes below, signed by your own device.
 
     POST /key_packages                    body_list -> count
     POST /accounts/{id}/key_packages/claim   -> key_package_list{device, body}
-    POST /chats                           account -> chat, created
+    POST /chats                          {account, initial?} -> chat, created
     GET  /chats/{id}/group_info           -> epoch, group_info
     GET  /chats/{id}/devices              -> device_list{account, device, public_key, stamp,
                                              master_public, statement?}
@@ -202,6 +202,13 @@ seconds. After `ping_after` with nothing from you, the server sends a WebSocket 
 itself. To check the server yourself, send a WebSocket ping, or a `ping` frame, which gets `done`.
 
 Every frame is JSON with a `type`. A request's `ref` is a ULID you make, which comes back in its answer.
+
+`create_direct {ref, account, initial}` has the same body as `POST /chats` and returns
+`direct_created {ref, chat, created}`. The `initial` object contains `chat`, `initial_group_info`,
+`initial_wrap_list`, `group_info`, `body`, `signature`, `client_sent_at`, `wrap_list`, `welcome_list`
+and `profile_key_list`. Core saves the complete request before sending. The server verifies the first
+commit and publishes the pair in one transaction. A request without `initial` looks up an existing
+chat and returns `direct_missing` if the pair has none. Concurrent attempts return the chat that won.
 
 You send: `send`, `seen`, `received`, `welcome_received`, `typing`, `sync`, `message_range`, `group_info`, `wraps`, `profile_keys`,
 `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `presence`, `presence_of`, `kv`,
@@ -436,6 +443,8 @@ channels with `call_not_allowed`.
 A call is one `send` with content kind 8, in a direct chat only, and its delivery is the ring. A chat
 has one open call at a time: starting another is refused with `call_open`, and the refusal carries the
 open call's `call_seq`, so join that one instead. Calls elsewhere are refused with `call_not_allowed`.
+The relay must be ready before saving the ringing message. `call_setup_failed` leaves no call row
+and the caller can try again.
 
 The other account declines with a `call_event` frame of `kind` 2 and the call's `call_seq`, answered
 with `done`, and in a direct chat that ends the call as missed. A call nobody answers ends as missed

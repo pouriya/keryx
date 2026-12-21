@@ -75,6 +75,48 @@ show(keryx.request_script_capabilities("$CHAT"))
 }
 
 #[test]
+fn a_client_script_result_wakes_the_agent_as_an_ordinary_message() {
+    let mut world = World::start(
+        scripted(some(&[r#"
+show(keryx.send_script("$CHAT", "print(1)", title="Show a number", preview="Print one"))
+"#])),
+        "",
+        "",
+    );
+    let steps = world.steps("request a script result", 1);
+    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+    let request = steps[0].value(0)["seq"].as_u64().unwrap();
+    world
+        .owner
+        .pump_until(&format!("msg {} {request} ", world.chat));
+    let result = json!({
+        "request": request,
+        "status": "done",
+        "output": "1\n",
+    });
+    world.owner.send(&format!("script-result {result}"));
+    let saved = world.owner.expect("script-result ");
+    let seq = saved
+        .strip_prefix("script-result ")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(seq > request);
+
+    let requests = world.llm.wait_for(3);
+    let events = events_of(&requests[2]).unwrap();
+    let group = &events["group_list"][0];
+    let event_list = group["event_list"].as_array().unwrap();
+    assert_eq!(event_list.len(), 1);
+    assert_eq!(event_list[0]["event"], "message");
+    let message = &event_list[0]["message"];
+    assert_eq!(message["kind"], "script_result");
+    assert_eq!(message["chat"], world.chat);
+    assert_eq!(message["seq"], seq);
+    assert_eq!(message["script_result"], result);
+}
+
+#[test]
 fn graphs_can_be_sent_and_loaded_from_the_archive() {
     let mut world = World::start(
         scripted(some(&[
@@ -1267,6 +1309,115 @@ show(search.message_list("whale", chat="01JC0000000000000000000000"))
     assert!(texts(step.value(5)).is_empty());
     assert_eq!(step.code(6), "bad_argument");
     assert!(texts(step.value(7)).is_empty());
+}
+
+#[test]
+fn a_proposal_waits_for_an_invitation_across_restart_and_acks_after_the_role_is_saved() {
+    let (mut world, group) = invitation_proposal(true);
+    assert_eq!(world.owner.expect("accepted "), format!("accepted {group}"));
+    world.agent.wait_log(r#""kind":"ack""#, 1);
+    let event_id = world
+        .agent
+        .log()
+        .lines()
+        .find_map(|line| {
+            let entry: Value = serde_json::from_str(line).ok()?;
+            if entry["message"] == "event kept" && entry["kind"] == "ack" {
+                Ulid::parse(entry["event"].as_str()?).ok()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let store = Store::open(&world.agent.directory).unwrap();
+    let events = store.events_by_id(&[event_id]).unwrap();
+    assert_eq!(events[0].body["message"]["ack"]["chat"], group.to_string());
+    assert_eq!(proposal_members(&world, group), (1, 1, 0));
+}
+
+#[test]
+fn declining_a_proposals_invitation_ends_it_and_leaves_the_chat_with_the_owner() {
+    let (mut world, group) = invitation_proposal(false);
+    assert!(
+        world
+            .owner
+            .expect("accept_failed ")
+            .contains("invitation_declined")
+    );
+    assert_eq!(proposal_members(&world, group), (1, 0, 0));
+    let database =
+        rusqlite::Connection::open(world.server.directory.path().join("keryx.db")).unwrap();
+    let results: i64 = database
+        .query_row(
+            "SELECT count(*) FROM message WHERE conversation_id = ?1 AND content_kind = 14",
+            [Ulid::parse(&world.chat).unwrap().bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(results, 0);
+}
+
+fn invitation_proposal(accept: bool) -> (World, Ulid) {
+    let answer = if accept { "True" } else { "False" };
+    let mut world = World::start_with(
+        scripted(vec![
+            Some(r#"show(keryx.create("group", "invited_group"))"#.to_string()),
+            None,
+            Some(format!(
+                r#"
+invite = keryx.invitation_list()[0]["invitation_list"][0]
+show(keryx.answer_invite(invite["chat"], {answer}))
+"#
+            )),
+            None,
+        ]),
+        "",
+        "[[wake]]\nevent = [\"invitation\"]\naction = \"wake\"\n\
+         [[wake]]\nchat_type = [\"direct\"]\naction = \"wake\"\n",
+        "group.create",
+    );
+    let agent = Ulid::parse(&world.agent_id).unwrap();
+    let database =
+        rusqlite::Connection::open(world.server.directory.path().join("keryx.db")).unwrap();
+    database
+        .execute(
+            "INSERT INTO kv (account_id, key, value) VALUES (?1, 'privacy.add.group', ?2)",
+            rusqlite::params![agent.bytes(), b"\"nobody\""],
+        )
+        .unwrap();
+    let steps = world.steps("propose a private group", 1);
+    let seq = steps[0].value(0)["seq"].as_u64().unwrap();
+    world
+        .owner
+        .pump_until(&format!("msg {} {seq} ", world.chat));
+    world.agent.wait_log(r#""message":"a wake ended""#, 1);
+    world.agent.kill();
+    world
+        .owner
+        .send(&format!("accept_suggestion {seq} restart_while_invited"));
+    let restarted = world.owner.expect("restarted_waiting_for_invitation ");
+    let chat =
+        Ulid::parse(restarted.trim_start_matches("restarted_waiting_for_invitation ")).unwrap();
+    assert_eq!(proposal_members(&world, chat), (1, 0, 1));
+    world.agent.restart();
+    let requests = world.llm.wait_for(4);
+    let result = step_of(&tool_output(&requests[3]));
+    result.value(0);
+    (world, chat)
+}
+
+fn proposal_members(world: &World, chat: Ulid) -> (i64, i64, i64) {
+    let database =
+        rusqlite::Connection::open(world.server.directory.path().join("keryx.db")).unwrap();
+    database
+        .query_row(
+            "SELECT (SELECT count(*) FROM member WHERE conversation_id = ?1 AND is_owner = 1),
+                (SELECT count(*) FROM member_role WHERE conversation_id = ?1 AND account_id = ?2),
+                (SELECT count(*) FROM invitation WHERE conversation_id = ?1 AND account_id = ?2)",
+            rusqlite::params![chat.bytes(), Ulid::parse(&world.agent_id).unwrap().bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
 }
 
 #[test]

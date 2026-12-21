@@ -76,6 +76,8 @@
     <string name="bad_checksum">Those words do not check.</string>
     <string name="wrong_words">Those are not this account\'s words.</string>
     <string name="keys_set">This account already has its keys.</string>
+    <string name="direct_peer_keys_missing">This person has no device ready for encrypted chat. Try again after they set up or open Keryx.</string>
+    <string name="direct_keys_changed">The devices ready for this chat changed. Try opening the chat again.</string>
     <string name="search">Search</string>
     <string name="clear_search">Clear</string>
     <string name="waiting_network">Waiting for network</string>
@@ -171,6 +173,7 @@
     <string name="attachment_record_failed">Couldn’t record a voice note</string>
     <string name="attachment_mic_permission">Allow microphone access to record a voice note</string>
     <string name="call_title">Call</string>
+    <string name="call_setup_failed">Couldn’t start the call. Try again.</string>
     <string name="call_incoming">Incoming call</string>
     <string name="call_missed">Missed call</string>
     <string name="call_before_join">Before you join</string>
@@ -273,8 +276,11 @@
     <string name="suggestion_create_channel">Suggested channel</string>
     <string name="suggestion_chat_owner">You’ll own this chat. The agent will join as a moderator.</string>
     <string name="suggestion_chat_created">Chat created</string>
+    <string name="suggestion_chat_working">Setting up the chat</string>
+    <string name="suggestion_chat_waiting_for_agent">Chat created. Waiting for the agent to be ready to join.</string>
     <string name="suggestion_chat_failed">Couldn’t finish creating the chat.</string>
-    <string name="suggestion_chat_agent_invite">The chat was created. The agent requires an invitation to join.</string>
+    <string name="suggestion_chat_invitation_pending">Chat created. Waiting for the agent to accept the invitation.</string>
+    <string name="suggestion_chat_invitation_declined">The agent declined the invitation. You still own the chat.</string>
     <string name="suggestion_unknown">Suggestion</string>
     <string name="suggestion_copy">Copy</string>
     <string name="suggestion_move">Move</string>

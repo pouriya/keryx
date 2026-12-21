@@ -116,7 +116,10 @@
     <string name="kind_file">پرونده</string>
     <string name="kind_reacted">واکنش %1$s</string>
     <string name="kind_bundle">عکس‌ها</string>
+    <string name="direct_peer_keys_missing">این شخص هنوز دستگاهی آمادهٔ گفتگوی رمزگذاری‌شده ندارد. پس از راه‌اندازی یا باز کردن کریکس دوباره تلاش کنید.</string>
+    <string name="direct_keys_changed">دستگاه‌های آمادهٔ این گفتگو تغییر کردند. برای باز کردن گفتگو دوباره تلاش کنید.</string>
     <string name="call_title">تماس</string>
+    <string name="call_setup_failed">تماس برقرار نشد. دوباره تلاش کنید.</string>
     <string name="call_incoming">تماس ورودی</string>
     <string name="call_missed">تماس ازدست‌رفته</string>
     <string name="call_before_join">پیش از پیوستن</string>
@@ -219,8 +222,11 @@
     <string name="suggestion_create_channel">کانال پیشنهادی</string>
     <string name="suggestion_chat_owner">شما مالک این گفتگو می‌شوید. عامل به‌عنوان مدیر به آن می‌پیوندد.</string>
     <string name="suggestion_chat_created">گفتگو ساخته شد</string>
+    <string name="suggestion_chat_working">در حال راه‌اندازی گفتگو</string>
+    <string name="suggestion_chat_waiting_for_agent">گفتگو ساخته شد. در انتظار آماده شدن عامل برای پیوستن.</string>
     <string name="suggestion_chat_failed">ساخت گفتگو کامل نشد.</string>
-    <string name="suggestion_chat_agent_invite">گفتگو ساخته شد. عامل برای پیوستن به دعوت نیاز دارد.</string>
+    <string name="suggestion_chat_invitation_pending">گفتگو ساخته شد. در انتظار پذیرش دعوت از سوی عامل.</string>
+    <string name="suggestion_chat_invitation_declined">عامل دعوت را رد کرد. گفتگو همچنان متعلق به شماست.</string>
     <string name="suggestion_unknown">پیشنهاد</string>
     <string name="suggestion_copy">کپی</string>
     <string name="suggestion_move">انتقال</string>

@@ -297,6 +297,24 @@ pub enum GroupCreated {
     AgentOwner,
 }
 
+pub struct NewDirect {
+    pub account: Ulid,
+    pub peer: Ulid,
+    pub device: Ulid,
+    pub start: keryx_core::protocol::DirectStart,
+    pub public_group: Vec<u8>,
+    pub welcomes: Vec<(Ulid, NewWelcome)>,
+    pub request_hash: [u8; 32],
+    pub now: i64,
+}
+
+pub enum DirectCreated {
+    Saved,
+    Existing(Ulid),
+    IdConflict,
+    DeviceChanged,
+}
+
 /// What a group's or channel's commit does to its people, as the chat's task checked it.
 pub struct NewAction {
     pub kind: ActionKind,
@@ -393,6 +411,12 @@ pub struct NewInvitation {
     pub sealed: Vec<u8>,
     pub signature: Vec<u8>,
     pub now: i64,
+}
+
+pub enum Invited {
+    Saved,
+    Replay,
+    AlreadyMember,
 }
 
 /// What became of answering an invitation.
@@ -950,14 +974,15 @@ pub trait Storage: Send + Sync + 'static {
         account: Ulid,
     ) -> impl Future<Output = Result<Vec<KeyPackageItem>>> + Send;
 
-    /// The pair's chat, and whether it was made now. Both accounts equal is a self chat.
-    fn direct_chat(
+    fn find_direct(
         &self,
-        id: Ulid,
         low: Ulid,
         high: Ulid,
-        now: i64,
-    ) -> impl Future<Output = Result<(Ulid, bool)>> + Send;
+    ) -> impl Future<Output = Result<Option<Ulid>>> + Send;
+    fn create_direct(
+        &self,
+        direct: NewDirect,
+    ) -> impl Future<Output = Result<DirectCreated>> + Send;
     /// Checks a creation receipt even if the chat was deleted.
     fn group_receipt(
         &self,
@@ -1053,7 +1078,7 @@ pub trait Storage: Send + Sync + 'static {
         expire_before: i64,
     ) -> impl Future<Output = Result<Vec<RequestItem>>> + Send;
     /// An invitation, replacing an older one. `false` when the account is already a member.
-    fn invite(&self, invitation: NewInvitation) -> impl Future<Output = Result<bool>> + Send;
+    fn invite(&self, invitation: NewInvitation) -> impl Future<Output = Result<Invited>> + Send;
     /// Accepts or declines an account's invitation, in one step: accepting makes it a member.
     /// `accept` is the accepting device, whose "joined" line it is, and none declines.
     fn answer_invitation(
@@ -1351,6 +1376,8 @@ pub trait Storage: Send + Sync + 'static {
     fn add_photo(&self, photo: NewPhoto) -> impl Future<Output = Result<Vec<Ulid>>> + Send;
     /// A photo's account, once a profile named it.
     fn photo(&self, id: Ulid) -> impl Future<Output = Result<Option<Ulid>>> + Send;
+    /// Includes a saved upload that the account has yet to select for its profile.
+    fn has_photo_file(&self, account: Ulid, id: Ulid) -> impl Future<Output = Result<bool>> + Send;
     /// Removes the account's photos, giving them and the new version, or `None` without one.
     fn remove_photo(
         &self,

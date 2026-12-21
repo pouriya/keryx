@@ -30,17 +30,17 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 | File | Lines | Covered | Coverage |
 |------|------:|--------:|---------:|
 | `src/call.rs` | 173 | 98 | 56.65% |
-| `src/client.rs` | 14388 | 9762 | 67.85% |
+| `src/client.rs` | 14761 | 9980 | 67.61% |
 | `src/file.rs` | 88 | 85 | 96.59% |
 | `src/graph.rs` | 907 | 753 | 83.02% |
-| `src/mls.rs` | 1986 | 1652 | 83.18% |
-| `src/protocol.rs` | 403 | 381 | 94.54% |
+| `src/mls.rs` | 2028 | 1660 | 81.85% |
+| `src/protocol.rs` | 404 | 382 | 94.55% |
 | `src/queue.rs` | 136 | 132 | 97.06% |
 | `src/script.rs` | 416 | 398 | 95.67% |
 | `src/seed.rs` | 98 | 87 | 88.78% |
 | `src/ulid.rs` | 81 | 77 | 95.06% |
 | `src/wrap.rs` | 104 | 99 | 95.19% |
-| **Total** | **18780** | **13524** | **72.01%** |
+| **Total** | **19196** | **13751** | **71.63%** |
 <!-- coverage:end -->
 
 ## ⚠️ To do later, marked very important by the author

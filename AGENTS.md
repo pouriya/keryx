@@ -78,7 +78,7 @@ Delete this section when it stops being true.
   publishes its profile and options together. A stale topic-list save is refused. Upload allocation
   keeps a durable receipt and checks exact chunk retries. Agent proposals use Suggestion and Ack,
   with the owner's device responsible for creation and the moderator role. Direct chats, profile
-  photos, custom stickers and calls still need their creation decisions.
+  photos, custom stickers and calls have approved creation designs below.
 - **Durable message and attachment queues.** The design is recorded under
   [Durable queue redesign](#durable-queue-redesign), with Android's decisions in
   [android/AGENTS.md](android/AGENTS.md#durable-queue-redesign). The server is first, starting with
@@ -520,6 +520,8 @@ The author approved this first release design and chose to build server and core
   its owner through the encrypted Suggestion. The owner's core creates it on
   acceptance and adds the agent as a moderator with the existing moderator
   permissions. Once the role is saved, the existing Ack carries the new chat ID.
+  The author chose to use a normal invitation when the agent accepts adds by invitation only.
+  The proposal card shows that it is waiting. The owner keeps the chat if the agent declines.
 - **Ownership transfer requires acceptance, chosen by the author.** The owner selects the
   proposed successor, who receives a new ownership-offer message in their direct chat.
   Only people can receive an offer. One offer can be pending per pair, and a replacement
@@ -781,6 +783,9 @@ chosen by the author**, fixed in code: long enough for a slow upload of a large 
   bare Android screen picks a file with Android's picker, sends it, and another account opens it.
 
 ### Calls
+
+The author chose to prepare the relay before saving the ringing message. If the relay
+cannot start, the caller gets a retryable error and neither device sees a call row.
 
 **A call is one room where each person chooses what they send, chosen by the author.** The microphone,
 camera and in-call text are independent ways to participate, subject to the participant's permissions
@@ -2307,6 +2312,9 @@ storage adapters.
   signed message recovery share a transaction. Stage small files before waiting for a message
   dependency, then upload once it clears. A skipped send or discarded album leaves a sealed
   receipt to make retrying its local id safe. Profile photos keep their dedicated durable path.
+- **Profile photos and custom stickers stay on disk, chosen by the author.** Their private
+  staging files are flushed and renamed before SQLite publishes metadata. Startup removes
+  partial files and complete files with no matching metadata.
 - **Upload allocation uses a client-generated file ID, chosen by the author.**
   Core saves the ID before allocating and sends the same one if the answer is
   lost. A receipt remains until account removal and identifies an expired or
@@ -2495,15 +2503,19 @@ and the server hands out one per device and deletes it. A device that has run ou
 joins by itself later, as its account is already in the chat. If all have run out, the chat cannot
 start yet, and the person is told so.
 
-**The server makes every id it stores.** A device's stamp signs its id, so a new device asks for one
+**A direct chat appears when both accounts can join, chosen by the author.** Core uses the existing
+key-package claim, then saves a candidate chat ID and the exact encryption setup. WebSocket
+`create_direct` and `POST /api/v1/chats` publish both memberships, the initial MLS state, the first
+commit, wraps and Welcomes in one transaction. If both people start a chat, they open the one that
+committed first. Looking up an unstarted pair leaves both conversation lists alone.
+
+**The server issues device IDs.** A device's stamp signs its id, so a new device asks for one
 first: the server remembers it for that account for 5 minutes, and registering uses it up, so a
-client can never choose its own. A chat's id comes from `POST /api/v1/chats`, and the client then
-builds its MLS group with it. If two people start the same chat at once, both get the same id, and the
-first to upload epoch 0's group info wins, while the other waits for its Welcome.
+client can never choose its own. Core allocates the IDs for direct, group and channel creation
+so their encryption setup and durable retries use the same ID.
 
 **A self chat is made in the same step as the account's keys**, so a new device's notice always has
-somewhere to go. **A Welcome is deleted when it is handed to a device's connection.** If that
-connection dies, the device joins by external commit instead.
+somewhere to go. A Welcome stays until the device acknowledges it after saving the resulting MLS state.
 
 **A device that ends is pushed to everyone sharing a chat with it.** Their online devices get a
 `revoked` frame with the signed statement, and `GET /api/v1/chats/{id}/devices` also lists ended

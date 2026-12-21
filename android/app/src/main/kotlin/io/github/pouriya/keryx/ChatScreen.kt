@@ -3992,12 +3992,26 @@ private fun SuggestionBubble(
                 ack != null -> SuggestionState(Glyphs.cross, stringResource(R.string.suggestion_declined), quiet, tint)
                 seq != null && !own && mayAcceptChatSuggestion -> {
                     Text(stringResource(R.string.suggestion_chat_owner), Modifier.padding(top = 8.dp), color = quiet, fontSize = 13.sp)
-                    SuggestionButtons(selecting, seq in talk.pendingChatSuggestions, ink.line, onFill, onAccept, onDecline)
-                    talk.refusals[seq]?.let { code ->
+                    val pending = talk.pendingChatSuggestions[seq]?.second
+                    val refusal = talk.refusals[seq]
+                    if (refusal == "invitation_declined") {
+                        SuggestionState(Glyphs.cross, stringResource(R.string.suggestion_chat_invitation_declined), quiet, tint)
+                    } else if (pending == null) {
+                        SuggestionButtons(selecting, false, ink.line, onFill, onAccept, onDecline)
+                    } else {
+                        val status =
+                            when {
+                                pending.state == "waiting_for_invitation" -> R.string.suggestion_chat_invitation_pending
+                                pending.code == "no_key_packages" -> R.string.suggestion_chat_waiting_for_agent
+                                pending.state == "queued" -> R.string.queue_queued
+                                else -> R.string.suggestion_chat_working
+                            }
+                        SuggestionState(Glyphs.clock, stringResource(status), quiet, tint)
+                    }
+                    refusal?.takeUnless { it == "invitation_declined" }?.let { code ->
                         val label =
                             when (code) {
                                 "username_taken" -> R.string.agent_username_taken
-                                "invite_needed" -> R.string.suggestion_chat_agent_invite
                                 "storage_full" -> R.string.queue_storage_full
                                 "storage_io" -> R.string.queue_storage_io
                                 else -> R.string.suggestion_chat_failed

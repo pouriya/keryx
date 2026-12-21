@@ -822,7 +822,8 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 }
                 // Never reaches a chat's task, and an event has no answer to refuse with.
                 ClientFrame::Presence { .. } | ClientFrame::WelcomeReceived { .. } => None,
-                ClientFrame::CreateGroup { reference, .. }
+                ClientFrame::CreateDirect { reference, .. }
+                | ClientFrame::CreateGroup { reference, .. }
                 | ClientFrame::CreateTopic { reference, .. }
                 | ClientFrame::Sync { reference, .. }
                 | ClientFrame::MessageRange { reference, .. }
@@ -1651,6 +1652,41 @@ async fn run_send(
         end_call(app, chat, state, None, device).await?;
     }
 
+    let room = if frame.kind == Kind::Content && frame.content_kind == Some(ContentKind::Call) {
+        let shared = moq_net::origin::Info::new(moq_net::Origin::random())
+            .with_pool(app.call_pool.clone())
+            .produce();
+        let mut server = shared
+            .create_broadcast("server", moq_net::broadcast::Route::announced())
+            .map_err(|error| {
+                tracing::error!(msg = "Could not make a call's broadcast", error = %error);
+                refused(
+                    503,
+                    "call_setup_failed",
+                    "Could not start the call. Try again.",
+                )
+            })?;
+        let events = server
+            .create_track(moq::EVENTS.name, moq::EVENTS.info())
+            .map_err(|error| {
+                tracing::error!(msg = "Could not make a call's events track", error = %error);
+                refused(
+                    503,
+                    "call_setup_failed",
+                    "Could not start the call. Try again.",
+                )
+            })?;
+        Some(Room {
+            shared,
+            events,
+            _server: server,
+            sockets: HashMap::new(),
+            gone: HashMap::new(),
+            next_connection: 0,
+        })
+    } else {
+        None
+    };
     let now = app.storage.saved_now();
     let appended = app
         .storage
@@ -1744,55 +1780,30 @@ async fn run_send(
             return Err(refused(409, "chat_full", "This chat has no room for them"));
         }
     };
-    if frame.kind == Kind::Content && frame.content_kind == Some(ContentKind::Call) {
-        let ring = match app.settings.calls.test_ring {
-            Some(seconds) => Duration::from_secs(seconds),
-            None => RING,
-        };
-        let shared = moq_net::origin::Info::new(moq_net::Origin::random())
-            .with_pool(app.call_pool.clone())
-            .produce();
-        let room = match shared.create_broadcast("server", moq_net::broadcast::Route::announced()) {
-            Ok(mut server) => match server.create_track(moq::EVENTS.name, moq::EVENTS.info()) {
-                Ok(events) => Some(Room {
-                    shared,
-                    events,
-                    _server: server,
-                    sockets: HashMap::new(),
-                    gone: HashMap::new(),
-                    next_connection: 0,
-                }),
-                Err(error) => {
-                    tracing::error!(msg = "Could not make a call's events track", error = %error);
-                    None
-                }
-            },
-            Err(error) => {
-                tracing::error!(msg = "Could not make a call's broadcast", error = %error);
-                None
-            }
-        };
-        // Without a room nobody can join, so the call rings out as missed and a new one can start.
-        if let Some(room) = room {
-            state.call = Some(OpenCall {
-                seq,
-                caller: session.account,
-                caller_device: device,
-                next_n: 1,
-                ring_until: Instant::now() + ring,
-                answered: false,
-                recording: frame.record.then(|| {
-                    Arc::new(moq::Recorder::new(
-                        file::recording_path(app, chat, seq),
-                        app.settings.limits.call_recording,
-                    ))
-                }),
-                recording_started: false,
-                recording_status: None,
-                recording_keys: HashSet::new(),
-                room,
-            });
-        }
+    if let Some(room) = room {
+        let ring = app
+            .settings
+            .calls
+            .test_ring
+            .map_or(RING, Duration::from_secs);
+        state.call = Some(OpenCall {
+            seq,
+            caller: session.account,
+            caller_device: device,
+            next_n: 1,
+            ring_until: Instant::now() + ring,
+            answered: false,
+            recording: frame.record.then(|| {
+                Arc::new(moq::Recorder::new(
+                    file::recording_path(app, chat, seq),
+                    app.settings.limits.call_recording,
+                ))
+            }),
+            recording_started: false,
+            recording_status: None,
+            recording_keys: HashSet::new(),
+            room,
+        });
     }
     let full;
     let seen_by = if rules_topic == GENERAL_TOPIC {

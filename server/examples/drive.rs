@@ -4,7 +4,7 @@
 //! stdin: `signup` or `login` with a username, password and words, `find <username>`, `say <text>`,
 //! `many <n>`, `seen`, `call`, `question`, `graph <payload.json>`, `bio <text>`, `link <name> <url>`, `photo <file.jpg>`,
 //! `app <on|off>`, `kv <key> <json>`, `react <seq> <emoji>`, `delete <seq>`, `sticker [n]`,
-//! `suggest move|copy <folder> [text]`, `pump <ms>` and `quit`.
+//! `suggest move|copy <folder> [text]`, `script-result <json>`, `pump <ms>` and `quit`.
 //!
 //! Groups and channels, on the chat in use, which `group`, `channel` and `use` set:
 //! `group <username> [display name]`, `channel <username> [display name]`, `use <chat id>`,
@@ -33,11 +33,12 @@ use std::time::{Duration, Instant};
 
 use keryx_core::client::{
     ArchiveRows, Auth, Client, Command, Event, EventStoreRequest, EventStoreResult, Input,
-    OutboxStatus, Output, Platform, Pointer, Secret, Setting, StorageScope, Thumbnail,
+    OutboxStatus, Output, Platform, Pointer, ScriptResult, Secret, Setting, StorageScope,
+    Thumbnail,
 };
 use keryx_core::protocol::{
     ActionKind, Bytes, ChatOptions, ChatRole, ChatType, ClientFrame, FolderSuggestion,
-    GENERAL_TOPIC, MessageFrame, ProfileLink, Suggestion, TopicName,
+    GENERAL_TOPIC, MessageFrame, ProfileLink, ScriptClaimAction, Suggestion, TopicName,
 };
 use keryx_core::queue::{InboxRecord, OutboxRecord};
 use keryx_core::ulid::Ulid;
@@ -450,7 +451,13 @@ impl App {
         )
     }
 
-    fn accept_suggestion(&mut self, chat: Ulid, seq: u64, suggestion: Suggestion) {
+    fn accept_suggestion(
+        &mut self,
+        chat: Ulid,
+        seq: u64,
+        suggestion: Suggestion,
+        mut restart_while_invited: bool,
+    ) {
         let resume = self.resume_storage();
         self.run(resume);
         let id = Ulid::new().unwrap();
@@ -464,7 +471,23 @@ impl App {
             depends_on: Vec::new(),
             new_ids: Vec::new(),
         });
-        let done = self.wait(|event| matches!(event, Event::Outbox { id: action, status: OutboxStatus::Succeeded { .. } | OutboxStatus::Failed { .. } | OutboxStatus::OutcomeUnknown, .. } if *action == id));
+        let done = loop {
+            let event = self.wait(|event| matches!(event, Event::Outbox { id: action, status: OutboxStatus::Succeeded { .. } | OutboxStatus::Failed { .. } | OutboxStatus::OutcomeUnknown | OutboxStatus::WaitingForInvitation, .. } if *action == id));
+            if !matches!(
+                event,
+                Event::Outbox {
+                    status: OutboxStatus::WaitingForInvitation,
+                    ..
+                }
+            ) {
+                break event;
+            }
+            if std::mem::take(&mut restart_while_invited) {
+                let resume = self.resume_storage();
+                self.run(resume);
+                println!("restarted_waiting_for_invitation {id}");
+            }
+        };
         match done {
             Event::Outbox {
                 status: OutboxStatus::Succeeded { .. },
@@ -1068,6 +1091,43 @@ fn main() {
                 }
                 println!("sent {n}");
             }
+            "script-result" => {
+                let chat = app.chat.expect("no chat");
+                let result = serde_json::from_str::<ScriptResult>(rest).expect("a script result");
+                let request = result.request;
+                let action = if result.status == "declined" {
+                    ScriptClaimAction::Deny
+                } else {
+                    ScriptClaimAction::Run
+                };
+                app.command(Command::ScriptClaim {
+                    chat,
+                    seq: request,
+                    action,
+                });
+                let claimed = app.wait(|event| matches!(
+                    event,
+                    Event::ScriptClaimState { chat: got, seq, .. } if *got == chat && *seq == request
+                ));
+                let device = app.client.device().unwrap().record().device;
+                assert!(
+                    matches!(claimed, Event::ScriptClaimState { claim: Some(claim), .. }
+                    if claim.device == device && claim.action == action)
+                );
+                app.command(Command::SendScriptResult {
+                    chat,
+                    result: Box::new(result),
+                });
+                let Event::Sent { seq, .. } = app.wait(|event| {
+                    matches!(
+                        event,
+                        Event::Sent { chat: got, seq, .. } if *got == chat && *seq > request
+                    )
+                }) else {
+                    unreachable!();
+                };
+                println!("script-result {seq}");
+            }
             "seen" => {
                 let chat = app.chat.expect("no chat");
                 app.pump(500);
@@ -1197,7 +1257,7 @@ fn main() {
                         _ => None,
                     })
                     .expect("incoming suggestion");
-                app.accept_suggestion(chat, seq, suggestion);
+                app.accept_suggestion(chat, seq, suggestion, option == "restart_while_invited");
             }
             "bio" => {
                 app.bio = Some(rest.to_string());

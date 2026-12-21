@@ -2,7 +2,8 @@
 
 use keryx::storage::sqlite::Sqlite;
 use keryx::storage::{
-    BuiltInRole, NewAccount, NewDevice, NewSession, Registered, SetupLink, Storage, SyncFrom,
+    BuiltInRole, NewAccount, NewAccountKeys, NewDevice, NewSession, Registered, SetupLink, Storage,
+    SyncFrom,
 };
 use keryx_core::protocol::{CallEventKind, CallOutcome};
 use keryx_core::ulid::Ulid;
@@ -615,7 +616,18 @@ async fn registration_world() -> (TempDir, Sqlite, Connection) {
     account(&connection, 1, "sara_x");
     let account = Ulid::from_bytes(id(1));
     storage
-        .direct_chat(Ulid::from_bytes(id(30)), account, account, 1)
+        .set_account_keys(
+            account,
+            NewAccountKeys {
+                master_public: vec![1; 32],
+                account_public: vec![2; 32],
+                account_stamp: vec![3; 64],
+                invite_public: vec![4; 32],
+                invite_stamp: vec![5; 64],
+            },
+            Ulid::from_bytes(id(30)),
+            1,
+        )
         .await
         .unwrap();
     storage
