@@ -30,23 +30,14 @@ jobs:
       - name: Agent tests and coverage
         run: make -C agent coverage
 
-      - name: Extract coverage tables
+      - name: Write coverage to the job summary
         run: |
           for part in core server agent; do
-            sed -n '/^<!-- coverage:start -->$/,/^<!-- coverage:end -->$/p' \
-              "$part/tests/AGENTS.md" > "$part-coverage.md"
-            test -s "$part-coverage.md"
-          done
-
-      - name: Upload coverage tables
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-tables
-          path: |
-            core-coverage.md
-            server-coverage.md
-            agent-coverage.md
-          if-no-files-found: error
+            table=$(sed -n '/^<!-- coverage:start -->$/,/^<!-- coverage:end -->$/{ /^|/p; }' \
+              "$part/tests/AGENTS.md")
+            test -n "$table"
+            printf '## %s coverage\n\n%s\n\n' "${part^}" "$table"
+          done >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Android
         run: |
@@ -65,6 +56,14 @@ jobs:
 
       - name: Android checks and universal debug build
         run: make -C android check build
+
+      - name: Upload universal Android debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Voice tests
         run: make -C voice test

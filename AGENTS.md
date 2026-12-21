@@ -207,11 +207,13 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   uses one Ubuntu job with separate steps for core, server, agent, Android and voice, in that order.
   The author chose this sequence because coverage targets clear the shared coverage build and
   Android compiles core separately for each ABI.
-- **Core, server and agent run `make coverage` once each and publish their Markdown tables as a
-  `coverage-tables` artifact, chosen by the author.** Each coverage target runs that suite's tests. The
-  server suite exercises MoQ. Android runs `make check build`, producing one universal debug APK
-  with `arm64-v8a` and `x86_64`, chosen by the author. The separate builds are for quicker local
-  phone testing. Voice runs `make test` in its own workspace.
+- **Core, server and agent run `make coverage` once each and show their Markdown tables in
+  separate sections of the GitHub Actions job summary, chosen by the author** so the tables are readable
+  on the run page. Each coverage target runs that suite's tests. The server suite exercises MoQ.
+- **Android runs `make check build`, producing one universal debug APK with `arm64-v8a` and
+  `x86_64`, chosen by the author.** The workflow uploads the existing `app-debug.apk` directly as a
+  seven-day artifact, chosen by the author so it can be installed from the run without another build.
+  The separate builds are for quicker local phone testing. Voice runs `make test` in its own workspace.
 - **The CI Android SDK exposes the project's API 35 platform, SDK Build Tools 35.0.0 and NDK r30.**
   Android lint compares `targetSdk` with the highest stable platform in its SDK directory. Linking
   the approved toolchain into a job-local SDK directory keeps lint tied to the same API as local builds.
