@@ -36,6 +36,16 @@
     <string name="setup_need_password">باید یک رمز عبور بگذاری.</string>
     <string name="setup_need_code">باید کد را بگذاری.</string>
     <string name="setup_need_link">باید لینک راه‌اندازی را بگذاری.</string>
+    <string name="setup_session_missing">برای ادامه با این حساب دوباره وارد شوید.</string>
+    <string name="setup_session_rejected">این سرور ورود ذخیره‌شدهٔ شما را نمی‌شناسد. دوباره وارد شوید یا حساب را عوض کنید.</string>
+    <string name="setup_bad_login">نام کاربری یا رمز عبور اشتباه است. اطلاعات را بررسی کنید و دوباره امتحان کنید.</string>
+    <string name="setup_account_mismatch">این اطلاعات برای حساب دیگری است. اطلاعات همین حساب را وارد کنید یا حساب را عوض کنید.</string>
+    <string name="setup_unexpected_reply">کرییکس نتوانست پاسخ سرور را بخواند. نشانی سرور را بررسی کنید و دوباره امتحان کنید.</string>
+    <string name="setup_account_failed">کرییکس نتوانست این درخواست را کامل کند. دوباره امتحان کنید.</string>
+    <string name="setup_recovery_failed">کرییکس نتوانست آماده‌سازی این دستگاه را کامل کند. دوباره امتحان کنید.</string>
+    <string name="setup_captcha_failed">تصویر تأیید بارگذاری نشد. برای تلاش دوباره، دکمهٔ تازه‌سازی را بزنید.</string>
+    <string name="setup_captcha_wrong">کد تأیید اشتباه یا منقضی شده است. تصویر را تازه کنید و کد جدید را وارد کنید.</string>
+    <string name="setup_username_taken">این نام کاربری گرفته شده است. نام دیگری انتخاب کنید.</string>
     <string name="setup_unreachable">به این سرور نمی‌شود رسید.</string>
     <string name="setup_not_keryx">این سرور، سرور کریکس نیست.</string>
     <string name="setup_registration_closed">ثبت نام در این سرور مجاز نیست</string>
@@ -68,6 +78,7 @@
     <string name="search">جستجو</string>
     <string name="clear_search">پاک کردن</string>
     <string name="waiting_network">در انتظار شبکه</string>
+    <string name="server_unavailable">سرور در دسترس نیست</string>
     <string name="connecting">در حال اتصال…</string>
     <string name="updating">در حال به‌روزرسانی…</string>
     <string name="saved_messages">پیام‌های ذخیره‌شده</string>

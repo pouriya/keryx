@@ -37,6 +37,16 @@
     <string name="setup_need_password">You should set a password.</string>
     <string name="setup_need_code">You should set the code.</string>
     <string name="setup_need_link">You should set the setup link.</string>
+    <string name="setup_session_missing">Log in again to continue with this account.</string>
+    <string name="setup_session_rejected">This server doesn’t recognize your saved sign-in. Log in again or switch accounts.</string>
+    <string name="setup_bad_login">That username or password is wrong. Check your details and try again.</string>
+    <string name="setup_account_mismatch">These details are for a different account. Use the details for this account or switch accounts.</string>
+    <string name="setup_unexpected_reply">Keryx couldn’t read the server’s reply. Check the server address and try again.</string>
+    <string name="setup_account_failed">Keryx couldn’t finish this request. Try again.</string>
+    <string name="setup_recovery_failed">Keryx couldn’t finish preparing this device. Try again.</string>
+    <string name="setup_captcha_failed">Couldn’t load the verification image. Tap refresh to try again.</string>
+    <string name="setup_captcha_wrong">The verification code was wrong or expired. Refresh the image and enter the new code.</string>
+    <string name="setup_username_taken">That username is taken. Choose another username.</string>
     <string name="setup_unreachable">Can\'t reach that server.</string>
     <string name="setup_not_keryx">That server is not a keryx server.</string>
     <string name="setup_registration_closed">This server does not allow registration.</string>
@@ -69,6 +79,7 @@
     <string name="search">Search</string>
     <string name="clear_search">Clear</string>
     <string name="waiting_network">Waiting for network</string>
+    <string name="server_unavailable">Server unavailable</string>
     <string name="connecting">Connecting…</string>
     <string name="updating">Updating…</string>
     <string name="saved_messages">Saved messages</string>

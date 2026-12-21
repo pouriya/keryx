@@ -288,7 +288,7 @@ internal class Profiles(
     ) {
         engine.send(Command.Profile(account))
         // Someone sharing no chat is asked about once, as the root AGENTS.md says.
-        if (account != me && (refreshPresence || account !in presence)) engine.send(Command.PresenceOf(account))
+        if (account != me && (refreshPresence || account !in presence)) engine.requestPresence(account)
     }
 
     /** Sends an editor's change, which closes it once saved or shows the refusal. */

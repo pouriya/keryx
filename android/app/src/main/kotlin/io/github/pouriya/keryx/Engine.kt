@@ -203,7 +203,7 @@ class Engine internal constructor(
     private val callEnded: (String, Long, CallArchiveStatus) -> Unit,
     private val trying: () -> Unit,
     private val boundAccount: (SavedAccount) -> Unit,
-    private val delegateLogin: (String, String, Command.LogIn) -> Boolean,
+    private val delegateLogin: (String, String, Command.LogIn, Long?) -> Boolean,
     private val clearedAccount: (SavedAccount) -> Unit,
     scriptChanged: (ScriptKey, String?) -> Unit,
 ) {
@@ -230,6 +230,7 @@ class Engine internal constructor(
     private var archive: Archive? = null
     private var openCallDetail: Pair<String, Long>? = null
     private var socket: WebSocket? = null
+    private var online = false
     private var timer: ScheduledFuture<*>? = null
 
     /** Files are read and their thumbnails made here, off the engine's thread. */
@@ -271,8 +272,11 @@ class Engine internal constructor(
     private var eventStore: EventStore? = null
 
     @Volatile private var fileStore: FileStore? = null
-    private var login: Command.LogIn? = null
-    private var waitingForStore: Command.LogIn? = null
+
+    private data class LoginAttempt(val command: Command.LogIn, val tag: Long?)
+
+    private var login: LoginAttempt? = null
+    private var waitingForStore: LoginAttempt? = null
     private var storageLoaded = false
     private var cleanupRunning = false
     private var finishingSignIn: Event.SignedIn? = null
@@ -1340,38 +1344,45 @@ class Engine internal constructor(
                     call: Call,
                     response: Response,
                 ) {
-                    val body = response.use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
-                    val fine = body.contains("\"ok\":true")
-                    answer(if (fine) Reach.Answers else Reach.NotKeryx, if (fine) readName(body) else null)
+                    response.use {
+                        if (it.code == 429 || it.code >= 500) {
+                            answer(Reach.Unreachable, null)
+                            return
+                        }
+                        val body =
+                            try {
+                                if (it.isSuccessful) it.body?.string() else null
+                            } catch (_: IOException) {
+                                answer(Reach.Unreachable, null)
+                                return
+                            }
+                        val features =
+                            try {
+                                val reply = body?.let { org.json.JSONObject(it) }
+                                if (reply?.optBoolean("ok") == true) reply.optJSONObject("data") else null
+                            } catch (_: org.json.JSONException) {
+                                null
+                            }
+                        val valid = features != null && features.opt("registration") is Boolean && features.opt("captcha") is Boolean
+                        val name = features?.optString("name")?.trim()?.ifEmpty { null }
+                        answer(if (valid) Reach.Answers else Reach.NotKeryx, name.takeIf { valid })
+                    }
                 }
             },
         )
     }
-
-    /** The server's name from a features body. Missing or blank means the client shows the host. */
-    private fun readName(body: String): String? =
-        try {
-            org.json.JSONObject(body).optJSONObject("data")?.optString("name")?.trim()?.ifEmpty { null }
-        } catch (_: org.json.JSONException) {
-            null
-        }
 
     fun send(command: Command) = thread.execute { handle(command) }
 
     fun send(
         tag: Long,
         command: Command,
-    ) = thread.execute {
-        if (client < 0) {
-            show(Event.Answered(tag, code = "offline"))
-        } else if (storedAccount != null && durable(command)) {
-            val id = submissionId(command)
-            tags[id] = tag
-            enqueue(id, command)
-        } else {
-            feed(Input.Tagged(tag, command))
+    ) = thread.execute { handle(command, tag) }
+
+    internal fun requestPresence(account: String) =
+        thread.execute {
+            if (online) feed(Input.Run(Command.PresenceOf(account)))
         }
-    }
 
     /** The app came on screen or left it: core sends it now if connected, and on every connection. */
     fun inApp(on: Boolean) =
@@ -1427,6 +1438,7 @@ class Engine internal constructor(
     private fun release(scope: SavedAccount? = null) {
         socket?.close(1000, null)
         socket = null
+        online = false
         timer?.cancel(false)
         bound = null
         scripts.reset()
@@ -1489,7 +1501,7 @@ class Engine internal constructor(
     private fun open(account: String) {
         val base = server ?: return
         val request = login
-        if (request != null && delegateLogin(base, account, request)) {
+        if (request != null && delegateLogin(base, account, request.command, request.tag)) {
             login = null
             return
         }
@@ -1498,22 +1510,34 @@ class Engine internal constructor(
         feed(Input.Opened(null, null))
     }
 
-    private fun handle(command: Command) {
+    private fun handle(
+        command: Command,
+        tag: Long? = null,
+    ) {
         if (storedAccount?.cleanup == true) return
         when (command) {
             is Command.LogIn ->
                 if (storedAccount == null) {
                     release()
-                    login = command
+                    login = LoginAttempt(command, tag)
                 } else if (!storageLoaded) {
-                    waitingForStore = command
+                    waitingForStore = LoginAttempt(command, tag)
                     storageFault?.let { show(Event.StorageFailed(it)) }
                     return
                 }
             is Command.SignUp, is Command.Setup -> if (storedAccount == null) release()
             else -> Unit
         }
-        if (storedAccount != null && durable(command)) enqueue(submissionId(command), command) else feed(Input.Run(command))
+        when {
+            client < 0 && tag != null -> show(Event.Answered(tag, code = "offline"))
+            storedAccount != null && durable(command) -> {
+                val id = submissionId(command)
+                if (tag != null) tags[id] = tag
+                enqueue(id, command)
+            }
+            tag != null -> feed(Input.Tagged(tag, command))
+            else -> feed(Input.Run(command))
+        }
     }
 
     private fun durable(command: Command): Boolean =
@@ -1821,7 +1845,10 @@ class Engine internal constructor(
                                 storageFailed(failure.storageError())
                             }
                         }
-                    Event.NeedLogin ->
+                    Event.Online -> online = true
+                    Event.Offline -> online = false
+                    is Event.NeedLogin -> {
+                        online = false
                         if (storedAccount?.cleanup == false) {
                             try {
                                 bound?.let { vault.remove(base, it, "token") }
@@ -1829,7 +1856,11 @@ class Engine internal constructor(
                                 storageFailed(failure.storageError())
                             }
                         }
-                    Event.LoggedOut -> rememberDeviceEnd()
+                    }
+                    Event.LoggedOut -> {
+                        online = false
+                        rememberDeviceEnd()
+                    }
                     is Event.Outbox -> publish(event)
                     is Event.StorageFailed -> {
                         storageFault = event.error
@@ -1987,9 +2018,9 @@ class Engine internal constructor(
             scripts.load()
             loadAttachments(scope.address, scope.account)
             feed(Input.Run(Command.InApp(inApp)))
-            waitingForStore?.let { command ->
+            waitingForStore?.let { attempt ->
                 waitingForStore = null
-                handle(command)
+                handle(attempt.command, attempt.tag)
             }
             finishingSignIn?.let {
                 finishingSignIn = null
@@ -2174,6 +2205,7 @@ class Engine internal constructor(
         bearer: String?,
     ) {
         socket?.close(1000, null)
+        online = false
         val meant = generation
         trying()
         val url = base.replaceFirst("http", "ws") + "/api/v1/ws"
@@ -2204,6 +2236,7 @@ class Engine internal constructor(
                         thread.execute {
                             if (mine(webSocket)) {
                                 socket = null
+                                online = false
                                 feed(Input.Closed(code, reason))
                             }
                         }
@@ -2216,7 +2249,8 @@ class Engine internal constructor(
                     ) = thread.execute {
                         if (mine(webSocket)) {
                             socket = null
-                            feed(Input.Closed(1006, ""))
+                            online = false
+                            feed(Input.ConnectFailed(response?.code))
                         }
                     }
                 },

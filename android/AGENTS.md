@@ -331,6 +331,17 @@ from [root assets](../assets).
 - **The sketch for review is [tmp/design/calls.html](../tmp/design/calls.html), chosen by the
   author**, alongside the other local Android drawings.
 
+## Session and account errors
+
+The author chose a sign-in explanation above the account fields when a saved
+session is missing or rejected, with the current Log in and Switch account
+controls. An initial login has no session warning. Actual sign-in, signup,
+setup and recovery failures go to the matching form attempt. Server
+reachability belongs by the address during setup and in the connection
+header while viewing saved chats. Opening an offline profile leaves presence
+unknown. Optional presence updates run when connected and deliver no form
+error. Error text on these screens is localized in English and Persian.
+
 ## Client script chat design review
 
 The author chose to review the agent direct chat in

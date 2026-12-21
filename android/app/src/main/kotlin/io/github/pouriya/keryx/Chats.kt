@@ -122,7 +122,7 @@ import java.time.temporal.ChronoUnit
 import kotlin.math.roundToInt
 
 /** How the list's title stands. The words replace the name until the list is current. */
-internal enum class Link { Waiting, Connecting, Updating, Connected }
+internal enum class Link { Waiting, Connecting, ServerUnavailable, Updating, Connected }
 
 /** One conversation row. The name is worked out when it is drawn. */
 internal data class ChatRow(
@@ -1304,6 +1304,7 @@ internal fun statusText(link: Link): String {
             when (link) {
                 Link.Waiting -> R.string.waiting_network
                 Link.Connecting -> R.string.connecting
+                Link.ServerUnavailable -> R.string.server_unavailable
                 Link.Updating -> R.string.updating
                 Link.Connected -> R.string.connecting
             },

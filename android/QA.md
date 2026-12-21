@@ -428,6 +428,23 @@ Android build and lint passed. Chromium passed 76 prototype layout checks across
 languages and themes, along with the attachment and graph export flows. A full screenshot
 comparison for every Android state remains open.
 
+### Session and form errors
+
+- With a signed-in test account on a disposable server, close the app and
+  reopen it with the server unreachable. The saved chat list remains visible
+  with its connection state. Opening an available cached profile leaves
+  presence unknown and adds no login error.
+- Restore connectivity, then point the test address at a fresh disposable
+  instance. Reopen with the previous test session. Its rejection opens Log in
+  with the explanation above the fields and Switch account in the header.
+  An unsuccessful presence fetch adds no error to that form.
+- Keep one test account signed in. Switch away while its presence or profile
+  request is in flight. Its completion leaves the selected account's form,
+  error and progress untouched.
+- Submit incorrect credentials, an expired setup link and a wrong recovery
+  phrase separately. Each failure appears only on its own form and the
+  person can correct the information and retry. Repeat in Persian.
+
 ### Client scripts in agent direct chats
 
 Use a disposable person, their agent and a second device of the person's account

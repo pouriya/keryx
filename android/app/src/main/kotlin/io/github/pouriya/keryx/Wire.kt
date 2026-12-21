@@ -1340,6 +1340,10 @@ sealed interface Input {
     ) : Input
 
     @Serializable
+    @SerialName("connect_failed")
+    data class ConnectFailed(val status: Int? = null) : Input
+
+    @Serializable
     @SerialName("frame")
     data class Frame(
         val text: String,
@@ -1890,6 +1894,30 @@ internal fun StorageError.code(): String =
     }
 
 @Serializable
+enum class LoginReason {
+    @SerialName("initial")
+    Initial,
+
+    @SerialName("missing_session")
+    MissingSession,
+
+    @SerialName("rejected_session")
+    RejectedSession,
+}
+
+@Serializable
+enum class FailureScope {
+    @SerialName("account")
+    Account,
+
+    @SerialName("recovery")
+    Recovery,
+
+    @SerialName("presence")
+    Presence,
+}
+
+@Serializable
 sealed interface Event {
     @Serializable
     @SerialName("script_run_saved")
@@ -1950,7 +1978,7 @@ sealed interface Event {
 
     @Serializable
     @SerialName("need_login")
-    data object NeedLogin : Event
+    data class NeedLogin(val reason: LoginReason) : Event
 
     @Serializable
     @SerialName("features")
@@ -2497,5 +2525,7 @@ sealed interface Event {
     data class Error(
         val code: String,
         val message: String,
+        val scope: FailureScope? = null,
+        val tag: Long? = null,
     ) : Event
 }

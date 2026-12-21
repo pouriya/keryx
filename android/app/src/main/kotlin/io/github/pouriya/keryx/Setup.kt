@@ -154,6 +154,7 @@ fun Setup(
     addressError: String?,
     linkError: String?,
     formError: String?,
+    signInNotice: String?,
     showCaptcha: Boolean,
     captchaImage: String?,
     captchaAnswer: String,
@@ -227,6 +228,15 @@ fun Setup(
                 fontWeight = FontWeight.SemiBold,
                 textAlign = if (link) TextAlign.Center else TextAlign.Start,
             )
+            if (signInNotice != null) {
+                Text(
+                    signInNotice,
+                    Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                    color = ink.text,
+                    fontSize = 14.sp,
+                    fontFamily = fontFamily,
+                )
+            }
             if (link) {
                 Field(
                     stringResource(R.string.setup_link_field),

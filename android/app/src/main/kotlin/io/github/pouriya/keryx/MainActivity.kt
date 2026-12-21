@@ -112,6 +112,10 @@ class MainActivity : ComponentActivity() {
     private val focusNonce = mutableStateOf(0)
     private val linkError = mutableStateOf<Int?>(null)
     private val formError = mutableStateOf<String?>(null)
+    private val signInNotice = mutableStateOf<LoginReason?>(null)
+    private var nextAccountTag = 1L
+    private var accountTag: Long? = null
+    private var captchaTag: Long? = null
     private val registration = mutableStateOf<Boolean?>(null)
     private val captchaOn = mutableStateOf(false)
     private val captchaId = mutableStateOf<String?>(null)
@@ -186,7 +190,7 @@ class MainActivity : ComponentActivity() {
     private val workers = ConcurrentHashMap<Pair<String, String>, Engine>()
     private val savedAccounts = mutableStateListOf<SavedAccount>()
     private val cachedAccountEvents = HashMap<Engine, LinkedHashMap<String, Event>>()
-    private val pausedWorkers = HashSet<Engine>()
+    private val pausedWorkers = HashMap<Engine, LoginReason>()
     private val linkedWorkers = HashSet<Engine>()
     private val accountScreen = mutableStateOf(0)
     private val choosingAccount = mutableStateOf(false)
@@ -510,6 +514,12 @@ class MainActivity : ComponentActivity() {
                             addressError = addressError.value?.let { getString(it) },
                             linkError = linkError.value?.let { getString(it) },
                             formError = formError.value,
+                            signInNotice =
+                                when (signInNotice.value) {
+                                    LoginReason.RejectedSession -> getString(R.string.setup_session_rejected)
+                                    LoginReason.MissingSession -> getString(R.string.setup_session_missing)
+                                    LoginReason.Initial, null -> null
+                                },
                             showCaptcha = captchaOn.value,
                             captchaImage = captchaImage.value,
                             captchaAnswer = captchaAnswer.value,
@@ -543,17 +553,17 @@ class MainActivity : ComponentActivity() {
                         busy = busy.value,
                         onGenerate = { count ->
                             wordsError.value = null
-                            engine.send(Command.GenerateWords(count))
+                            sendAccount(Command.GenerateWords(count))
                         },
                         onSet = { phrase ->
                             wordsError.value = null
                             busy.value = true
-                            engine.send(Command.SetWords(phrase))
+                            sendAccount(Command.SetWords(phrase))
                         },
                         onRestore = { phrase ->
                             wordsError.value = null
                             busy.value = true
-                            engine.send(Command.Restore(phrase))
+                            sendAccount(Command.Restore(phrase))
                         },
                         onClearError = { wordsError.value = null },
                         onBindBack = { wordsBack = it },
@@ -1147,12 +1157,15 @@ class MainActivity : ComponentActivity() {
                         if (worker === engine && !account.cleanup) rememberSelection(account)
                     }
                 },
-                { base, id, command ->
+                { base, id, command, tag ->
                     val existing = workers[serverHostname(base) to id]
                     if (existing != null && existing !== worker) {
                         runOnUiThread {
-                            selectEngine(existing)
-                            existing.send(command)
+                            if (worker === engine && (tag == null || tag == accountTag)) {
+                                selectEngine(existing)
+                                accountTag = tag
+                                if (tag == null) existing.send(command) else existing.send(tag, command)
+                            }
                         }
                         true
                     } else {
@@ -1180,6 +1193,9 @@ class MainActivity : ComponentActivity() {
         if (::engine.isInitialized) {
             val prior = engine
             if (prior === next) return
+            accountTag = null
+            captchaTag = null
+            signInNotice.value = null
             if (prior !in workers.values) prior.close()
             session.value?.close()
             session.value = null
@@ -1258,8 +1274,9 @@ class MainActivity : ComponentActivity() {
                 Link.Connecting
             }
         cachedAccountEvents[worker]?.values?.toList()?.forEach(::apply)
-        if (worker in pausedWorkers) {
-            leaveForLogin()
+        val reason = pausedWorkers[worker]
+        if (reason != null) {
+            leaveForLogin(reason)
         } else {
             place.value = Place.Chats
             worker.send(Command.ChatList)
@@ -1292,7 +1309,7 @@ class MainActivity : ComponentActivity() {
     ) {
         when (event) {
             Event.Online -> linkedWorkers.add(worker)
-            Event.Offline, Event.LoggedOut, Event.NeedLogin -> linkedWorkers.remove(worker)
+            Event.Offline, Event.LoggedOut, is Event.NeedLogin -> linkedWorkers.remove(worker)
             else -> Unit
         }
         val cacheKey =
@@ -1301,8 +1318,8 @@ class MainActivity : ComponentActivity() {
                     pausedWorkers.remove(worker)
                     "signed_in"
                 }
-                Event.NeedLogin -> {
-                    pausedWorkers.add(worker)
+                is Event.NeedLogin -> {
+                    pausedWorkers[worker] = event.reason
                     null
                 }
                 is Event.Account -> "account/${event.account.id}"
@@ -1441,7 +1458,10 @@ class MainActivity : ComponentActivity() {
     }
 
     /** The list closes with nothing said. The address stays. The name and the password do not. */
-    private fun leaveForLogin() {
+    private fun leaveForLogin(reason: LoginReason = LoginReason.Initial) {
+        signInNotice.value = reason.takeUnless { it == LoginReason.Initial }
+        accountTag = null
+        captchaTag = null
         profileOf.value = null
         ownerProfileOf.value = null
         agentsOpen.value = false
@@ -1460,31 +1480,30 @@ class MainActivity : ComponentActivity() {
         place.value = Place.Setup
     }
 
-    /** While the title is Connecting, ask features again. An answer that is not keryx leaves the list. */
+    /** A public probe describes reachability. Only the authenticated worker asks for sign-in. */
     private fun probe() {
-        if (place.value != Place.Chats || linkState.value != Link.Connecting || !netUp) return
+        if (place.value != Place.Chats || !netUp || !linkState.value.reconnecting) return
         val gen = ++probeGen
-        engine.look(server.value) { reach, name ->
+        val worker = engine
+        worker.look(server.value) { reach, name ->
             runOnUiThread {
-                if (place.value != Place.Chats) {
-                    return@runOnUiThread
-                }
+                if (worker !== engine || gen != probeGen) return@runOnUiThread
+                if (place.value != Place.Chats || !linkState.value.reconnecting) return@runOnUiThread
                 if (reach == Reach.Answers) {
                     serverName.value = name
-                }
-                if (gen != probeGen || linkState.value != Link.Connecting) {
-                    return@runOnUiThread
-                }
-                if (reach == Reach.NotKeryx) {
-                    leaveForLogin()
+                    linkState.value = Link.Connecting
                 } else {
-                    window.decorView.postDelayed({
-                        if (gen == probeGen && linkState.value == Link.Connecting) probe()
-                    }, 2000)
+                    linkState.value = Link.ServerUnavailable
                 }
+                window.decorView.postDelayed({
+                    if (gen == probeGen && worker === engine) probe()
+                }, 2000)
             }
         }
     }
+
+    private val Link.reconnecting: Boolean
+        get() = this == Link.Connecting || this == Link.ServerUnavailable
 
     private fun previewOfBubble(bubble: Bubble): String {
         val text = bubble.text?.takeIf { it.isNotBlank() }
@@ -1557,6 +1576,8 @@ class MainActivity : ComponentActivity() {
         formError.value = null
         if (gapField.value == "address") gapField.value = ""
         if (normalized(value) != checkedAddress) {
+            signInNotice.value = null
+            accountTag = null
             checkGeneration += 1
             pendingAddress = null
             checking.value = false
@@ -1607,6 +1628,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearCaptcha() {
+        captchaTag = null
         captchaId.value = null
         captchaImage.value = null
         captchaAnswer.value = ""
@@ -1691,6 +1713,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun sendAccount(command: Command) {
+        val tag = nextAccountTag++
+        accountTag = tag
+        engine.send(tag, command)
+    }
+
+    private fun requestCaptcha() {
+        val tag = nextAccountTag++
+        captchaTag = tag
+        engine.send(tag, Command.Captcha)
+    }
+
     private fun captchaValue(): CaptchaAnswer? {
         val id = captchaId.value ?: return null
         val answer = captchaAnswer.value.trim()
@@ -1711,7 +1745,7 @@ class MainActivity : ComponentActivity() {
         }
         formError.value = null
         busy.value = true
-        engine.send(
+        sendAccount(
             if (signUp) {
                 Command.SignUp(name, password.value, captcha = picture)
             } else {
@@ -1780,7 +1814,7 @@ class MainActivity : ComponentActivity() {
         captchaAnswer.value = ""
         captchaId.value = null
         captchaImage.value = null
-        engine.send(Command.Captcha)
+        requestCaptcha()
     }
 
     // Kept with the setup-link form while its entry point is hidden.
@@ -1829,9 +1863,49 @@ class MainActivity : ComponentActivity() {
         captchaOn.value = event.captcha
         serverName.value = event.name?.trim()?.ifEmpty { null }
         if (event.captcha && captchaImage.value == null) {
-            engine.send(Command.Captcha)
+            requestCaptcha()
         }
         finishCheck(event.registration)
+    }
+
+    private fun accountFailure(
+        tag: Long?,
+        code: String,
+    ) {
+        if (tag == null) return
+        if (tag == captchaTag) {
+            captchaTag = null
+            if (place.value == Place.Setup && captchaOn.value) formError.value = getString(R.string.setup_captcha_failed)
+            return
+        }
+        if (tag != accountTag) return
+        accountTag = null
+        busy.value = false
+        val error =
+            getString(
+                when (code) {
+                    "offline" -> R.string.setup_unreachable
+                    "bad_login" -> R.string.setup_bad_login
+                    "captcha_wrong" -> R.string.setup_captcha_wrong
+                    "username_taken" -> R.string.setup_username_taken
+                    "registration_closed" -> R.string.setup_registration_closed
+                    "bad_link" -> R.string.link_unknown
+                    "link_used" -> R.string.link_used
+                    "link_expired" -> R.string.link_expired
+                    "wrong_words" -> R.string.wrong_words
+                    "bad_words" -> R.string.bad_checksum
+                    "bad_password" -> R.string.profile_password_wrong
+                    "keys_set" -> R.string.keys_set
+                    "wrong_account" -> R.string.setup_account_mismatch
+                    "bad_reply" -> R.string.setup_unexpected_reply
+                    else -> if (place.value == Place.Words) R.string.setup_recovery_failed else R.string.setup_account_failed
+                },
+            )
+        when (place.value) {
+            Place.Setup -> formError.value = error
+            Place.Words -> wordsError.value = error
+            else -> Unit
+        }
     }
 
     private fun accountMessage(
@@ -1915,7 +1989,7 @@ class MainActivity : ComponentActivity() {
         }
         formError.value = null
         busy.value = true
-        engine.send(Command.Setup(token, password.value, captcha = picture))
+        sendAccount(Command.Setup(token, password.value, captcha = picture))
     }
 
     /** Rotating keeps this activity, so this runs only when it really goes: nothing it started runs on. */
@@ -1928,6 +2002,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun apply(event: Event) {
+        if (event is Event.Error && event.scope != null) {
+            if (event.scope != FailureScope.Presence) accountFailure(event.tag, event.code)
+            return
+        }
         profiles.apply(event)
         agentAccounts.apply(event)
         folders.apply(event)
@@ -1947,7 +2025,7 @@ class MainActivity : ComponentActivity() {
                     val code = event.failureCode() ?: "storage_io"
                     val message = statusLine(event)
                     talk.refused(code)
-                    if (profileOf.value == null && !agentsOpen.value) {
+                    if (place.value == Place.Chats && profileOf.value == null && !agentsOpen.value) {
                         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
                     }
                 }
@@ -1967,20 +2045,24 @@ class MainActivity : ComponentActivity() {
             is Event.Words -> words.value = event.words
             is Event.Features -> onFeatures(event)
             is Event.Captcha -> {
+                captchaTag = null
                 captchaId.value = event.id
                 captchaImage.value = event.image
                 captchaAnswer.value = ""
             }
             is Event.Registered -> {
+                accountTag = null
                 busy.value = false
                 signingUp.value = false
                 formError.value = null
                 clearCaptcha()
                 if (captchaOn.value) {
-                    engine.send(Command.Captcha)
+                    requestCaptcha()
                 }
             }
             is Event.SignedIn -> {
+                accountTag = null
+                signInNotice.value = null
                 me.value = event.account
                 loadSettings(server.value, event.account)
                 if (event.device != null) words.value = null
@@ -2005,7 +2087,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            is Event.NeedLogin -> if (place.value == Place.Chats) leaveForLogin()
+            is Event.NeedLogin -> {
+                if (place.value == Place.Chats ||
+                    (place.value == Place.Words && event.reason != LoginReason.Initial)
+                ) {
+                    leaveForLogin(event.reason)
+                } else if (place.value == Place.Setup && event.reason != LoginReason.Initial) {
+                    signInNotice.value = event.reason
+                }
+            }
+            is Event.Answered -> if (event.code != null) accountFailure(event.tag, event.code)
             is Event.Online -> {
                 if (netUp) linkState.value = Link.Updating
                 probeGen++
@@ -2017,13 +2108,14 @@ class MainActivity : ComponentActivity() {
             is Event.Account -> people[event.account.id] = event.account
             is Event.Kv -> settingsChanged(event.setting_list)
             is Event.NeedWords -> {
+                accountTag = null
                 freshAccount = !event.restore
                 busy.value = false
                 afterCheck = After.None
                 wordsRestore.value = event.restore
                 wordsError.value = null
                 words.value = null
-                if (!event.restore) engine.send(Command.GenerateWords(12))
+                if (!event.restore) sendAccount(Command.GenerateWords(12))
                 place.value = Place.Words
             }
             is Event.Chats -> {
@@ -2219,6 +2311,7 @@ class MainActivity : ComponentActivity() {
             }
             is Event.Error -> {
                 happened[0] = "Error: ${event.code}"
+                if (place.value == Place.Setup || place.value == Place.Words) return
                 if (event.code == "not_joined" || event.code == "no_device") {
                     starting = null
                     startingLocal = null
@@ -2233,10 +2326,6 @@ class MainActivity : ComponentActivity() {
                 }
                 busy.value = false
                 if (place.value == Place.Chats && directoryRequest != null) searchAnswered(emptyList())
-                val storage = engine.storageError.value.takeIf { event.code == "save_failed" }
-                val shown = storage?.let { getString(storageLabel(it)) } ?: accountMessage(event.code, event.message)
-                if (place.value == Place.Words) wordsError.value = shown
-                if (place.value == Place.Setup) formError.value = shown
             }
             is Event.DeviceLimit -> {
                 busy.value = false
