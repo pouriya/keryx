@@ -378,9 +378,9 @@ fn foreign_keys_hold_and_a_chat_takes_its_rows_with_it() {
 }
 
 #[test]
-fn a_challenge_has_only_the_five_purposes() {
+fn a_challenge_has_only_the_four_purposes() {
     let connection = world();
-    for purpose in [0, 1, 2, 3, 4] {
+    for purpose in [0, 1, 2, 3] {
         connection
             .execute(
                 "INSERT INTO challenge (value, account_id, purpose, expires_at) VALUES (?1, ?2, ?3, 1)",
@@ -391,7 +391,7 @@ fn a_challenge_has_only_the_five_purposes() {
     assert!(
         connection
             .execute(
-                "INSERT INTO challenge (value, account_id, purpose, expires_at) VALUES (x'09', ?1, 5, 1)",
+                "INSERT INTO challenge (value, account_id, purpose, expires_at) VALUES (x'09', ?1, 4, 1)",
                 params![id(1)],
             )
             .is_err()

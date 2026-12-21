@@ -17,12 +17,12 @@ use keryx_core::mls::{AccountWrap, Commit, Device};
 use keryx_core::protocol::{
     Ack, Answer, Audience, Bytes, CallEvent, CallEventKind, CallOutcome, ChatAction, ChatEvent,
     ChatFolders, ChatOptions, ChatProfileBody, ChatProfilePlain, ChatRole, ChatType, ClientFrame,
-    ContentKind, CreateGroupBody, FindableItem, FolderItem, FolderSuggestion, GENERAL_TOPIC,
-    Header, InvitationItem, InvitationShown, Kind, KvChange, KvItem, LineAction, MessageFrame,
-    OwnershipInvite, OwnershipOfferState, PresenceItem, PresenceState, ProfileKeyShare,
-    ProfileLink, Question, RequestItem, RequestState, ScriptClaimAction, SendFrame, ServerFrame,
-    Suggestion, SyncPosition, TimesItem, TopicName, TopicOptionsBody, TopicWrite, WelcomeItem,
-    WrapItem,
+    ContentKind, CreateGroupBody, CreateTopicBody, FindableItem, FolderItem, FolderSuggestion,
+    GENERAL_TOPIC, Header, InvitationItem, InvitationShown, Kind, KvChange, KvItem, LineAction,
+    MessageFrame, OwnershipInvite, OwnershipOfferState, PresenceItem, PresenceState,
+    ProfileKeyShare, ProfileLink, Question, RequestItem, RequestState, ScriptClaimAction,
+    SendFrame, ServerFrame, Suggestion, SyncPosition, TimesItem, TopicName, TopicOptionsBody,
+    TopicProfilePlain, TopicWrite, WelcomeItem, WrapItem,
 };
 use keryx_core::ulid::Ulid;
 use person::{
@@ -2635,6 +2635,66 @@ fn reopen_offline(server: &Server, app: App) -> App {
 }
 
 #[test]
+fn a_failed_folder_save_preserves_the_previous_arrangement_and_the_issued_id() {
+    let server = open_server();
+    let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
+    let (original, all) = folders_shown(&mut sara, &server, |_| true);
+    let work = new_folder_id(&mut sara, &server);
+    let account = sara.id();
+    let db = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    let by_id = || {
+        db.query_row(
+            "SELECT id, is_default FROM folder WHERE account_id = ?1",
+            [account.bytes()],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .unwrap()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER fail_folder BEFORE INSERT ON folder WHEN NEW.place > 0
+         BEGIN SELECT RAISE(ABORT, 'test late folder failure'); END;",
+    )
+    .unwrap();
+    let arrange = Command::Folders {
+        folder_list: vec![
+            Folder {
+                id: all,
+                name: None,
+                chat_list: None,
+                pin_list: Vec::new(),
+            },
+            Folder {
+                id: work,
+                name: Some(Secret("Work".to_string())),
+                chat_list: Some(Vec::new()),
+                pin_list: Vec::new(),
+            },
+        ],
+        default: work,
+    };
+    sara.command(&server, arrange.clone());
+    sara.wait(
+        &server,
+        |event| matches!(event, Event::Error { code, .. } if code == "internal"),
+    );
+    assert_eq!(original.len(), 1);
+    assert_eq!(by_id(), (all.bytes().to_vec(), true));
+    let issued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM challenge WHERE value = ?1 AND account_id = ?2",
+            rusqlite::params![work.bytes(), account.bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(issued, 1);
+    db.execute_batch("DROP TRIGGER fail_folder;").unwrap();
+    sara.command(&server, arrange);
+    folders_shown(&mut sara, &server, |(list, default)| {
+        *default == work && list.len() == 2
+    });
+}
+
+#[test]
 fn folders_follow_the_account_with_sealed_names_and_an_offline_change_wins() {
     let server = open_server();
     let (mut sara, _babak, chat) = apps_on(&server);
@@ -3487,7 +3547,7 @@ fn create_file(pair: &Pair, token: &str, kind: u8, size: u64, chunks: u64) -> (u
         "POST",
         &format!("/api/v1/chats/{}/files", pair.chat),
         Some(token),
-        Some(&json!({"kind": kind, "size": size, "chunks": chunks})),
+        Some(&json!({"file": reference(), "kind": kind, "size": size, "chunks": chunks})),
     )
 }
 
@@ -3510,6 +3570,98 @@ fn with_files(mut frame: SendFrame, persist: &[Ulid], remove: &[Ulid]) -> SendFr
     frame.persist = persist.to_vec();
     frame.remove = remove.to_vec();
     frame
+}
+
+#[test]
+fn an_upload_allocation_recovers_the_same_id_and_keeps_a_receipt_after_expiry() {
+    let pair = pair();
+    let file = reference();
+    let db = rusqlite::Connection::open(pair.server.path("keryx.db")).unwrap();
+    let create = |token: &str, size| {
+        pair.server.call(
+            "POST",
+            &format!("/api/v1/chats/{}/files", pair.chat),
+            Some(token),
+            Some(&json!({"file": file, "kind": 3, "size": size, "chunks": 1})),
+        )
+    };
+    db.execute_batch(
+        "CREATE TRIGGER fail_upload_receipt BEFORE INSERT ON upload_creation
+         BEGIN SELECT RAISE(ABORT, 'test late allocation failure'); END;",
+    )
+    .unwrap();
+    let (_, failed) = create(&pair.sara.token, 116);
+    assert_eq!(failed["code"], "internal");
+    let count = |table: &str, field: &str| {
+        db.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE {field} = ?1"),
+            [file.bytes()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count("file", "id"), 0);
+    db.execute_batch("DROP TRIGGER fail_upload_receipt;")
+        .unwrap();
+    for _ in 0..2 {
+        let (status, reply) = create(&pair.sara.token, 116);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["data"]["file"], file.to_string());
+    }
+    assert_eq!(
+        create(&pair.babak.token, 116).1["code"],
+        "upload_id_conflict"
+    );
+    assert_eq!(
+        create(&pair.sara.token, 117).1["code"],
+        "upload_id_conflict"
+    );
+    db.execute("DELETE FROM file WHERE id = ?1", [file.bytes()])
+        .unwrap();
+    assert_eq!(create(&pair.sara.token, 116).1["code"], "no_such_file");
+    assert_eq!(count("file", "id"), 0);
+    assert_eq!(count("upload_creation", "file_id"), 1);
+}
+
+#[test]
+fn concurrent_chunk_retries_commit_one_body_and_refuse_changed_bytes() {
+    let pair = pair();
+    let file = create_file(&pair, &pair.sara.token, 3, 116, 1).1["data"]["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let left = vec![2; 116];
+    let right = vec![4; 116];
+    let barrier = std::sync::Barrier::new(2);
+    let send = |bytes: &[u8]| {
+        barrier.wait();
+        put_chunk(&pair, &pair.sara.token, &file, 0, bytes)
+    };
+    let ((a, a_body), (b, b_body)) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| send(&left));
+        let two = scope.spawn(|| send(&right));
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    let (winner, loser, conflict) = match (a, b) {
+        (200, 409) => (left, right, b_body),
+        (409, 200) => (right, left, a_body),
+        _ => panic!("unexpected upload results: {a} and {b}"),
+    };
+    assert_eq!(code_of(&conflict), "chunk_changed");
+    assert_eq!(put_chunk(&pair, &pair.sara.token, &file, 0, &winner).0, 200);
+    let (status, changed) = put_chunk(&pair, &pair.sara.token, &file, 0, &loser);
+    assert_eq!(status, 409);
+    assert_eq!(code_of(&changed), "chunk_changed");
+    assert_eq!(
+        raw(
+            &pair.server,
+            "GET",
+            &format!("/api/v1/files/{file}/chunks/0"),
+            &pair.sara.token,
+            None
+        ),
+        (200, winner)
+    );
 }
 
 #[test]
@@ -3638,8 +3790,7 @@ fn files_go_up_in_order_are_kept_by_a_sent_message_and_go_with_its_delete() {
     let beyond = format!("/api/v1/files/{file}/chunks/2");
     let (status, reply) = raw(&pair.server, "GET", &beyond, &babak, None);
     assert_eq!((status, code_of(&reply).as_str()), (404, "no_such_chunk"));
-    let (status, reply) = put_chunk(&pair, &sara, &file, 1, &chunk_bytes(1));
-    assert_eq!((status, code_of(&reply).as_str()), (409, "file_sent"));
+    assert_eq!(put_chunk(&pair, &sara, &file, 1, &chunk_bytes(1)).0, 200);
     let again = with_files(image(&pair), &[file_id], &[]);
     assert_refused(post(&mut pair.sara_socket, again), "file_sent");
 
@@ -4874,6 +5025,7 @@ fn a_folder_suggestion_is_accepted_by_core_saving_the_folder_before_its_ack() {
         accepted: true,
         created: Some(false),
         left: Some(0),
+        chat: None,
     };
     assert_eq!(pending, Some(unchanged.clone()));
     let first_ack = sent(&mut babak);
@@ -4912,6 +5064,7 @@ fn a_folder_suggestion_is_accepted_by_core_saving_the_folder_before_its_ack() {
             accepted: true,
             created: Some(true),
             left: Some(1),
+            chat: None,
         })
     );
 
@@ -4941,6 +5094,7 @@ fn a_folder_suggestion_is_accepted_by_core_saving_the_folder_before_its_ack() {
             accepted: false,
             created: None,
             left: None,
+            chat: None,
         })
     );
 }
@@ -7790,6 +7944,47 @@ fn invited(app: &mut App, server: &Server, chat: Ulid) -> InvitationShown {
 }
 
 #[test]
+fn a_failed_invitation_acceptance_preserves_the_invitation_and_does_not_create_membership() {
+    let server = open_server();
+    let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
+    let mut mina = App::sign_up(&server, "mina_x", MINA_WORDS);
+    invitation_only(&mut mina, &server);
+    let chat = make_group(&mut sara, &server, ChatType::Group, vec![mina.id()]);
+    mina.wait(&server, |event| {
+        matches!(event,
+        Event::Invitation { chat: id, invitation: Some(_) } if *id == chat)
+    });
+    let db = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_accept BEFORE INSERT ON chat_event WHEN NEW.action = 5
+         BEGIN SELECT RAISE(ABORT, 'test late invitation failure'); END;",
+    )
+    .unwrap();
+    let answer = Command::AnswerInvite { chat, accept: true };
+    mina.command(&server, answer.clone());
+    mina.wait(
+        &server,
+        |event| matches!(event, Event::Error { code, .. } if code == "internal"),
+    );
+    let account = mina.id();
+    let count = |table: &str| {
+        db.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE conversation_id = ?1 AND account_id = ?2"),
+            rusqlite::params![chat.bytes(), account.bytes()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count("member"), 0);
+    assert_eq!(count("invitation"), 1);
+    db.execute_batch("DROP TRIGGER fail_accept;").unwrap();
+    mina.command(&server, answer);
+    ready_in(&mut mina, &server, chat);
+    assert_eq!(count("member"), 1);
+    assert_eq!(count("invitation"), 0);
+}
+
+#[test]
 fn someone_added_by_invitation_only_is_invited_and_joins_by_itself() {
     let server = open_server();
     let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
@@ -8347,31 +8542,14 @@ fn topics_are_named_in_the_sealed_profile_and_a_message_carries_its_topic() {
     let chat = make_group(&mut sara, &server, ChatType::Group, vec![babak.id()]);
     ready_in(&mut babak, &server, chat);
 
-    sara.command(&server, Command::TopicId { chat });
-    let Event::TopicId { topic, .. } =
-        sara.wait(&server, |event| matches!(event, Event::TopicId { .. }))
-    else {
-        unreachable!();
+    let topic = topic_made(&mut sara, &server, chat, " Launch ");
+    let Event::TopicProfile { profile, .. } = babak.wait(&server, |event| {
+        matches!(event,
+        Event::TopicProfile { topic: id, .. } if *id == topic)
+    }) else {
+        unreachable!()
     };
-    sara.command(
-        &server,
-        Command::Topics {
-            chat,
-            on: true,
-            topic_list: vec![TopicName {
-                id: topic,
-                name: " Launch ".to_string(),
-                place: 0,
-            }],
-        },
-    );
-    let Event::ChatProfile { profile, .. } = babak.wait(
-        &server,
-        |event| matches!(event, Event::ChatProfile { profile, .. } if !profile.topic_list.is_empty()),
-    ) else {
-        unreachable!();
-    };
-    assert_eq!(profile.topic_list[0].name, "Launch");
+    assert_eq!(profile.name.as_deref(), Some("Launch"));
 
     sara.command(
         &server,
@@ -8414,14 +8592,230 @@ fn topics_are_named_in_the_sealed_profile_and_a_message_carries_its_topic() {
     read_text(&mut babak, &server, chat, "in general");
 }
 
+#[test]
+fn topic_creation_rolls_back_late_failures_and_exact_retries_preserve_order_and_settings() {
+    let server = open_server();
+    let mut sara = sign_up(&server, "sara_x", SARA_WORDS);
+    let mut socket = connect(&server, &sara.token);
+    let group = prepared_group(&mut sara, ChatType::Group, "apollo_group");
+    done(publish_group(&mut socket, &group));
+    let chat = group.chat;
+    let prepared = |name: &str| {
+        let topic = reference();
+        let plain = serde_json::to_vec(&TopicProfilePlain {
+            name: Some(name.to_string()),
+            rules: Some("Keep replies on topic".to_string()),
+            ..TopicProfilePlain::default()
+        })
+        .unwrap();
+        let (sealed, signature) = sara
+            .device
+            .seal_chat_profile(chat, Some(topic), &plain)
+            .unwrap();
+        CreateTopicBody {
+            chat,
+            topic,
+            profile: ChatProfileBody {
+                sealed: Bytes(sealed),
+                signature: Bytes(signature.to_vec()),
+                photo: None,
+            },
+            options: TopicOptionsBody {
+                hidden: true,
+                closed: true,
+                slow_mode: Some(30),
+                ..TopicOptionsBody::default()
+            },
+        }
+    };
+    let publish = |socket: &mut Socket, topic: &CreateTopicBody| {
+        let reference = reference();
+        socket.request(
+            &ClientFrame::CreateTopic {
+                reference,
+                topic: Box::new(topic.clone()),
+            },
+            reference,
+        )
+    };
+    let first = prepared("Planning");
+    let second = prepared("Launch");
+    let db = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_topic_history BEFORE INSERT ON chat_event WHEN NEW.action = 10
+         BEGIN SELECT RAISE(ABORT, 'test late topic failure'); END;",
+    )
+    .unwrap();
+    assert_refused(publish(&mut socket, &first), "internal");
+    let list = || {
+        let mut query = db.prepare(
+            "SELECT id, place, hidden, closed, slow_mode, version FROM topic
+             WHERE conversation_id = ?1 AND removed = 0 AND creation_hash IS NOT NULL ORDER BY place",
+        ).unwrap();
+        query
+            .query_map([chat.bytes()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert!(list().is_empty());
+    db.execute_batch("DROP TRIGGER fail_topic_history;")
+        .unwrap();
+    // Publishing order wins even when the client allocates the IDs in another order.
+    done(publish(&mut socket, &second));
+    done(publish(&mut socket, &first));
+    done(publish(&mut socket, &first));
+    assert_eq!(
+        list(),
+        [
+            (second.topic.bytes().to_vec(), 0, true, true, 30, 1),
+            (first.topic.bytes().to_vec(), 1, true, true, 30, 1),
+        ]
+    );
+    let mut changed = first.clone();
+    changed.options.closed = false;
+    assert_refused(publish(&mut socket, &changed), "topic_id_conflict");
+    let group_profile: (Vec<u8>, i64) = db
+        .query_row(
+            "SELECT sealed, version FROM conversation_profile WHERE conversation_id = ?1",
+            [chat.bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(group_profile, (group.profile.sealed.0, 1));
+    let stale = reference();
+    assert_refused(
+        socket.request(
+            &ClientFrame::Topics {
+                reference: stale,
+                chat,
+                topics: keryx_core::protocol::TopicsBody {
+                    on: true,
+                    topic_list: vec![second.topic],
+                },
+                expected_topics: vec![second.topic],
+            },
+            stale,
+        ),
+        "topics_changed",
+    );
+    assert_eq!(list().len(), 2);
+    let reference = reference();
+    done(socket.request(
+        &ClientFrame::Topics {
+            reference,
+            chat,
+            topics: keryx_core::protocol::TopicsBody {
+                on: true,
+                topic_list: vec![second.topic],
+            },
+            expected_topics: vec![second.topic, first.topic],
+        },
+        reference,
+    ));
+    done(publish(&mut socket, &first));
+    assert_eq!(
+        list(),
+        [(second.topic.bytes().to_vec(), 0, true, true, 30, 1)]
+    );
+}
+
+#[test]
+fn atomic_topic_creation_shows_the_encrypted_name_without_replacing_the_chat_profile() {
+    let server = open_server();
+    let mut sara = App::sign_up(&server, "sara_x", SARA_WORDS);
+    let mut babak = App::sign_up(&server, "babak_x", BABAK_WORDS);
+    let chat = make_group(&mut sara, &server, ChatType::Group, vec![babak.id()]);
+    ready_in(&mut babak, &server, chat);
+    let topic = reference();
+    sara.command(
+        &server,
+        Command::CreateTopic {
+            chat,
+            topic,
+            name: "  Archive  ".to_string(),
+            bio: Some("Source documents".to_string()),
+            rules: Some("Use one thread per document".to_string()),
+            link_list: Vec::new(),
+            options: TopicOptionsBody {
+                slow_mode: Some(10),
+                ..TopicOptionsBody::default()
+            },
+        },
+    );
+    let Event::TopicProfile { profile, .. } = babak.wait(&server, |event| {
+        matches!(event,
+        Event::TopicProfile { chat: id, topic: t, .. } if *id == chat && *t == topic)
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(profile.name.as_deref(), Some("Archive"));
+    assert_eq!(
+        profile.rules.as_deref(),
+        Some("Use one thread per document")
+    );
+    assert_eq!(profile.bio.as_deref(), Some("Source documents"));
+    babak.wait(&server, |event| {
+        matches!(event, Event::Topics { chat: id, topic_list, .. }
+        if *id == chat && topic_list.iter().any(|item| item.id == topic && item.name == "Archive"))
+    });
+    sara.command(
+        &server,
+        Command::ChatProfile {
+            chat,
+            name: "Updated Apollo".to_string(),
+            bio: None,
+            link_list: Vec::new(),
+            rules: None,
+        },
+    );
+    let Event::ChatProfile { profile, .. } = babak.wait(&server, |event| {
+        matches!(event,
+        Event::ChatProfile { profile, .. } if profile.name == "Updated Apollo")
+    }) else {
+        unreachable!()
+    };
+    assert!(profile.topic_list.is_empty());
+    babak.command(&server, Command::ChatList);
+    babak.wait(&server, |event| matches!(event, Event::Chats { chat_list }
+        if chat_list.iter().any(|item| item.chat == chat && item.topic_setting_list.iter().any(|setting| setting.topic == topic))));
+
+    let mut babak = reopen_offline(&server, babak);
+    babak.wait(&server, |event| {
+        matches!(event, Event::TopicProfile { chat: id, topic: t, profile }
+        if *id == chat && *t == topic && profile.name.as_deref() == Some("Archive"))
+    });
+}
+
 /// A topic of this chat, named, with topics on.
 fn topic_made(sara: &mut App, server: &Server, chat: Ulid, name: &str) -> Ulid {
-    sara.command(server, Command::TopicId { chat });
-    let Event::TopicId { topic, .. } =
-        sara.wait(server, |event| matches!(event, Event::TopicId { .. }))
-    else {
-        unreachable!();
-    };
+    let topic = reference();
+    sara.command(
+        server,
+        Command::CreateTopic {
+            chat,
+            topic,
+            name: name.to_string(),
+            bio: None,
+            link_list: Vec::new(),
+            rules: None,
+            options: TopicOptionsBody::default(),
+        },
+    );
+    chat_event_seen(sara, server, chat, ChatAction::TopicAdded);
+    sara.wait(server, |event| {
+        matches!(event, Event::Topics { chat: id, topic_list, .. }
+        if *id == chat && topic_list.iter().any(|item| item.id == topic))
+    });
     sara.command(
         server,
         Command::Topics {
@@ -8429,12 +8823,16 @@ fn topic_made(sara: &mut App, server: &Server, chat: Ulid, name: &str) -> Ulid {
             on: true,
             topic_list: vec![TopicName {
                 id: topic,
-                name: name.to_string(),
+                name: name.trim().to_string(),
                 place: 0,
             }],
+            expected_topics: Some(vec![topic]),
         },
     );
-    chat_event_seen(sara, server, chat, ChatAction::TopicAdded);
+    sara.wait(server, |event| {
+        matches!(event, Event::Topics { chat: id, on: true, topic_list }
+        if *id == chat && topic_list.iter().any(|item| item.id == topic))
+    });
     topic
 }
 
@@ -8476,12 +8874,12 @@ fn removing_a_topic_wipes_its_messages_and_threads_and_later_sends_into_it_are_r
 
     // A plain member may not change topics, and an id the server never issued is refused.
     let route = format!("/api/v1/chats/{chat}/topics");
-    let body = json!({"on": true, "topic_list": []}).to_string();
+    let body = json!({"on": true, "topic_list": [], "expected_topics": [topic]}).to_string();
     let babak_token = babak.token.clone().unwrap();
     let (status, reply) = raw(&server, "PUT", &route, &babak_token, Some(body.as_bytes()));
     assert_eq!((status, code_of(&reply).as_str()), (403, "no_permission"));
     let sara_token = sara.token.clone().unwrap();
-    let body = json!({"on": true, "topic_list": [topic, Ulid::from_bytes([7; 16])]}).to_string();
+    let body = json!({"on": true, "topic_list": [topic, Ulid::from_bytes([7; 16])], "expected_topics": [topic]}).to_string();
     let (status, reply) = raw(&server, "PUT", &route, &sara_token, Some(body.as_bytes()));
     assert_eq!((status, code_of(&reply).as_str()), (404, "unknown_topic"));
 
@@ -8492,6 +8890,7 @@ fn removing_a_topic_wipes_its_messages_and_threads_and_later_sends_into_it_are_r
             chat,
             on: true,
             topic_list: Vec::new(),
+            expected_topics: Some(vec![topic]),
         },
     );
     babak.wait(
@@ -8888,6 +9287,12 @@ fn topic_options_set(
     topic: Ulid,
     options: TopicOptionsBody,
 ) {
+    for device in [&mut *app, &mut *other] {
+        device.events.retain(|event| {
+            !matches!(event,
+            Event::TopicOptions { chat: id, topic: of, .. } if *id == chat && *of == topic)
+        });
+    }
     app.command(
         server,
         Command::TopicOptions {
@@ -9036,7 +9441,7 @@ fn a_topic_has_its_own_options_moderators_and_profile_and_a_hidden_one_is_withhe
     );
     let Event::TopicProfile { profile, .. } = mina.wait(
         &server,
-        |event| matches!(event, Event::TopicProfile { topic: of, .. } if *of == topic),
+        |event| matches!(event, Event::TopicProfile { topic: of, profile, .. } if *of == topic && profile.bio.as_deref() == Some("About the launch")),
     ) else {
         unreachable!();
     };
@@ -9122,31 +9527,18 @@ fn a_topic_has_its_own_options_moderators_and_profile_and_a_hidden_one_is_withhe
     assert!(!mina.events.iter().any(|event| matches!(event,
         Event::ChatEvent { event, .. } if event.topic == Some(topic))));
 
-    // A topic's first profile, set by whoever added it, is part of creating it: no "edited" row.
-    // A later one is. Gamma goes beside Launch, since the list sent is the whole list.
-    sara.command(&server, Command::TopicId { chat });
-    let Event::TopicId { topic: gamma, .. } =
-        sara.wait(&server, |event| matches!(event, Event::TopicId { .. }))
-    else {
-        unreachable!();
-    };
+    // Gamma's profile and its creation event are published together beside Launch.
+    let gamma = reference();
     sara.command(
         &server,
-        Command::Topics {
+        Command::CreateTopic {
             chat,
-            on: true,
-            topic_list: vec![
-                TopicName {
-                    id: topic,
-                    name: "Launch".to_string(),
-                    place: 0,
-                },
-                TopicName {
-                    id: gamma,
-                    name: "Gamma".to_string(),
-                    place: 1,
-                },
-            ],
+            topic: gamma,
+            name: "Gamma".to_string(),
+            bio: Some("first".to_string()),
+            link_list: Vec::new(),
+            rules: None,
+            options: TopicOptionsBody::default(),
         },
     );
     let Event::ChatEvent { event: added, .. } = sara.wait(&server, |event| {
@@ -9172,7 +9564,10 @@ fn a_topic_has_its_own_options_moderators_and_profile_and_a_hidden_one_is_withhe
                 if *of == gamma && profile.bio.as_deref() == Some(bio))
         });
     };
-    profile_set(&mut sara, &mut mina, "first");
+    mina.wait(&server, |event| {
+        matches!(event, Event::TopicProfile { topic: id, profile, .. }
+        if *id == gamma && profile.bio.as_deref() == Some("first"))
+    });
     // Sara's own copy of a later change comes after any row the first one wrote.
     topic_options_set(
         &mut sara,
@@ -9500,6 +9895,69 @@ fn make_agent(
     };
     assert_eq!(made, username);
     (account, token.0.clone(), words.0.clone())
+}
+
+#[test]
+fn agent_provisioning_rolls_back_its_token_device_keys_and_chats_if_bootstrap_fails() {
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara_x", SARA_WORDS);
+    let db = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    let tables = [
+        "account",
+        "agent_permission",
+        "agent_token",
+        "device",
+        "folder",
+        "conversation",
+        "member",
+        "message",
+        "key_package",
+        "agent_bootstrap",
+    ];
+    let count = |table: &str| {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = tables.map(count);
+    db.execute_batch(
+        "CREATE TRIGGER fail_bootstrap BEFORE INSERT ON agent_bootstrap
+         BEGIN SELECT RAISE(ABORT, 'test late agent failure'); END;",
+    )
+    .unwrap();
+    owner.command(
+        &server,
+        Command::CreateAgent {
+            username: "helper_agent".to_string(),
+            display_name: "Helper".to_string(),
+            permission_list: vec!["direct.create".to_string()],
+            admin: false,
+        },
+    );
+    owner.wait(
+        &server,
+        |event| matches!(event, Event::Error { code, .. } if code == "internal"),
+    );
+    assert_eq!(tables.map(count), before);
+    db.execute_batch("DROP TRIGGER fail_bootstrap;").unwrap();
+    let (account, _, _) = make_agent(&mut owner, &server, "helper_agent", &["direct.create"]);
+    let device: Vec<u8> = db
+        .query_row(
+            "SELECT id FROM device WHERE account_id = ?1",
+            [account.bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let tickets: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM agent_bootstrap WHERE device_id = ?1",
+            [device],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tickets, 1);
+    assert_eq!(count("agent_token"), 1);
 }
 
 /// What keryx-agent does: logs in with the token, then restores with the words.
@@ -10111,6 +10569,55 @@ fn an_agent_never_holds_more_than_was_ticked_or_its_owner_holds() {
     let mut agent = agent;
     agent.command(&server, Command::StartChat { account: sara.id() });
     refused_with(&mut agent, &server, "no_permission");
+}
+
+#[test]
+fn agents_with_create_permissions_still_cannot_own_a_group_or_channel() {
+    let server = agent_server("");
+    let mut owner = App::sign_up(&server, "sara", SARA_WORDS);
+    let (agent_id, token, words) = make_agent(
+        &mut owner,
+        &server,
+        "helper_agent",
+        &["group.create", "channel.create"],
+    );
+    let mut agent = run_agent(&server, &token, &words);
+    for (chat_type, username) in [
+        (ChatType::Group, "reserved_group"),
+        (ChatType::Channel, "reserved_channel"),
+    ] {
+        agent.command(
+            &server,
+            Command::CreateChat {
+                chat_type,
+                username: username.to_string(),
+                name: None,
+                bio: None,
+                link_list: Vec::new(),
+                rules: None,
+                topics: None,
+                findable: true,
+                options: ChatOptions::default(),
+            },
+        );
+        refused_with(&mut agent, &server, "agent_cannot_own_chat");
+    }
+    let database = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    let published: i64 = database
+        .query_row(
+            "SELECT count(*) FROM conversation WHERE type IN (2, 3)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let receipts: i64 = database
+        .query_row(
+            "SELECT count(*) FROM chat_creation WHERE account_id = ?1",
+            [agent_id.bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!((published, receipts), (0, 0));
 }
 
 #[test]

@@ -75,6 +75,11 @@ fn failed(error: std::io::Error) -> Refused {
     refused(500, "internal", "Something failed on the server")
 }
 
+/// Upload writes and byte cleanup share a bounded set of locks.
+pub fn upload_lock(app: &App, file: Ulid) -> &tokio::sync::Mutex<()> {
+    &app.upload_locks[usize::from(file.bytes()[15]) % app.upload_locks.len()]
+}
+
 /// Writes chunk `n` at its place, and waits until it is on disk.
 pub async fn write_chunk(
     app: &App,
@@ -99,7 +104,21 @@ pub async fn write_chunk(
         .await
         .map_err(failed)?;
     handle.write_all(bytes).await.map_err(failed)?;
-    handle.sync_data().await.map_err(failed)
+    handle.sync_all().await.map_err(failed)?;
+    #[cfg(unix)]
+    if n == 0
+        && let Some(parent) = path.parent()
+    {
+        for directory in [Some(parent), parent.parent()].into_iter().flatten() {
+            tokio::fs::File::open(directory)
+                .await
+                .map_err(failed)?
+                .sync_all()
+                .await
+                .map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads chunk `n`, `length` bytes.
@@ -123,6 +142,7 @@ pub async fn read_chunk(
 
 /// Deletes a file's bytes. One already gone is fine, as a sweep may finish what a crash left.
 pub async fn remove(app: &App, chat: Ulid, file: Ulid) {
+    let _upload = upload_lock(app, file).lock().await;
     let path = path(&app.settings.files.directory, chat, file);
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}

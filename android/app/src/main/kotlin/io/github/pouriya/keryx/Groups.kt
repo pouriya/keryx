@@ -330,7 +330,12 @@ internal class GroupState {
                     if (topicOpen[event.chat] == event.topic) topicOpen.remove(event.chat)
                 }
             }
-            is Event.TopicProfile -> topicProfiles[event.chat to event.topic] = event.profile
+            is Event.TopicProfile -> {
+                topicProfiles[event.chat to event.topic] = event.profile
+                event.profile.name?.let { name ->
+                    topicNames[event.chat] = topicNames[event.chat].orEmpty() + (event.topic to name)
+                }
+            }
             is Event.TopicPhoto -> kept[event.photo] = (kept[event.photo] ?: 0) + 1
             is Event.ChatOptionsShown -> infos[event.chat]?.let { infos[event.chat] = it.copy(options = event.options) }
             is Event.Findable -> infos[event.chat]?.let { infos[event.chat] = it.copy(findable = event.findable) }
@@ -2967,7 +2972,7 @@ private fun OptionsPage(
                     groups.managing(chat),
                     GroupGlyphs.hash,
                 ) { on ->
-                    host.engine.send(Command.Topics(chat, on, groups.topics(chat)))
+                    host.engine.send(Command.Topics(chat, on, groups.topics(chat), info.topicIds))
                 }
                 SwitchLine(
                     stringResource(R.string.group_findable),
@@ -3026,6 +3031,7 @@ private fun GroupSave.Status(ink: Ink) {
                     } else {
                         when (val code = failed.failureCode()) {
                             "ownership_pair_changed", "ownership_offer_unavailable" -> stringResource(ownershipError(code))
+                            "topics_changed" -> stringResource(R.string.topics_changed)
                             else -> stringResource(R.string.queue_failed, code.orEmpty())
                         }
                     }
@@ -3191,6 +3197,7 @@ internal fun TopicsSheet(
     val groups = host.state
     val kit = kit()
     val start = remember(chat) { groups.topics(chat) }
+    val expected = remember(chat) { groups.info(chat)?.topicIds.orEmpty() }
     var list by remember(chat) { mutableStateOf(start) }
     var naming by remember { mutableStateOf<TopicName?>(null) }
     var removing by remember { mutableStateOf<TopicName?>(null) }
@@ -3222,6 +3229,7 @@ internal fun TopicsSheet(
                                 ->
                                 topic.copy(place = at.toLong())
                             },
+                            expected_topics = expected,
                         ),
                         saved = onClose,
                     )
@@ -3982,6 +3990,9 @@ internal fun TopicPage(
     val density = androidx.compose.ui.platform.LocalDensity.current
     val shown = with(density) { scroll.value > (300.dp - 64.dp).toPx() }
     var removing by remember { mutableStateOf(false) }
+    val confirmTopics = remember(removing) { groups.topics(chat) }
+    val confirmIds = remember(removing) { info.topicIds }
+    val removingTopic = remember(host.engine, chat) { GroupSave(host.engine) }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
     fun save(next: TopicOptionsBody) = host.engine.send(Command.TopicOptions(chat, wireTopic(topic), next))
@@ -4099,12 +4110,16 @@ internal fun TopicPage(
             listOf(
                 DialogAct(stringResource(R.string.group_cancel)) { removing = false },
                 DialogAct(stringResource(R.string.group_remove), red = true) {
-                    removing = false
-                    host.engine.send(Command.Topics(chat, info.topicsOn, groups.topics(chat).filter { it.id != topic }))
-                    onRemoved()
+                    removingTopic.write(
+                        Command.Topics(chat, info.topicsOn, confirmTopics.filter { it.id != topic }, confirmIds),
+                        saved = {
+                            removing = false
+                            onRemoved()
+                        },
+                    )
                 },
             ),
-        )
+        ) { removingTopic.Status(ink) }
     }
 }
 
@@ -4544,6 +4559,7 @@ private fun TopicEditPage(
                                     chat,
                                     info.topicsOn,
                                     groups.topics(chat).map { if (it.id == topic) it.copy(name = name.trim()) else it },
+                                    expected_topics = info.topicIds,
                                 ),
                             )
                         } else {
@@ -4639,8 +4655,6 @@ internal fun NewTopicPage(
     val info = groups.info(chat) ?: return
     val ink = ink()
     val kit = kit()
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val group = groups.name(chat).orEmpty()
     var name by remember { mutableStateOf("") }
     var bio by remember { mutableStateOf("") }
@@ -4653,85 +4667,32 @@ internal fun NewTopicPage(
         options = TopicSetting("", next.allow, next.deny, next.slow_mode, next.write, next.closed, next.hidden)
     }
     var more by remember { mutableStateOf(false) }
-    var photo by remember { mutableStateOf<Bitmap?>(null) }
-    var cropping by remember { mutableStateOf<Bitmap?>(null) }
     var making by remember { mutableStateOf(false) }
-    var createId by remember { mutableStateOf<String?>(null) }
-    var draftId by remember { mutableStateOf<String?>(null) }
-    var created by remember { mutableStateOf<String?>(null) }
+    var attempt by remember { mutableStateOf<Pair<Command.CreateTopic, String>?>(null) }
     var refusal by remember { mutableStateOf<Event.Outbox?>(null) }
-    val picker =
-        rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) scope.launch { cropping = withContext(Dispatchers.IO) { forCrop(context, uri) } }
-        }
-    val source = cropping
-    if (source != null) {
-        BackHandler { cropping = null }
-        Crop(source, { cropping = null }) { square ->
-            cropping = null
-            photo = square
-        }
-        return
-    }
     val ready = name.trim().isNotEmpty() && !making
     Over(onBack) {
         PageBar(stringResource(R.string.group_new_topic), ink, onBack) {
             BarWord(stringResource(R.string.group_create), ready) {
                 making = true
                 refusal = null
-                val installed = created
-                val draft = installed ?: draftId ?: host.engine.localId().also { draftId = it }
-                val parent = if (installed == null) createId ?: Core.ulid().also { createId = it } else null
-                val wantedName = name.trim()
-                val body = bio.trim().ifEmpty { null }
-                val said = rules.trim().ifEmpty { null }
-                val kept = usable(links)
-                val wantedOptions = options.options
-                val portrait = photo
-                scope.launch {
-                    val writes =
-                        buildList<Command> {
-                            if (body != null || said != null || kept.isNotEmpty()) {
-                                add(Command.TopicProfile(chat, draft, body, kept, said))
-                            }
-                            if (wantedOptions != TopicOptionsBody()) add(Command.TopicOptions(chat, draft, wantedOptions))
-                            if (portrait != null) {
-                                val (jpeg, thumbnail) = withContext(Dispatchers.Default) { encode(portrait) }
-                                if (jpeg != null) add(Command.TopicPhoto(chat, draft, jpeg, thumbnail))
-                            }
-                        }
-                    var remaining = writes.size + if (parent == null) 0 else 1
-
-                    fun complete(event: Event.Outbox) {
-                        remaining--
-                        if (event.status.state != "succeeded" && refusal == null) refusal = event
-                        if (remaining == 0) {
-                            making = false
-                            if (refusal == null) {
-                                created?.let(onMade)
-                            }
-                        }
-                    }
-                    if (parent != null) {
-                        host.engine.submit(
-                            Command.Topics(
-                                chat,
-                                info.topicsOn,
-                                groups.topics(chat) + TopicName(draft, wantedName, groups.topics(chat).size.toLong()),
-                            ),
-                            id = parent,
-                            finished = {
-                                created = it.allocated[draft] ?: created
-                                complete(it)
-                            },
-                        )
-                    }
-                    for (write in writes) host.engine.submit(write, dependsOn = listOfNotNull(parent), finished = ::complete)
-                    if (remaining == 0) {
-                        making = false
-                        created?.let(onMade)
-                    }
-                }
+                val current =
+                    Command.CreateTopic(
+                        chat,
+                        attempt?.first?.topic ?: Core.ulid(),
+                        name.trim(),
+                        bio.trim().ifEmpty { null },
+                        usable(links),
+                        rules.trim().ifEmpty { null },
+                        options.options,
+                    )
+                val (command, action) =
+                    attempt?.takeIf { it.first == current }
+                        ?: (current.copy(topic = Core.ulid()) to Core.ulid()).also { attempt = it }
+                host.engine.submit(command, id = action, finished = { event ->
+                    making = false
+                    if (event.status.state == "succeeded") onMade(command.topic) else refusal = event
+                })
             }
         }
         if (making) {
@@ -4759,30 +4720,7 @@ internal fun NewTopicPage(
                     Text(stringResource(R.string.topic_new_in_help, group), color = ink.muted, fontSize = 12.5.sp)
                 }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(64.dp).clip(CircleShape).background(kit.tint).clickable(role = Role.Button) {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val shown = photo
-                    if (shown != null) {
-                        Image(remember(shown) { shown.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    } else {
-                        Glyph(Glyphs.cam, kit.accent, 24.dp)
-                    }
-                }
-                Field(
-                    name,
-                    { name = it },
-                    stringResource(R.string.group_topic_name),
-                    ink,
-                    Modifier.padding(start = 12.dp).weight(1f),
-                    max = TOPIC_NAME_MAX,
-                    count = true,
-                )
-            }
+            Field(name, { name = it }, stringResource(R.string.group_topic_name), ink, max = TOPIC_NAME_MAX, count = true)
             Field(bio, { bio = it }, stringResource(R.string.group_bio), ink, single = false, max = GROUP_BIO_MAX)
             Field(rules, { rules = it }, stringResource(R.string.topic_rules_hint), ink, single = false, max = RULES_MAX, height = 84.dp)
             Links(links, ink, kit.ground) { links = it }

@@ -912,6 +912,7 @@ fn an_ack_says_what_changed_exactly_when_it_accepts() {
         accepted: true,
         created: Some(true),
         left: Some(2),
+        chat: None,
     };
     assert_eq!(
         to_value(&accepted).unwrap(),
@@ -923,6 +924,7 @@ fn an_ack_says_what_changed_exactly_when_it_accepts() {
         accepted: false,
         created: None,
         left: None,
+        chat: None,
     };
     assert_eq!(
         to_value(&declined).unwrap(),

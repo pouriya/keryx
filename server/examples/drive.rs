@@ -32,12 +32,14 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use keryx_core::client::{
-    Auth, Client, Command, Event, Input, Output, Platform, Pointer, Secret, Setting, Thumbnail,
+    ArchiveRows, Auth, Client, Command, Event, EventStoreRequest, EventStoreResult, Input,
+    OutboxStatus, Output, Platform, Pointer, Secret, Setting, StorageScope, Thumbnail,
 };
 use keryx_core::protocol::{
-    ChatOptions, ChatRole, ChatType, FolderSuggestion, GENERAL_TOPIC, MessageFrame, ProfileLink,
-    Suggestion, TopicName,
+    ActionKind, Bytes, ChatOptions, ChatRole, ChatType, ClientFrame, FolderSuggestion,
+    GENERAL_TOPIC, MessageFrame, ProfileLink, Suggestion, TopicName,
 };
+use keryx_core::queue::{InboxRecord, OutboxRecord};
 use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
@@ -62,6 +64,10 @@ struct App {
     token: Option<String>,
     events: Vec<Event>,
     archive: BTreeMap<(Ulid, u64), MessageFrame>,
+    saved_inbox: BTreeMap<Ulid, InboxRecord>,
+    saved_outbox: BTreeMap<Ulid, OutboxRecord>,
+    last_order: u64,
+    restart_before_add: bool,
     chat: Option<Ulid>,
     /// This account's bio and links as last saved here, since saving one sends both.
     bio: Option<String>,
@@ -294,22 +300,29 @@ fn call(method: &str, route: &str, token: Option<&str>, body: Option<&Value>) ->
 }
 
 impl App {
-    fn new() -> Self {
-        let platform = Platform {
+    fn platform() -> Platform {
+        Platform {
             platform: 0,
             os: "linux".to_string(),
             os_version: "7".to_string(),
             web_platform: None,
             web_platform_version: None,
-        };
+        }
+    }
+
+    fn new() -> Self {
         Self {
-            client: Client::new(Auth::Token, platform),
+            client: Client::new(Auth::Token, Self::platform()),
             socket: None,
             slots: [None, None],
             wake_at: None,
             token: None,
             events: Vec::new(),
             archive: BTreeMap::new(),
+            saved_inbox: BTreeMap::new(),
+            saved_outbox: BTreeMap::new(),
+            last_order: 0,
+            restart_before_add: false,
             chat: None,
             bio: None,
             link_list: Vec::new(),
@@ -329,14 +342,161 @@ impl App {
         self.run(outputs);
     }
 
+    fn event_store(&mut self, request: EventStoreRequest) -> EventStoreResult {
+        match request {
+            EventStoreRequest::Load => {
+                let [first, second] = self.slots.clone().map(|slot| slot.map(Bytes));
+                EventStoreResult::Loaded {
+                    first,
+                    second,
+                    last_order: self.last_order,
+                    inbox: self.saved_inbox.values().cloned().collect(),
+                    outbox: self
+                        .saved_outbox
+                        .values()
+                        .filter(|row| !row.completed)
+                        .cloned()
+                        .collect(),
+                    downloads: Vec::new(),
+                }
+            }
+            EventStoreRequest::Commit { transaction } => {
+                if let Some(record) = transaction.inbox_insert {
+                    if let Some(existing) = self.saved_inbox.get(&record.id) {
+                        return EventStoreResult::Duplicate {
+                            existing: existing.clone(),
+                        };
+                    }
+                    self.last_order = self.last_order.max(record.order);
+                    self.saved_inbox.insert(record.id, record);
+                }
+                if let Some(record) = transaction.outbox_insert {
+                    if let Some(existing) = self.saved_outbox.get(&record.id) {
+                        return EventStoreResult::DuplicateOutbox {
+                            existing: existing.clone(),
+                        };
+                    }
+                    self.last_order = self.last_order.max(record.order);
+                    self.saved_outbox.insert(record.id, record);
+                }
+                for record in transaction.inbox_update {
+                    self.saved_inbox.insert(record.id, record);
+                }
+                for id in transaction.inbox_complete {
+                    self.saved_inbox.remove(&id);
+                }
+                for record in transaction.outbox_update {
+                    self.saved_outbox.insert(record.id, record);
+                }
+                if let Some(rows) = transaction.archive {
+                    for message in rows.message_list {
+                        self.archive.insert((message.chat, message.seq), message);
+                    }
+                }
+                if let Some(snapshot) = transaction.snapshot {
+                    self.slots[usize::from(snapshot.slot)] = Some(snapshot.bytes.0);
+                }
+                EventStoreResult::Committed
+            }
+            EventStoreRequest::ReadOutbox { id } => EventStoreResult::Outbox {
+                record: self.saved_outbox.get(&id).cloned(),
+            },
+            EventStoreRequest::ReadRows {
+                chat,
+                before_seq,
+                limit,
+            } => {
+                let message_list = self
+                    .archive
+                    .range((chat, 0)..(chat, before_seq.unwrap_or(u64::MAX)))
+                    .rev()
+                    .take(limit as usize)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                EventStoreResult::Archive {
+                    rows: ArchiveRows {
+                        message_list,
+                        ..ArchiveRows::default()
+                    },
+                }
+            }
+            EventStoreRequest::ReadPreviews { .. } => EventStoreResult::Previews {
+                rows: ArchiveRows::default(),
+            },
+            other => unreachable!("unexpected driver store request {other:?}"),
+        }
+    }
+
+    fn resume_storage(&mut self) -> Vec<Output> {
+        let account = self.client.account().expect("signed in");
+        self.socket = None;
+        self.client = Client::with_storage(
+            Auth::Token,
+            Self::platform(),
+            StorageScope {
+                hostname: origin().to_string(),
+                account,
+            },
+        );
+        self.client.step(
+            Input::StartStorage {
+                resume: true,
+                token: self.token.clone().map(Secret),
+            },
+            Ulid::now(),
+        )
+    }
+
+    fn accept_suggestion(&mut self, chat: Ulid, seq: u64, suggestion: Suggestion) {
+        let resume = self.resume_storage();
+        self.run(resume);
+        let id = Ulid::new().unwrap();
+        self.feed(Input::Submit {
+            id,
+            command: Box::new(Command::AcceptSuggestion {
+                chat,
+                seq,
+                suggestion,
+            }),
+            depends_on: Vec::new(),
+            new_ids: Vec::new(),
+        });
+        let done = self.wait(|event| matches!(event, Event::Outbox { id: action, status: OutboxStatus::Succeeded { .. } | OutboxStatus::Failed { .. } | OutboxStatus::OutcomeUnknown, .. } if *action == id));
+        match done {
+            Event::Outbox {
+                status: OutboxStatus::Succeeded { .. },
+                ..
+            } => println!("accepted {id}"),
+            Event::Outbox { status, .. } => println!("accept_failed {status:?}"),
+            _ => unreachable!(),
+        }
+    }
+
     fn run(&mut self, outputs: Vec<Output>) {
         let mut todo: std::collections::VecDeque<Output> = outputs.into();
         while let Some(output) = todo.pop_front() {
             let input = match output {
-                Output::EventStore { .. } | Output::FileStore { .. } => {
-                    unreachable!("the driver uses legacy storage")
+                Output::EventStore { id, request } => Some(Input::EventStoreResult {
+                    id,
+                    result: Box::new(self.event_store(*request)),
+                }),
+                Output::FileStore { .. } => {
+                    unreachable!("the driver has no file store")
                 }
                 Output::Send { text } => {
+                    if self.restart_before_add
+                        && matches!(serde_json::from_str::<ClientFrame>(&text.0),
+                            Ok(ClientFrame::Send(frame)) if frame.action.as_ref().is_some_and(|action| action.kind == ActionKind::Add))
+                    {
+                        self.restart_before_add = false;
+                        todo.clear();
+                        todo.extend(self.resume_storage());
+                        println!("restarted_before_add");
+                        continue;
+                    }
                     if let Some(socket) = self.socket.as_mut() {
                         let _ = socket.send(Message::text(text.0.clone()));
                     }
@@ -1020,6 +1180,25 @@ fn main() {
                 };
                 println!("suggested {seq}");
             }
+            "accept_suggestion" => {
+                let chat = app.chat.expect("no chat");
+                let (seq, option) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.restart_before_add = option == "restart_before_add";
+                let seq = seq.parse().expect("accept_suggestion <sequence>");
+                let suggestion = app
+                    .events
+                    .iter()
+                    .find_map(|event| match event {
+                        Event::Message { message }
+                            if message.chat == chat && message.seq == seq && !message.mine =>
+                        {
+                            message.suggestion.as_deref().cloned()
+                        }
+                        _ => None,
+                    })
+                    .expect("incoming suggestion");
+                app.accept_suggestion(chat, seq, suggestion);
+            }
             "bio" => {
                 app.bio = Some(rest.to_string());
                 app.command(Command::SaveProfile {
@@ -1320,6 +1499,7 @@ fn main() {
                 app.command(Command::Topics {
                     chat,
                     on: rest == "on",
+                    expected_topics: Some(topic_list.iter().map(|topic| topic.id).collect()),
                     topic_list,
                 });
                 app.settle();
@@ -1328,23 +1508,15 @@ fn main() {
             // A new topic after the others, keeping whether topics are on.
             "topic" => {
                 let chat = app.chat.expect("no chat");
-                app.command(Command::TopicId { chat });
-                let Event::TopicId { topic, .. } =
-                    app.wait(|event| matches!(event, Event::TopicId { .. }))
-                else {
-                    unreachable!()
-                };
-                let (on, mut topic_list) = app.topics.get(&chat).cloned().unwrap_or_default();
-                let place = topic_list.len() as u64;
-                topic_list.push(TopicName {
-                    id: topic,
-                    name: rest.to_string(),
-                    place,
-                });
-                app.command(Command::Topics {
+                let topic = Ulid::new().expect("new topic ID");
+                app.command(Command::CreateTopic {
                     chat,
-                    on,
-                    topic_list,
+                    topic,
+                    name: rest.to_string(),
+                    bio: None,
+                    link_list: Vec::new(),
+                    rules: None,
+                    options: Default::default(),
                 });
                 app.settle();
                 println!("topic {topic}");

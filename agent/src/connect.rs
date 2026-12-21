@@ -1935,7 +1935,6 @@ impl Driver {
             }
             Event::ChatProfile { chat, profile } => {
                 if let Some(view_chat) = view.chats.get_mut(chat) {
-                    view_chat.topic_list = profile.topic_list.clone();
                     view_chat.profile = Some(profile.clone());
                 } else {
                     self.unlisted_profiles.insert(*chat, profile.clone());
@@ -2005,6 +2004,15 @@ impl Driver {
                 topic,
                 profile,
             } => {
+                if let Some(name) = &profile.name
+                    && let Some(view_chat) = view.chats.get_mut(chat)
+                    && let Some(item) = view_chat
+                        .topic_list
+                        .iter_mut()
+                        .find(|item| item.id == *topic)
+                {
+                    item.name.clone_from(name);
+                }
                 view.topic_profiles.insert((*chat, *topic), profile.clone());
             }
             Event::Message { message } => {

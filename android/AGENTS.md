@@ -21,6 +21,13 @@ code is looked at again when calls are built.
 
 **Follow [QA.md](QA.md) for all Android QA, including screenshot handling.**
 
+## Atomic topic creation
+
+The author chose a single Create submission with the topic name, bio, rules,
+links, visibility and options. Add a photo in Edit topic after creation.
+The Topics sheet saves against the order it opened with and prompts for a
+fresh review if another device changes the list before saving.
+
 ## Group and channel ownership offers
 
 The author chose the existing People search for selecting a successor, with agents
@@ -647,9 +654,9 @@ See the [shared queue decisions](../AGENTS.md#durable-queue-redesign) and the
   list, so work from another signed-in account remains findable. Management forms wait for the server
   before closing. A username action prompts for the password when core requests it and the prompt can
   be reopened from Pending actions. The password remains in memory only.
-- The author chose to save a new topic's profile, options and photo as dependent actions. They inherit
-  the server topic id from the creation action's saved allocation, including after reopening. Folder
-  and topic editors use draft-local ids until their actions are ready.
+- The author chose to send the new topic's sealed profile and options with its saved client-generated
+  ID in one create action. The topic's photo is added afterward. Folder editors use draft-local IDs
+  until their actions are ready.
 - Explicit logout warns if work remains. A successful logout or other end of this device clears its
   queue and staged files. A device-end marker, chosen by the author, lets the app finish interrupted
   cleanup on reopen before running that account. Session expiry pauses the queue until the same

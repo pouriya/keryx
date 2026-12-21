@@ -100,10 +100,11 @@ object PointerShape : KSerializer<Pointer> {
     }
 }
 
-/** A suggestion's action: a folder, or none for one from a newer keryx, which core writes as `"unknown"`. */
+/** An action proposed to an account in chat. */
 @Serializable(with = SuggestionShape::class)
 data class Suggestion(
     val folder: FolderSuggestion? = null,
+    val createChat: CreateChatSuggestion? = null,
 )
 
 /** The folder a chat goes in. `move` also takes it out of every other folder but All. */
@@ -113,11 +114,24 @@ data class FolderSuggestion(
     val move: Boolean,
 )
 
-/** Core's suggestion is a Rust enum: `{"folder": {...}}`, or the bare string of an action it does not know. */
+@Serializable
+data class CreateChatSuggestion(
+    val chat_type: Int,
+    val username: String,
+    val name: String? = null,
+    val bio: String? = null,
+    val link_list: List<ProfileLink> = emptyList(),
+    val rules: String? = null,
+    val topics: Boolean? = null,
+    val findable: Boolean = false,
+    val options: ChatOptions = ChatOptions(),
+)
+
 object SuggestionShape : KSerializer<Suggestion> {
     override val descriptor: SerialDescriptor =
         buildClassSerialDescriptor("Suggestion") {
             element<FolderSuggestion?>("folder")
+            element<CreateChatSuggestion?>("create_chat")
         }
 
     override fun serialize(
@@ -126,12 +140,17 @@ object SuggestionShape : KSerializer<Suggestion> {
     ) = (encoder as JsonEncoder).encodeJsonElement(
         value.folder?.let { folder ->
             buildJsonObject { put("folder", wire.encodeToJsonElement(FolderSuggestion.serializer(), folder)) }
+        } ?: value.createChat?.let { chat ->
+            buildJsonObject { put("create_chat", wire.encodeToJsonElement(CreateChatSuggestion.serializer(), chat)) }
         } ?: JsonPrimitive("unknown"),
     )
 
     override fun deserialize(decoder: Decoder): Suggestion {
-        val folder = ((decoder as JsonDecoder).decodeJsonElement() as? JsonObject)?.get("folder")
-        return Suggestion(folder?.let { runCatching { wire.decodeFromJsonElement(FolderSuggestion.serializer(), it) }.getOrNull() })
+        val action = (decoder as JsonDecoder).decodeJsonElement() as? JsonObject ?: return Suggestion()
+        return Suggestion(
+            folder = action["folder"]?.let { wire.decodeFromJsonElement(FolderSuggestion.serializer(), it) },
+            createChat = action["create_chat"]?.let { wire.decodeFromJsonElement(CreateChatSuggestion.serializer(), it) },
+        )
     }
 }
 
@@ -142,6 +161,7 @@ data class Ack(
     val accepted: Boolean,
     val created: Boolean? = null,
     val left: Int? = null,
+    val chat: String? = null,
 )
 
 @Serializable
@@ -506,10 +526,7 @@ sealed interface Command {
         val answer: Answer,
     ) : Command
 
-    /**
-     * Accepts the suggestion at `seq`, as shown: core finds or makes its folder, saves the arrangement,
-     * then sends the ack. A refusal comes back as `Event.Error`, with no ack.
-     */
+    /** Applies the action in the suggestion, then acknowledges the outcome in its chat. */
     @Serializable
     @SerialName("accept_suggestion")
     data class AcceptSuggestion(
@@ -786,11 +803,16 @@ sealed interface Command {
         val accept: Boolean,
     ) : Command
 
-    /** A new topic's id, answered as `Event.TopicId`. */
     @Serializable
-    @SerialName("topic_id")
-    data class TopicId(
+    @SerialName("create_topic")
+    data class CreateTopic(
         val chat: String,
+        val topic: String,
+        val name: String,
+        val bio: String?,
+        val link_list: List<ProfileLink>,
+        val rules: String?,
+        val options: TopicOptionsBody,
     ) : Command
 
     /** The members and their roles, answered as `Event.Members`. */
@@ -807,6 +829,7 @@ sealed interface Command {
         val chat: String,
         val on: Boolean,
         val topic_list: List<TopicName>,
+        val expected_topics: List<String>? = null,
     ) : Command
 
     /** A group's or channel's name, bio, links and rules, keeping its photo and topics. */
@@ -939,6 +962,7 @@ data class TopicSetting(
 
 @Serializable
 data class ShownTopicProfile(
+    val name: String? = null,
     val bio: String? = null,
     val link_list: List<ProfileLink> = emptyList(),
     val rules: String? = null,
@@ -2493,13 +2517,6 @@ sealed interface Event {
     data class Members(
         val chat: String,
         val member_list: List<MemberItem>,
-    ) : Event
-
-    @Serializable
-    @SerialName("topic_id")
-    data class TopicId(
-        val chat: String,
-        val topic: String,
     ) : Event
 
     @Serializable

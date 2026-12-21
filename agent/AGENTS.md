@@ -622,7 +622,7 @@ keryx.decline_suggestion(chat, seq)
 # keryx: groups and channels
 keryx.direct(person) -> {chat}
 keryx.create(type, username, name=None, bio=None, link_list=[], rules=None, topics=False,
-             findable=False, options={}) -> {chat}
+             findable=False, options={}) -> {chat, seq}
 keryx.add(chat, person_list, note=None)
 keryx.remove(chat, person_list)
 keryx.role(chat, person, role)                           owner | moderator | member
@@ -691,10 +691,12 @@ CONNECTED    ME {id, username, display_name}    OWNER {id, username, display_nam
 **`keryx.member_list` is for groups and channels, chosen by the author.** A direct chat returns
 `not_group`. The model can check the chat type in `keryx.chat(chat)` before calling.
 
-**`keryx.create` waits for the new group or channel to appear in the agent's chat view, chosen by the
-author.** Supply the full username, such as `team_group`, and the base is the default display name.
-The next command can use it immediately. Adding people and setting a photo are separate commands.
-Topic edits use the acknowledged topics switch.
+**`keryx.create` sends an encrypted Suggestion to the agent's owner, chosen by the author.** Supply
+the full username, such as `team_group`. The base is the default display name. The returned `chat`
+and `seq` identify the suggestion in the owner's direct chat. On acceptance, the owner's core
+creates the chat, adds the agent and sets its role to moderator. The resulting chat ID is in the
+ordinary Ack's `chat` field, after the role is saved. `keryx.topic_create` saves its own topic ID
+and publishes the topic in one WebSocket request.
 
 ## `agent.toml`, approved by the author
 

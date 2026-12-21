@@ -173,17 +173,14 @@ CREATE INDEX login_session_expiry ON login_session (expires_at);
 -- [Password reset, Returning device, Device ids] what the server handed out to be used once: a
 -- challenge to sign, or a new device's id, so a client can never choose its own.
 CREATE TABLE challenge (
-    -- [Password reset, Returning device, Device ids, Folders, Topics] 32 random bytes, or a
-    -- device's, folder's or topic's ULID.
+    -- [Password reset, Returning device, Device ids, Folders] random bytes or an issued ID.
     value       BLOB PRIMARY KEY,
-    -- [Password reset, Returning device, Device ids, Folders, Topics] which account it is for.
+    -- [Password reset, Returning device, Device ids, Folders] which account it is for.
     account_id  BLOB NOT NULL REFERENCES account (id) ON DELETE CASCADE,
-    -- [Password reset, Returning device, Device ids, Folders, Topics] 0 password reset, 1 returning
-    -- device, 2 device id, 3 folder id, 4 topic id: so one cannot be used as another.
-    purpose     INTEGER NOT NULL CHECK (purpose IN (0, 1, 2, 3, 4)),
-    -- [Topics] the chat a topic id was issued for. NULL for every other purpose.
-    conversation_id  BLOB REFERENCES conversation (id) ON DELETE CASCADE,
-    -- [Password reset, Returning device, Device ids, Folders, Topics] five minutes after it was made.
+    -- [Password reset, Returning device, Device ids, Folders] 0 password reset, 1 returning
+    -- device, 2 device id, 3 folder id: so one cannot be used as another.
+    purpose     INTEGER NOT NULL CHECK (purpose IN (0, 1, 2, 3)),
+    -- [Password reset, Returning device, Device ids, Folders] five minutes after it was made.
     expires_at  INTEGER NOT NULL
 ) WITHOUT ROWID, STRICT;
 
@@ -555,6 +552,12 @@ CREATE TABLE topic (
     id               BLOB NOT NULL,
     -- [Topics] when its id was issued.
     issued_at        INTEGER NOT NULL,
+    -- [Topics] display order among the chat's topics.
+    place            INTEGER NOT NULL DEFAULT 0,
+    -- [Topic creation, Resend] hash of the initial request, kept after the topic is removed.
+    creation_hash    BLOB CHECK (length(creation_hash) = 32),
+    -- [Topic creation, Resend] device that prepared the initial profile.
+    created_by       BLOB REFERENCES device (id),
     -- [Topics] set once removed: its messages are wiped and nothing new goes in. The row stays, so a
     -- removed id is never live again.
     removed          INTEGER NOT NULL DEFAULT 0 CHECK (removed IN (0, 1)),
@@ -579,6 +582,7 @@ CREATE TABLE topic (
     -- [Topic settings] when its profile last changed.
     updated_at       INTEGER,
     PRIMARY KEY (conversation_id, id),
+    CHECK ((creation_hash IS NULL) = (created_by IS NULL)),
     CHECK ((sealed IS NULL) = (signature IS NULL))
 ) WITHOUT ROWID, STRICT;
 
@@ -1025,6 +1029,18 @@ CREATE TABLE file (
     -- [Delete, Retention] set when the bytes are gone and the record stays.
     removed_at       INTEGER,
     CHECK ((conversation_id IS NULL) <> (account_id IS NULL))
+) WITHOUT ROWID, STRICT;
+
+-- [Upload retry] survives a file's expiry, a message's deletion and the removal of its chat.
+CREATE TABLE upload_creation (
+    -- [Upload retry] the ID generated on the device.
+    file_id          BLOB PRIMARY KEY,
+    -- [Upload retry] the account that owns this receipt.
+    account_id       BLOB NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    -- [Upload retry] the device that submitted the original allocation.
+    device_id        BLOB NOT NULL REFERENCES device (id),
+    -- [Upload retry] hash of the exact request, including the chat and upload metadata.
+    request_hash     BLOB NOT NULL CHECK (length(request_hash) = 32)
 ) WITHOUT ROWID, STRICT;
 
 -- [Files, Quotas] a chat's files.

@@ -18,7 +18,8 @@ use keryx_core::protocol::{
     Kind, KvChange, KvItem, KvReply, LineAction, LineBody, MarkItem, MessageFrame, OwnershipInvite,
     OwnershipOfferState, PlaceSeen, ProfileKeyItem, ProfileReply, RequestItem, RequestState,
     ScriptClaim, ScriptClaimAction, SessionItem, SignedProfile, StickerItem, StickerPack,
-    SyncPosition, TimesItem, TopicItem, TopicOptionsBody, TopicProfileItem, TopicWrite, WrapEntry,
+    SyncPosition, TimesItem, TopicItem, TopicOptionsBody, TopicProfileItem, TopicWrite, TopicsBody,
+    TopicsChange, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 use rusqlite::types::Type;
@@ -26,14 +27,14 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use super::{
     Account, AgentChange, AgentCreated, Answered, Appended, Asked, BuiltInRole, ChatAccess,
-    ChatProfileSaved, DeviceKey, DeviceUsage, Error, GroupCreated, GroupInfoPut, KvChanged, Left,
-    MessageBrief, NamesSaved, NewAccount, NewAccountKeys, NewAgent, NewChatOptions, NewChatProfile,
-    NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation, NewMessage, NewNames, NewPhoto,
-    NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile, NewWrap, OwnershipAnswer,
-    OwnershipOfferRef, OwnershipOfferUpdate, OwnershipTransfer, Place, Position, PositionReport,
-    PresenceTimes, ProfileSaved, Registered, Removed, Result, RoleSet, ScriptClaimLookup, Session,
-    SetupLink, Storage, StoredFile, SyncFrom, SyncPage, TimesShown, TopicAccess, TopicMods,
-    TopicSaved, TopicsPut,
+    ChatProfileSaved, DeviceKey, DeviceUsage, Error, FileCreated, GroupCreated, GroupInfoPut,
+    KvChanged, Left, MessageBrief, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
+    NewChatOptions, NewChatProfile, NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation,
+    NewMessage, NewNames, NewPhoto, NewProfile, NewSession, NewSticker, NewTopicOptions,
+    NewTopicProfile, NewWrap, OwnershipAnswer, OwnershipOfferRef, OwnershipOfferUpdate,
+    OwnershipTransfer, Place, Position, PositionReport, PresenceTimes, ProfileSaved, Registered,
+    Removed, Result, RoleSet, ScriptClaimLookup, Session, SetupLink, Storage, StoredFile, SyncFrom,
+    SyncPage, TimesShown, TopicAccess, TopicCreated, TopicMods, TopicSaved, TopicsPut,
 };
 
 /// How long a connection waits for a lock another process holds, such as a backup.
@@ -831,6 +832,40 @@ fn hidden_from(
         params![chat.bytes(), topic.bytes(), account.bytes()],
         |row| row.get(0),
     )
+}
+
+fn save_topic_options(
+    connection: &Connection,
+    chat: Ulid,
+    topic: Ulid,
+    options: &NewTopicOptions,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "UPDATE topic SET closed = ?3, hidden = ?4, write = ?5, slow_mode = ?6
+         WHERE conversation_id = ?1 AND id = ?2",
+        params![
+            chat.bytes(),
+            topic.bytes(),
+            options.closed,
+            options.hidden,
+            i64::from(options.write == TopicWrite::Moderators),
+            opt_int(options.slow_mode)
+        ],
+    )?;
+    connection.execute(
+        "DELETE FROM topic_permission WHERE conversation_id = ?1 AND topic_id = ?2",
+        params![chat.bytes(), topic.bytes()],
+    )?;
+    for (list, allowed) in [(&options.allow, true), (&options.deny, false)] {
+        for permission in list {
+            connection.execute(
+                "INSERT INTO topic_permission (conversation_id, topic_id, permission, allowed)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![chat.bytes(), topic.bytes(), permission, allowed],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A topic's history row and the whole item after a change, or `NoSuchTopic`.
@@ -2610,6 +2645,9 @@ impl Storage for Sqlite {
             if !active_device(connection, group.owner, group.device)? {
                 return Ok(GroupCreated::DeviceEnded);
             }
+            if agent_of(connection, group.owner)?.is_some() {
+                return Ok(GroupCreated::AgentOwner);
+            }
             let receipt: Option<([u8; 16], [u8; 16], [u8; 32])> = connection
                 .query_row(
                     "SELECT account_id, device_id, request_hash FROM chat_creation WHERE chat_id = ?1",
@@ -3461,24 +3499,70 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn issue_topic(
+    async fn create_topic(
         &self,
-        chat: Ulid,
-        account: Ulid,
-        topic: Ulid,
-        expires_at: i64,
-    ) -> Result<()> {
+        profile: NewTopicProfile,
+        options: NewTopicOptions,
+        request_hash: [u8; 32],
+        limit: u64,
+    ) -> Result<TopicCreated> {
         self.write(move |connection| {
+            let NewTopicProfile { chat, topic, account, device, sealed, signature, now, .. } = profile;
+            if !active_device(connection, account, device)? {
+                return Ok(TopicCreated::NoAccess);
+            }
+            let on = connection.query_row(
+                "SELECT c.topics_on FROM conversation c
+                 JOIN member m ON m.conversation_id = c.id AND m.account_id = ?2
+                 WHERE c.id = ?1 AND c.type IN (2, 3)",
+                params![chat.bytes(), account.bytes()],
+                |row| row.get::<_, bool>(0),
+            ).optional()?;
+            let Some(on) = on else {
+                return Ok(TopicCreated::NoAccess);
+            };
+            let receipt = connection.query_row(
+                "SELECT creation_hash, created_by FROM topic WHERE conversation_id = ?1 AND id = ?2",
+                params![chat.bytes(), topic.bytes()],
+                |row| Ok((row.get::<_, Option<[u8; 32]>>(0)?, row.get::<_, Option<[u8; 16]>>(1)?)),
+            ).optional()?;
+            if let Some((hash, creator)) = receipt {
+                return Ok(if hash == Some(request_hash) && creator == Some(*device.bytes()) {
+                    TopicCreated::Replay
+                } else {
+                    TopicCreated::IdConflict
+                });
+            }
+            let mut rows = connection.prepare(&format!(
+                "SELECT id, place FROM topic WHERE conversation_id = ?1 AND removed = 0
+                 AND id != {GENERAL_SQL} ORDER BY place, id"
+            ))?;
+            let mut topic_list = Vec::new();
+            let mut place = 0;
+            for row in rows.query_map(params![chat.bytes()], |row| {
+                Ok((Ulid::from_bytes(row.get(0)?), row.get::<_, i64>(1)?))
+            })? {
+                let (id, position) = row?;
+                topic_list.push(id);
+                place = position.saturating_add(1);
+            }
+            if topic_list.len() as u64 >= limit {
+                return Ok(TopicCreated::TooMany);
+            }
             connection.execute(
-                "DELETE FROM challenge WHERE expires_at < ?1",
-                params![Ulid::now()],
+                "INSERT INTO topic (conversation_id, id, issued_at, place, sealed, signature,
+                 updated_by, updated_at, version, created_by, creation_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3, 1, ?7, ?8)",
+                params![chat.bytes(), topic.bytes(), now, place, sealed, signature, device.bytes(), request_hash],
             )?;
-            connection.execute(
-                "INSERT INTO challenge (value, account_id, purpose, conversation_id, expires_at)
-                 VALUES (?1, ?2, 4, ?3, ?4)",
-                params![topic.bytes(), account.bytes(), chat.bytes(), expires_at],
-            )?;
-            Ok(())
+            save_topic_options(connection, chat, topic, &options)?;
+            let history = event(chat, account, ChatAction::TopicAdded, Some(topic), Audience::Moderators, now);
+            let event = write_event(connection, history, None)?;
+            let item = topic_item(connection, chat, topic)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            topic_list.push(topic);
+            Ok(TopicCreated::Saved {
+                item: Box::new(item), topics: TopicsBody { on, topic_list }, event: Box::new(event),
+            })
         })
         .await
     }
@@ -3487,40 +3571,28 @@ impl Storage for Sqlite {
         &self,
         chat: Ulid,
         account: Ulid,
-        on: bool,
-        topic_list: Vec<Ulid>,
+        change: TopicsChange,
         max: u64,
         now: i64,
     ) -> Result<TopicsPut> {
         self.write(move |connection| {
+            let TopicsChange { topics: TopicsBody { on, topic_list }, expected_topics } = change;
             if topic_list.len() as u64 > max {
                 return Ok(TopicsPut::TooMany);
             }
             let mut statement = connection.prepare(&format!(
                 "SELECT id FROM topic WHERE conversation_id = ?1 AND removed = 0
-                     AND id != {GENERAL_SQL}"
+                     AND id != {GENERAL_SQL} ORDER BY place, id"
             ))?;
             let mut live = Vec::new();
             for topic in statement.query_map(params![chat.bytes()], |row| row.get(0))? {
                 live.push(Ulid::from_bytes(topic?));
             }
-            let mut issued = Vec::new();
-            for topic in &topic_list {
-                if live.contains(topic) {
-                    continue;
-                }
-                let expires_at: Option<i64> = connection
-                    .query_row(
-                        "SELECT expires_at FROM challenge WHERE value = ?1 AND account_id = ?2
-                         AND purpose = 4 AND conversation_id = ?3",
-                        params![topic.bytes(), account.bytes(), chat.bytes()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                match expires_at {
-                    Some(expires_at) if expires_at >= now => issued.push(*topic),
-                    _ => return Ok(TopicsPut::UnknownTopic),
-                }
+            if live != expected_topics {
+                return Ok(TopicsPut::Stale);
+            }
+            if !topic_list.iter().all(|id| live.contains(id)) {
+                return Ok(TopicsPut::UnknownTopic);
             }
             let mut event_list = Vec::new();
             let was_on: bool = connection.query_row(
@@ -3541,24 +3613,11 @@ impl Storage for Sqlite {
                 let changed = event(chat, account, action, None, Audience::Moderators, now);
                 event_list.push(write_event(connection, changed, None)?);
             }
-            for topic in issued {
+            for (place, topic) in topic_list.iter().enumerate() {
                 connection.execute(
-                    "DELETE FROM challenge WHERE value = ?1",
-                    params![topic.bytes()],
+                    "UPDATE topic SET place = ?3 WHERE conversation_id = ?1 AND id = ?2",
+                    params![chat.bytes(), topic.bytes(), place as i64],
                 )?;
-                connection.execute(
-                    "INSERT INTO topic (conversation_id, id, issued_at) VALUES (?1, ?2, ?3)",
-                    params![chat.bytes(), topic.bytes(), now],
-                )?;
-                let added = event(
-                    chat,
-                    account,
-                    ChatAction::TopicAdded,
-                    Some(topic),
-                    Audience::Moderators,
-                    now,
-                );
-                event_list.push(write_event(connection, added, None)?);
             }
             let mut wiped = false;
             for topic in live {
@@ -3769,31 +3828,7 @@ impl Storage for Sqlite {
             let Some(was_hidden) = topic_hidden(connection, chat, topic)? else {
                 return Ok(TopicSaved::NoSuchTopic);
             };
-            connection.execute(
-                "UPDATE topic SET closed = ?3, hidden = ?4, write = ?5, slow_mode = ?6
-                 WHERE conversation_id = ?1 AND id = ?2",
-                params![
-                    chat.bytes(),
-                    topic.bytes(),
-                    options.closed,
-                    options.hidden,
-                    i64::from(options.write == TopicWrite::Moderators),
-                    opt_int(options.slow_mode)
-                ],
-            )?;
-            connection.execute(
-                "DELETE FROM topic_permission WHERE conversation_id = ?1 AND topic_id = ?2",
-                params![chat.bytes(), topic.bytes()],
-            )?;
-            for (list, allowed) in [(&options.allow, true), (&options.deny, false)] {
-                for permission in list {
-                    connection.execute(
-                        "INSERT OR REPLACE INTO topic_permission (conversation_id, topic_id,
-                         permission, allowed) VALUES (?1, ?2, ?3, ?4)",
-                        params![chat.bytes(), topic.bytes(), permission, allowed],
-                    )?;
-                }
-            }
+            save_topic_options(connection, chat, topic, &options)?;
             let changed = event(
                 chat,
                 actor,
@@ -3827,15 +3862,6 @@ impl Storage for Sqlite {
                 |row| row.get(0),
             )?;
             let old_photo = old_photo.map(Ulid::from_bytes);
-            // The first profile, set by whoever added the topic, is part of creating it, which its
-            // "added" row already says, so it writes no "edited" row.
-            let creating: bool = connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM topic t JOIN chat_event e
-                 ON e.conversation_id = t.conversation_id AND e.action = 10 AND e.target = t.id
-                 WHERE t.conversation_id = ?1 AND t.id = ?2 AND t.version = 0 AND e.actor = ?3)",
-                params![chat.bytes(), topic.bytes(), profile.account.bytes()],
-                |row| row.get(0),
-            )?;
             if let Some(photo) = profile.photo {
                 let fits: bool = connection.query_row(
                     "SELECT EXISTS (SELECT 1 FROM file f JOIN device d ON d.id = f.uploaded_by
@@ -3882,16 +3908,14 @@ impl Storage for Sqlite {
                     profile.now
                 ],
             )?;
-            let changed = (!creating).then(|| {
-                event(
-                    chat,
-                    profile.account,
-                    ChatAction::TopicEdited,
-                    None,
-                    Audience::Moderators,
-                    profile.now,
-                )
-            });
+            let changed = Some(event(
+                chat,
+                profile.account,
+                ChatAction::TopicEdited,
+                None,
+                Audience::Moderators,
+                profile.now,
+            ));
             topic_saved(connection, chat, topic, changed, was_hidden, removed)
         })
         .await
@@ -4155,7 +4179,7 @@ impl Storage for Sqlite {
             )?;
             let mut topics = connection.prepare(&format!(
                 "SELECT id FROM topic WHERE conversation_id = ?1 AND removed = 0
-                 AND id != {GENERAL_SQL} ORDER BY id"
+                 AND id != {GENERAL_SQL} ORDER BY place, id"
             ))?;
             let mut places = connection.prepare(
                 "SELECT kind, place, MAX(up_to_seq) FROM seen
@@ -6013,8 +6037,58 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn create_file(&self, file: NewFile) -> Result<()> {
+    async fn create_file(&self, file: NewFile) -> Result<FileCreated> {
         self.write(move |connection| {
+            let account: Option<[u8; 16]> = connection
+                .query_row(
+                    "SELECT d.account_id FROM device d JOIN account a ON a.id = d.account_id
+                 WHERE d.id = ?1 AND d.terminated_at IS NULL AND a.disabled_at IS NULL",
+                    params![file.device.bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(account) = account else {
+                return Ok(FileCreated::DeviceEnded);
+            };
+            let receipt = connection
+                .query_row(
+                    "SELECT device_id, request_hash FROM upload_creation WHERE file_id = ?1",
+                    params![file.id.bytes()],
+                    |row| Ok((row.get::<_, [u8; 16]>(0)?, row.get::<_, [u8; 32]>(1)?)),
+                )
+                .optional()?;
+            if let Some((device, hash)) = receipt {
+                if device != *file.device.bytes() || hash != file.request_hash {
+                    return Ok(FileCreated::IdConflict);
+                }
+                let live: bool = connection.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM file WHERE id = ?1 AND removed_at IS NULL)",
+                    params![file.id.bytes()],
+                    |row| row.get(0),
+                )?;
+                return Ok(if live {
+                    FileCreated::Saved
+                } else {
+                    FileCreated::Gone
+                });
+            }
+            let member: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM member WHERE conversation_id = ?1
+                 AND account_id = ?2 AND removed_seq IS NULL)",
+                params![file.chat.bytes(), account],
+                |row| row.get(0),
+            )?;
+            if !member {
+                return Ok(FileCreated::NotMember);
+            }
+            let taken: bool = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM file WHERE id = ?1)",
+                params![file.id.bytes()],
+                |row| row.get(0),
+            )?;
+            if taken {
+                return Ok(FileCreated::IdConflict);
+            }
             connection.execute(
                 "INSERT INTO file (id, conversation_id, encrypted, kind, size, chunks,
                  uploaded_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -6029,7 +6103,17 @@ impl Storage for Sqlite {
                     file.now
                 ],
             )?;
-            Ok(())
+            connection.execute(
+                "INSERT INTO upload_creation (file_id, account_id, device_id, request_hash)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    file.id.bytes(),
+                    account,
+                    file.device.bytes(),
+                    file.request_hash
+                ],
+            )?;
+            Ok(FileCreated::Saved)
         })
         .await
     }
@@ -6060,13 +6144,14 @@ impl Storage for Sqlite {
         .await
     }
 
-    async fn file_received(&self, id: Ulid, n: u64) -> Result<()> {
+    async fn file_received(&self, id: Ulid, n: u64) -> Result<bool> {
         self.write(move |connection| {
-            connection.execute(
-                "UPDATE file SET received = ?2 + 1 WHERE id = ?1 AND received = ?2",
+            let changed = connection.execute(
+                "UPDATE file SET received = ?2 + 1 WHERE id = ?1 AND received = ?2
+                 AND used_at IS NULL AND removed_at IS NULL",
                 params![id.bytes(), int(n)],
             )?;
-            Ok(())
+            Ok(changed != 0)
         })
         .await
     }

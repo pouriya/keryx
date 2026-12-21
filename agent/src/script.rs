@@ -17,8 +17,8 @@ use keryx_core::client::{
 };
 use keryx_core::graph::Graph;
 use keryx_core::protocol::{
-    ChatOptions, ChatRole, ChatType, ContentKind, FolderSuggestion, ProfileLink, Question,
-    Suggestion, TopicName, TopicOptionsBody, TopicWrite,
+    ChatOptions, ChatRole, ChatType, ContentKind, CreateChatSuggestion, FolderSuggestion,
+    ProfileLink, Question, Suggestion, TopicName, TopicOptionsBody, TopicWrite,
 };
 use keryx_core::ulid::Ulid;
 use serde::Deserialize;
@@ -418,7 +418,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     write("keryx.direct(person)", "{chat}"),
     write(
         "keryx.create(type, username, name=None, bio=None, link_list=[], rules=None, topics=False, findable=False, options={})",
-        "{chat}",
+        "{chat, seq} of the creation suggestion sent to the owner",
     ),
     write("keryx.add(chat, person_list, note=None)", "{seq}"),
     write("keryx.remove(chat, person_list)", "{seq}"),
@@ -2385,6 +2385,7 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
             let command = Command::Topics {
                 chat,
                 on: args.bool("on")?,
+                expected_topics: Some(topic_list.iter().map(|item| item.id).collect()),
                 topic_list,
             };
             seq(context.write("keryx.topics", args, Some(chat), command, Vec::new())?)
@@ -2392,25 +2393,17 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
         "topic_create" => {
             let chat = args.ulid("chat")?;
             let name = topic_name(&args.string("name")?)?;
-            let draft = new_id();
-            let (on, mut topic_list) = topics_of(context, chat)?;
-            let place = topic_list.iter().map(|t| t.place + 1).max().unwrap_or(0);
-            topic_list.push(TopicName {
-                id: draft,
-                name,
-                place,
-            });
-            let command = Command::Topics {
+            let topic = new_id();
+            let command = Command::CreateTopic {
                 chat,
-                on,
-                topic_list,
+                topic,
+                name,
+                bio: None,
+                link_list: Vec::new(),
+                rules: None,
+                options: Default::default(),
             };
-            let answer =
-                context.write("keryx.topic_create", args, Some(chat), command, vec![draft])?;
-            let topic = answer
-                .allocated
-                .get(&draft)
-                .ok_or_else(|| fail("internal", "no topic id came back"))?;
+            context.write("keryx.topic_create", args, Some(chat), command, Vec::new())?;
             Ok(json!({"topic": topic.to_string()}))
         }
         "topic_rename" => {
@@ -2418,6 +2411,7 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
             let topic = args.ulid("topic")?;
             let name = topic_name(&args.string("name")?)?;
             let (on, mut topic_list) = topics_of(context, chat)?;
+            let expected_topics = Some(topic_list.iter().map(|item| item.id).collect());
             let mut found = false;
             for item in &mut topic_list {
                 if item.id == topic {
@@ -2432,6 +2426,7 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
                 chat,
                 on,
                 topic_list,
+                expected_topics,
             };
             seq(context.write("keryx.topic_rename", args, Some(chat), command, Vec::new())?)
         }
@@ -2439,6 +2434,7 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
             let chat = args.ulid("chat")?;
             let topic = args.ulid("topic")?;
             let (on, mut topic_list) = topics_of(context, chat)?;
+            let expected_topics = Some(topic_list.iter().map(|item| item.id).collect());
             let before = topic_list.len();
             topic_list.retain(|item| item.id != topic);
             if topic_list.len() == before {
@@ -2448,6 +2444,7 @@ fn keryx(context: &Context, function: &str, args: &Args) -> Result<Value, Fail> 
                 chat,
                 on,
                 topic_list,
+                expected_topics,
             };
             seq(context.write("keryx.topic_remove", args, Some(chat), command, Vec::new())?)
         }
@@ -3590,8 +3587,54 @@ fn create(context: &Context, args: &Args) -> Result<Value, Fail> {
             "username must have a valid base and the suffix for this chat type",
         ));
     }
-    let account = context.view().account;
-    let command = Command::CreateChat {
+    let me = context
+        .view()
+        .account
+        .ok_or_else(|| fail("offline", "the agent is unavailable"))?;
+    let owner = context
+        .view()
+        .accounts
+        .get(&me)
+        .and_then(|account| account.owner);
+    let account = match owner {
+        Some(owner) => owner,
+        None => {
+            let profile = context.read(Command::Profile { account: me })?;
+            profile
+                .event_list
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::Profile { profile } if profile.account == me => profile.owner,
+                    _ => None,
+                })
+                .ok_or_else(|| fail("no_owner", "the agent's owner is unavailable"))?
+        }
+    };
+    let direct = context.view().direct_with(account);
+    let chat = if let Some(chat) = direct {
+        chat
+    } else {
+        let started = context.write(
+            "keryx.direct",
+            args,
+            None,
+            Command::StartChat { account },
+            Vec::new(),
+        )?;
+        started
+            .event_list
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Started {
+                    chat,
+                    account: peer,
+                } if peer == account => Some(chat),
+                _ => None,
+            })
+            .or_else(|| context.view().direct_with(account))
+            .ok_or_else(|| fail("not_found", "the owner's direct chat did not start"))?
+    };
+    let suggestion = Suggestion::CreateChat(Box::new(CreateChatSuggestion {
         chat_type,
         username,
         name: args.opt_string("name")?,
@@ -3601,47 +3644,22 @@ fn create(context: &Context, args: &Args) -> Result<Value, Fail> {
         topics: Some(args.bool("topics")?),
         findable: args.bool("findable")?,
         options,
-    };
-    let answer = context.write("keryx.create", args, None, command, Vec::new())?;
-    let mut chat = None;
-    for event in answer.event_list {
-        if let Event::Started {
-            chat: started,
-            account: by,
-        } = event
-            && Some(by) == account
-        {
-            chat = Some(started);
-            break;
-        }
-    }
-    let Some(chat) = chat else {
-        return Err(fail("internal", "the new chat did not show"));
-    };
-    if !context.view().chats.contains_key(&chat) {
-        context.read(Command::ChatList)?;
-    }
-    // Core can queue a list refresh behind an active sync. Wait for this chat's view itself.
-    let listed = context.block(
-        async {
-            loop {
-                if let Some(known) = context.view().chats.get(&chat)
-                    && known.profile.is_some()
-                {
-                    return;
-                }
-                context.env.shared.chats_changed.notified().await;
-            }
+    }));
+    let answer = context.write(
+        "keryx.create",
+        args,
+        Some(chat),
+        Command::SendSuggestion {
+            chat,
+            text: None,
+            suggestion,
+            reply: None,
+            topic: None,
+            thread: None,
         },
-        READ_TIME,
-    );
-    if listed.is_none() {
-        return Err(fail(
-            "timeout",
-            "the new chat did not show on the chat list in time",
-        ));
-    }
-    Ok(json!({"chat": chat.to_string()}))
+        Vec::new(),
+    )?;
+    Ok(json!({ "chat": chat, "seq": answer.seq }))
 }
 
 fn chat_profile(context: &Context, args: &Args) -> Result<Value, Fail> {

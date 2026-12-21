@@ -73,6 +73,12 @@ Delete this section when it stops being true.
 
 ## In progress
 
+- **Atomic creation before client script writes resume.** Group and channel publication uses one
+  WebSocket request, with paired usernames, one owner and accepted ownership offers. Topic creation
+  publishes its profile and options together. A stale topic-list save is refused. Upload allocation
+  keeps a durable receipt and checks exact chunk retries. Agent proposals use Suggestion and Ack,
+  with the owner's device responsible for creation and the moderator role. Direct chats, profile
+  photos, custom stickers and calls still need their creation decisions.
 - **Durable message and attachment queues.** The design is recorded under
   [Durable queue redesign](#durable-queue-redesign), with Android's decisions in
   [android/AGENTS.md](android/AGENTS.md#durable-queue-redesign). The server is first, starting with
@@ -510,6 +516,10 @@ The author approved this first release design and chose to build server and core
 - **An owner removing a group or channel removes everything, everywhere.** Coming back, a
   member sees nothing about it. Clients wipe any chat missing from the server's list.
 - **A group or channel has exactly one owner at a time, chosen by the author.**
+  The author chose people-only ownership. An agent proposes a group or channel to
+  its owner through the encrypted Suggestion. The owner's core creates it on
+  acceptance and adds the agent as a moderator with the existing moderator
+  permissions. Once the role is saved, the existing Ack carries the new chat ID.
 - **Ownership transfer requires acceptance, chosen by the author.** The owner selects the
   proposed successor, who receives a new ownership-offer message in their direct chat.
   Only people can receive an offer. One offer can be pending per pair, and a replacement
@@ -1751,6 +1761,13 @@ about groups and channels stands; this section adds what the author decides as t
   still see who posted in the history, and subscribers' thread comments show their own names.
 - **A group or channel has at most `[limits] topics = 100`, General not counted, chosen by the author**,
   and a topic's name is 1 to 32 characters, as a folder's.
+- **Each topic's name is sealed with its own profile, chosen by the author.**
+  Core first saves a client-generated topic ID. WebSocket `create_topic` publishes
+  the sealed profile, options, visibility, position and history in one transaction.
+  A photo can be added afterward. An exact retry returns the saved result and
+  cannot revive a removed topic. A topic-list write includes the order the editor
+  reviewed. The server refuses a stale list before it can delete a topic another
+  device created.
 - **The chat list's row for a chat with topics adds up every topic's unread main-list messages, and its
   preview is the newest message in any topic with its topic's name before it, chosen by the author.**
 - **Any owner may remove a whole group or channel for everyone, with no named permission, chosen by the
@@ -1831,8 +1848,8 @@ about groups and channels stands; this section adds what the author decides as t
   invite {ref, chat, account, sealed}         POST /chats/{id}/invitations
   members {ref, chat} -> members {ref, chat, member_list}   GET /chats/{id}/members
   invite_answer {ref, chat, accept}           POST /chats/{id}/invitation
-  topic_id {ref, chat} -> topic_id {ref, chat, topic}   POST /chats/{id}/topics/id
-  topics {ref, chat, on, topic_list}          PUT  /chats/{id}/topics
+  create_topic {ref, chat, topic, profile, options} -> done
+  topics {ref, chat, on, topic_list, expected_topics}          PUT  /chats/{id}/topics
   chat_profile {ref, chat, sealed, signature, photo?}  PUT  /chats/{id}/profile
   chat_options {ref, chat, allow, deny, slow_mode}      PUT /chats/{id}/options
   findable {ref, chat, findable, name?, bio?} PUT  /chats/{id}/findable
@@ -2270,8 +2287,8 @@ storage adapters.
   return recovery words or credentials.
 - **Secrets and new ids, chosen by the author.** Queue a username change and request the current
   password when that write is ready or needs another attempt. Keep the password in memory.
-  Allocate server folder and topic ids when a job reaches the consumer, using the editor's local
-  ids until then. Prepare a queued agent revoke or disable against a known agent device and token
+  Allocate server folder IDs when a job reaches the consumer. Topic creation
+  saves the client-generated topic ID with its local action. Prepare a queued agent revoke or disable against a known agent device and token
   state. Keep the signed statement and its target in storage. The author chose to have the
   server compare the expected issue time and live device in the token write transaction, so a
   queued request cannot affect a replacement. A stale target returns `agent_target_changed`.
@@ -2290,6 +2307,13 @@ storage adapters.
   signed message recovery share a transaction. Stage small files before waiting for a message
   dependency, then upload once it clears. A skipped send or discarded album leaves a sealed
   receipt to make retrying its local id safe. Profile photos keep their dedicated durable path.
+- **Upload allocation uses a client-generated file ID, chosen by the author.**
+  Core saves the ID before allocating and sends the same one if the answer is
+  lost. A receipt remains until account removal and identifies an expired or
+  deleted upload without recreating it. Changing the allocation under the same
+  ID is refused. Repeating a committed chunk succeeds only when its ciphertext
+  matches. Writes for that file are serialized and the server advances progress
+  only after the bytes reach disk.
 - The initial download configuration allows three active files and six chunk requests in flight in
   total. A file over 10 MiB can have three of its existing 1 MiB chunks in flight. A file of 10 MiB or
   less has one. The limits bound network and memory use while letting large files fetch in parallel.
@@ -2313,7 +2337,7 @@ storage adapters.
   one to a different value. An acknowledgment for an accepted folder suggestion waits for its folder
   change to be confirmed.
 - Find an existing direct chat by its other account. For a topic, save its issued id and check the
-  synced topic list. If the topic already exists, continue its remaining profile step.
+  same topic ID and saved profile. A saved topic creation has no later profile step.
 - For membership, roles, join requests and invitations, use the exact target's current state and
   available history. MLS changes also use the signed commit row. If a decline, invite or delete
   cannot be proved from the result, show Outcome unknown and keep it for review.

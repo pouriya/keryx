@@ -1547,7 +1547,7 @@ class Engine internal constructor(
             is Command.DeclineSuggestion, is Command.AcceptSuggestion, is Command.Seen, is Command.Draft,
             is Command.ChatPhoto, is Command.AddMembers, is Command.RemoveMembers, is Command.LetIn, is Command.SetRole,
             is Command.Leave, is Command.RemoveChat, is Command.AskToJoin, is Command.CancelAsk, is Command.DeclineAsk,
-            is Command.AnswerInvite, is Command.Topics, is Command.ChatProfile, is Command.TopicProfile,
+            is Command.AnswerInvite, is Command.CreateTopic, is Command.Topics, is Command.ChatProfile, is Command.TopicProfile,
             is Command.TopicPhoto, is Command.TopicOptions, is Command.TopicRole, is Command.SetOptions,
             is Command.Findable, is Command.StartChat, is Command.CreateChat, is Command.SaveProfile, is Command.RemovePhoto,
             is Command.SetNames,

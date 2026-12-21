@@ -9,7 +9,8 @@ use keryx_core::protocol::{
     ContentKind, DeviceItem, DraftItem, FindableItem, FoundChat, InvitationItem, KeyPackageItem,
     Kind, KvChange, KvReply, MarkItem, MessageFrame, OwnershipInvite, OwnershipOfferState,
     ProfileKeyItem, ProfileReply, RequestItem, ScriptClaim, ScriptClaimAction, SessionItem,
-    StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicWrite, WrapEntry,
+    StickerItem, StickerPack, SyncPosition, TimesItem, TopicItem, TopicWrite, TopicsBody,
+    TopicsChange, WrapEntry,
 };
 use keryx_core::ulid::Ulid;
 
@@ -293,6 +294,7 @@ pub enum GroupCreated {
     IdConflict,
     UsernameTaken,
     DeviceEnded,
+    AgentOwner,
 }
 
 /// What a group's or channel's commit does to its people, as the chat's task checked it.
@@ -418,6 +420,7 @@ pub enum TopicsPut {
     /// An id that is neither a topic of this chat nor one issued for it to this account.
     UnknownTopic,
     TooMany,
+    Stale,
 }
 
 /// What a chat's members may do beyond or short of the member role, its names already prefixed,
@@ -496,11 +499,23 @@ pub struct NewTopicProfile {
     pub now: i64,
 }
 
+/// The result of publishing the complete initial topic.
+pub enum TopicCreated {
+    Saved {
+        item: Box<TopicItem>,
+        topics: TopicsBody,
+        event: Box<ChatEvent>,
+    },
+    Replay,
+    IdConflict,
+    TooMany,
+    NoAccess,
+}
+
 /// What became of a change to a topic's settings, moderators or profile.
 pub enum TopicSaved {
     /// Kept, with its history row, the whole item as it is now, whether it was hidden before, and
-    /// photos no longer named, whose bytes can go. No row for a topic's first profile set by
-    /// whoever added it, which is part of creating it.
+    /// photos no longer named, whose bytes can go.
     Saved {
         event: Option<ChatEvent>,
         item: Box<TopicItem>,
@@ -538,6 +553,15 @@ pub struct NewFile {
     pub chunks: u64,
     pub device: Ulid,
     pub now: i64,
+    pub request_hash: [u8; 32],
+}
+
+pub enum FileCreated {
+    Saved,
+    Gone,
+    IdConflict,
+    DeviceEnded,
+    NotMember,
 }
 
 /// A sticker whose bytes are already on disk, for its pack.
@@ -1048,21 +1072,18 @@ pub trait Storage: Send + Sync + 'static {
         expire_before: i64,
     ) -> impl Future<Output = Result<Vec<InvitationItem>>> + Send;
     /// A new topic's id for this account in this chat, kept until `expires_at`.
-    fn issue_topic(
+    fn create_topic(
         &self,
-        chat: Ulid,
-        account: Ulid,
-        topic: Ulid,
-        expires_at: i64,
-    ) -> impl Future<Output = Result<()>> + Send;
-    /// Whether topics show, and the live topics: a new id must have been issued to this account for
-    /// this chat, and one left out is removed with its messages wiped.
+        profile: NewTopicProfile,
+        options: NewTopicOptions,
+        request_hash: [u8; 32],
+        limit: u64,
+    ) -> impl Future<Output = Result<TopicCreated>> + Send;
     fn put_topics(
         &self,
         chat: Ulid,
         account: Ulid,
-        on: bool,
-        topic_list: Vec<Ulid>,
+        change: TopicsChange,
         max: u64,
         now: i64,
     ) -> impl Future<Output = Result<TopicsPut>> + Send;
@@ -1336,11 +1357,11 @@ pub trait Storage: Send + Sync + 'static {
         account: Ulid,
     ) -> impl Future<Output = Result<Option<(Vec<Ulid>, u64)>>> + Send;
 
-    fn create_file(&self, file: NewFile) -> impl Future<Output = Result<()>> + Send;
+    fn create_file(&self, file: NewFile) -> impl Future<Output = Result<FileCreated>> + Send;
     /// A chat's file, removed or not. `None` for an account's file or none at all.
     fn file(&self, id: Ulid) -> impl Future<Output = Result<Option<StoredFile>>> + Send;
     /// Chunk `n` arrived: the count moves to `n + 1` if it stood at `n`.
-    fn file_received(&self, id: Ulid, n: u64) -> impl Future<Output = Result<()>> + Send;
+    fn file_received(&self, id: Ulid, n: u64) -> impl Future<Output = Result<bool>> + Send;
     /// Deletes the rows of uploads never used and created before `before`, in one chat or all,
     /// and lists them with the removed files, whose bytes may be left, as (chat, file).
     fn take_unused_files(

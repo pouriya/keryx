@@ -43,18 +43,17 @@ use keryx_core::protocol::{
     ChallengeBody, ChallengeReply, ChatAction, ChatDeviceListReply, ChatEvent, ChatFolders,
     ChatOptions, ChatProfileBody, ChatProfileItem, ChatReply, ChatRole, ChatType, ClaimBody,
     ClientFrame, ContentKind, CountReply, CreateAccountBody, CreateAgentBody, CreateChatBody,
-    CreateFileBody, CreateGroupBody, CreatePackBody, CreatedAccountReply, CreatedAgentReply,
-    DeviceListReply, DeviceProof, DeviceReply, DevicesReply, DraftBody, DraftRequest, EmptyReply,
-    FeaturesReply, FileReply, FileStatusReply, FindableBody, FindableItem, FolderReply,
-    GENERAL_TOPIC, GroupInfoReply, InvitationItem, InviteAnswerBody, InviteBody,
-    KeyPackageListReply, KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply, MemberItem,
-    MemberListReply, NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem,
+    CreateFileBody, CreateGroupBody, CreatePackBody, CreateTopicBody, CreatedAccountReply,
+    CreatedAgentReply, DeviceListReply, DeviceProof, DeviceReply, DevicesReply, DraftBody,
+    DraftRequest, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody,
+    FindableItem, FolderReply, GENERAL_TOPIC, GroupInfoReply, InvitationItem, InviteAnswerBody,
+    InviteBody, KeyPackageListReply, KeyPackagesBody, KvChange, KvReply, LoginBody, LoginReply,
+    MemberItem, MemberListReply, NamesBody, PackReply, PhotoReply, PresenceBody, PresenceItem,
     PresenceListReply, ProfileReply, PutProfileBody, ReducedDeviceItem, ReducedDeviceListReply,
     RegisterBody, RegisterDeviceBody, RequestBody, RequestItem, RequestListReply, RequestState,
     ResetBody, RoleBody, ScriptClaimAction, SelfChatReply, ServerFrame, SessionListReply,
     SetupBody, SetupReply, SignedBody, StickerItem, StickerListReply, StickerReply, TimesReply,
-    TopicItem, TopicOptionsBody, TopicReply, TopicsBody, UpdateAgentBody, VersionReply,
-    WrapListReply,
+    TopicItem, TopicOptionsBody, TopicsChange, UpdateAgentBody, VersionReply, WrapListReply,
 };
 use keryx_core::ulid::Ulid;
 use serde::de::DeserializeOwned;
@@ -78,11 +77,11 @@ use crate::moq;
 use crate::storage::sqlite::Sqlite;
 use crate::storage::{
     self, AgentChange, AgentCreated, Answered, Asked, BuiltInRole, ChatAccess, ChatProfileSaved,
-    GroupCreated, KvChanged, Left, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
+    FileCreated, GroupCreated, KvChanged, Left, NamesSaved, NewAccount, NewAccountKeys, NewAgent,
     NewChatOptions, NewChatProfile, NewDevice, NewFile, NewGroup, NewGroupStart, NewInvitation,
     NewNames, NewPhoto, NewProfile, NewSession, NewSticker, NewTopicOptions, NewTopicProfile,
     ProfileSaved, Registered, Removed, RoleSet, Session, Storage, StoredFile, SyncFrom, TimesShown,
-    TopicAccess, TopicSaved, TopicsPut,
+    TopicAccess, TopicCreated, TopicSaved, TopicsPut,
 };
 
 pub const DIRECT_CREATE: &str = "direct.create";
@@ -724,6 +723,8 @@ pub struct App {
     pub stopping: watch::Sender<bool>,
     /// The relay's one byte budget for cached groups, `[limits] call_cache`, shared by every call.
     pub call_pool: moq_net::cache::Pool,
+    /// Serializes disk writes and progress checks for the same upload.
+    pub upload_locks: [tokio::sync::Mutex<()>; 64],
     /// The bundled sticker pack, checked at startup.
     pub default_pack: file::DefaultPack,
 }
@@ -2678,6 +2679,11 @@ async fn run_create_group(
             Err(refused(409, "username_taken", "That username is taken"))
         }
         GroupCreated::DeviceEnded => Err(refused(403, "device_ended", "That device has ended")),
+        GroupCreated::AgentOwner => Err(refused(
+            403,
+            "agent_cannot_own_chat",
+            "Ask the agent's owner to create this chat",
+        )),
     }
 }
 
@@ -3175,15 +3181,110 @@ pub async fn run_members(
     Ok(MemberListReply { member_list })
 }
 
-/// A new topic's id, kept for this account for 5 minutes, so its name can be sealed with it.
-pub async fn run_topic_id(app: &App, caller: &Caller, chat: Ulid) -> Result<TopicReply, Refused> {
-    let (session, _) = group_access(app, caller, chat).await?;
+/// Publishes the initial topic profile, settings, position and history together.
+pub async fn run_create_topic(
+    app: &App,
+    caller: &Caller,
+    input: CreateTopicBody,
+) -> Result<EmptyReply, Refused> {
+    let chat = input.chat;
+    let topic = input.topic;
+    let (session, access) = group_access(app, caller, chat).await?;
     check(app, caller, Need::MemberWith(chat, TOPIC_MANAGE)).await?;
-    let topic = new_id()?;
-    app.storage
-        .issue_topic(chat, session.account, topic, Ulid::now() + CHALLENGE_MS)
-        .await?;
-    Ok(TopicReply { topic })
+    let device = session.device()?;
+    if topic == GENERAL_TOPIC || input.profile.photo.is_some() || input.profile.sealed.0.is_empty()
+    {
+        return Err(refused(
+            400,
+            "bad_body",
+            "A new topic needs a sealed profile, and photos are added afterward",
+        ));
+    }
+    let Some(key) = app.storage.device_key(device).await? else {
+        return Err(refused(403, "device_ended", "That device has ended"));
+    };
+    let signature: [u8; 64] = fixed(&input.profile.signature, "signature")?;
+    let public = stored_key(&key.public_key)?;
+    if key.ended
+        || key.account != session.account
+        || verify_chat_profile(
+            &public,
+            &chat,
+            Some(topic),
+            &input.profile.sealed.0,
+            &signature,
+        )
+        .is_err()
+    {
+        return Err(refused(
+            403,
+            "bad_signature",
+            "That topic profile is not signed by its device",
+        ));
+    }
+    let request_hash = sha256(
+        &serde_json::to_vec(&input)
+            .map_err(|_| refused(400, "bad_body", "That topic could not be read"))?,
+    );
+    let options = new_topic_options(access.chat_type, input.options)?;
+    match app
+        .storage
+        .create_topic(
+            NewTopicProfile {
+                chat,
+                topic,
+                device,
+                account: session.account,
+                sealed: input.profile.sealed.0,
+                signature: signature.to_vec(),
+                photo: None,
+                photo_limit: 0,
+                now: app.storage.saved_now(),
+            },
+            options,
+            request_hash,
+            app.settings.limits.topics,
+        )
+        .await?
+    {
+        TopicCreated::Replay => Ok(EmptyReply {}),
+        TopicCreated::IdConflict => Err(refused(
+            409,
+            "topic_id_conflict",
+            "This topic ID belongs to an earlier creation",
+        )),
+        TopicCreated::TooMany => Err(refused(
+            409,
+            "too_many_topics",
+            "This chat has as many topics as it may",
+        )),
+        TopicCreated::NoAccess => Err(refused(
+            403,
+            "no_permission",
+            "You can no longer create topics here",
+        )),
+        TopicCreated::Saved {
+            event,
+            item,
+            topics,
+        } => {
+            topic_saved(
+                app,
+                chat,
+                TopicSaved::Saved {
+                    event: Some(*event),
+                    item,
+                    was_hidden: false,
+                    removed: Vec::new(),
+                },
+            )
+            .await?;
+            let members = app.storage.member_accounts(chat).await?;
+            app.hub
+                .deliver(&members, None, &ServerFrame::Topics { chat, topics });
+            Ok(EmptyReply {})
+        }
+    }
 }
 
 /// Whether topics show, and the live topics in order. One left out is removed with every message
@@ -3192,8 +3293,12 @@ pub async fn run_topics(
     app: &App,
     caller: &Caller,
     chat: Ulid,
-    topics: TopicsBody,
+    change: TopicsChange,
 ) -> Result<EmptyReply, Refused> {
+    let TopicsChange {
+        topics,
+        expected_topics,
+    } = change;
     let (session, _) = group_access(app, caller, chat).await?;
     check(app, caller, Need::MemberWith(chat, TOPIC_MANAGE)).await?;
     for (index, topic) in topics.topic_list.iter().enumerate() {
@@ -3206,14 +3311,23 @@ pub async fn run_topics(
         .put_topics(
             chat,
             session.account,
-            topics.on,
-            topics.topic_list.clone(),
+            TopicsChange {
+                topics: topics.clone(),
+                expected_topics,
+            },
             app.settings.limits.topics,
             Ulid::now(),
         )
         .await?
     {
         TopicsPut::Saved { event_list, .. } => event_list,
+        TopicsPut::Stale => {
+            return Err(refused(
+                409,
+                "topics_changed",
+                "The topic list changed. Review it before saving again",
+            ));
+        }
         TopicsPut::UnknownTopic => {
             return Err(refused(
                 404,
@@ -3434,6 +3548,18 @@ pub async fn run_topic_options(
     if topic == GENERAL_TOPIC && options.hidden {
         return Err(refused(400, "bad_body", "General cannot be hidden"));
     }
+    let checked = new_topic_options(access.chat_type, options)?;
+    let saved = app
+        .storage
+        .put_topic_options(chat, topic, session.account, checked, Ulid::now())
+        .await?;
+    topic_saved(app, chat, saved).await
+}
+
+fn new_topic_options(
+    chat_type: ChatType,
+    options: TopicOptionsBody,
+) -> Result<NewTopicOptions, Refused> {
     // A topic's 0 is off, even while its chat has slow mode on; none follows the chat's.
     if let Some(seconds) = options.slow_mode
         && seconds != 0
@@ -3441,7 +3567,7 @@ pub async fn run_topic_options(
     {
         return Err(refused(400, "bad_body", "That is not a slow mode"));
     }
-    let prefix = chat_prefix(access.chat_type);
+    let prefix = chat_prefix(chat_type);
     let mut allow = Vec::with_capacity(options.allow.len());
     let mut deny = Vec::with_capacity(options.deny.len());
     for (name, allowed) in options
@@ -3467,19 +3593,14 @@ pub async fn run_topic_options(
             deny.push(full);
         }
     }
-    let checked = NewTopicOptions {
+    Ok(NewTopicOptions {
         allow,
         deny,
         slow_mode: options.slow_mode,
         write: options.write,
         closed: options.closed,
         hidden: options.hidden,
-    };
-    let saved = app
-        .storage
-        .put_topic_options(chat, topic, session.account, checked, Ulid::now())
-        .await?;
-    topic_saved(app, chat, saved).await
+    })
 }
 
 /// A topic's sealed profile, by its moderators and the chat's owners and moderators, its photo one
@@ -4062,8 +4183,16 @@ pub async fn run_create_file(
             "That size does not fit those chunks",
         ));
     }
-    let id = new_id()?;
-    app.storage
+    if input.file == Ulid::ZERO {
+        return Err(refused(400, "bad_body", "An upload needs its own file ID"));
+    }
+    let id = input.file;
+    let request_hash = sha256(
+        &serde_json::to_vec(&(chat, &input))
+            .map_err(|_| refused(400, "bad_body", "The upload details could not be read"))?,
+    );
+    match app
+        .storage
         .create_file(NewFile {
             id,
             chat,
@@ -4073,9 +4202,24 @@ pub async fn run_create_file(
             chunks: input.chunks,
             device: session.device()?,
             now: Ulid::now(),
+            request_hash,
         })
-        .await?;
-    Ok(FileReply { file: id })
+        .await?
+    {
+        FileCreated::Saved => Ok(FileReply { file: id }),
+        FileCreated::Gone => Err(refused(
+            404,
+            "no_such_file",
+            "That upload is no longer available",
+        )),
+        FileCreated::IdConflict => Err(refused(
+            409,
+            "upload_id_conflict",
+            "This file ID belongs to an earlier upload",
+        )),
+        FileCreated::DeviceEnded => Err(refused(403, "device_ended", "That device has ended")),
+        FileCreated::NotMember => Err(refused(404, "not_member", "You are not in that chat")),
+    }
 }
 
 /// A chat's file the caller may see: they are in its chat, and it is not removed.
@@ -4101,26 +4245,42 @@ pub async fn run_put_chunk(
     n: u64,
     bytes: Vec<u8>,
 ) -> Result<FileStatusReply, Refused> {
+    let _upload = file::upload_lock(app, id).lock().await;
     let stored = visible_file(app, caller, id).await?;
     let session = caller.session()?;
     if stored.account != session.account {
         return Err(refused(403, "not_yours", "That file is someone else's"));
     }
-    if stored.used {
-        return Err(refused(409, "file_sent", "That file is already sent"));
-    }
-    if n >= stored.chunks || n > stored.received || n + 1 < stored.received {
+    if n >= stored.chunks || n > stored.received {
         return Err(refused(
             409,
             "chunk_out_of_order",
             "That chunk is not the next one",
         ));
     }
-    if bytes.len() as u64 != file::chunk_length(stored.size, stored.chunks, n) {
+    let length = file::chunk_length(stored.size, stored.chunks, n);
+    if bytes.len() as u64 != length {
         return Err(refused(400, "bad_chunk", "That chunk is not its length"));
     }
-    file::write_chunk(app, stored.chat, id, n, &bytes).await?;
-    app.storage.file_received(id, n).await?;
+    if n < stored.received {
+        let saved = file::read_chunk(app, stored.chat, id, n, length).await?;
+        if saved != bytes {
+            return Err(refused(
+                409,
+                "chunk_changed",
+                "This chunk differs from the one already uploaded",
+            ));
+        }
+    } else {
+        file::write_chunk(app, stored.chat, id, n, &bytes).await?;
+        if !app.storage.file_received(id, n).await? {
+            return Err(refused(
+                404,
+                "no_such_file",
+                "That upload is no longer available",
+            ));
+        }
+    }
     Ok(FileStatusReply {
         size: stored.size,
         chunks: stored.chunks,
@@ -5169,6 +5329,15 @@ pub async fn run_frame(
             );
             return Some(answer_of(reference, result));
         }
+        ClientFrame::CreateTopic { reference, topic } => {
+            let result = operation!("CreateTopic", "create_topic", async {
+                run_create_topic(app, &caller, *topic.clone()).await?;
+                Ok(ServerFrame::Done {
+                    reference: *reference,
+                })
+            });
+            return Some(answer_of(*reference, result));
+        }
         ClientFrame::OwnershipOfferStatus {
             reference,
             chat,
@@ -5550,26 +5719,24 @@ pub async fn run_frame(
             });
             return Some(answer_of(reference, result));
         }
-        ClientFrame::TopicId { reference, chat } => {
-            let (reference, chat) = (*reference, *chat);
-            let result = operation!("TopicId", "topic_id", async {
-                let reply = run_topic_id(app, &caller, chat).await?;
-                Ok(ServerFrame::TopicId {
-                    reference,
-                    chat,
-                    topic: reply.topic,
-                })
-            });
-            return Some(answer_of(reference, result));
-        }
         ClientFrame::Topics {
             reference,
             chat,
             topics,
+            expected_topics,
         } => {
             let (reference, chat, topics) = (*reference, *chat, topics.clone());
             let result = operation!("Topics", "topics", async {
-                run_topics(app, &caller, chat, topics).await?;
+                run_topics(
+                    app,
+                    &caller,
+                    chat,
+                    TopicsChange {
+                        topics,
+                        expected_topics: expected_topics.clone(),
+                    },
+                )
+                .await?;
                 Ok(ServerFrame::Done { reference })
             });
             return Some(answer_of(reference, result));
@@ -6307,13 +6474,6 @@ async fn members(State(app): Shared, headers: HeaderMap, Path(id): Path<String>)
     respond(operation!("Members", "members", async {
         let caller = caller_of(&app, &headers).await?;
         run_members(&app, &caller, path_id(&id)?).await
-    }))
-}
-
-async fn topic_id(State(app): Shared, headers: HeaderMap, Path(id): Path<String>) -> Response {
-    respond(operation!("TopicId", "topic_id", async {
-        let caller = caller_of(&app, &headers).await?;
-        run_topic_id(&app, &caller, path_id(&id)?).await
     }))
 }
 
@@ -7237,7 +7397,6 @@ fn router(app: Arc<App>, www: &FilePath) -> Router {
         )
         .route("/api/v1/chats/{id}/invitations", post(invite))
         .route("/api/v1/chats/{id}/invitation", post(invite_answer))
-        .route("/api/v1/chats/{id}/topics/id", post(topic_id))
         .route("/api/v1/chats/{id}/members", get(members))
         .route("/api/v1/chats/{id}/topics", put(put_topics))
         .route("/api/v1/chats/{id}/profile", put(put_chat_profile))
@@ -7590,6 +7749,7 @@ pub async fn serve(settings: Settings) -> Result<(), ServeError> {
         hub: Hub::default(),
         stopping,
         call_pool,
+        upload_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         default_pack,
     });
     captcha::start_sweep(Arc::clone(&app));

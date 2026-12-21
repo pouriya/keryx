@@ -121,6 +121,43 @@ fn features_say_whether_registration_and_a_captcha_are_on() {
 }
 
 #[test]
+fn operator_provisioning_rolls_back_the_account_role_and_folder_if_the_setup_link_fails() {
+    let server = Server::start("", "");
+    let db = rusqlite::Connection::open(server.path("keryx.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_setup BEFORE INSERT ON account_setup
+         BEGIN SELECT RAISE(ABORT, 'test late account failure'); END;",
+    )
+    .unwrap();
+    let body = json!({"username": "rollback_user", "admin": true});
+    let create = || {
+        server.call(
+            "POST",
+            "/api/v1/accounts",
+            Some(OPERATOR_TOKEN),
+            Some(&body),
+        )
+    };
+    refused(create(), 500, "internal");
+
+    let count = |table: &str| {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    for table in ["account", "account_role", "folder", "account_setup"] {
+        assert_eq!(count(table), 0, "{table}");
+    }
+    db.execute_batch("DROP TRIGGER fail_setup;").unwrap();
+    let (status, reply) = create();
+    assert_eq!(status, 200, "{reply}");
+    for table in ["account", "account_role", "folder", "account_setup"] {
+        assert_eq!(count(table), 1, "{table}");
+    }
+}
+
+#[test]
 fn a_new_server_is_closed_and_an_operator_makes_accounts() {
     let server = Server::start("", "");
     let body = json!({"username": "sara_x", "password": PASSWORD});

@@ -11,7 +11,6 @@ use common::{
 };
 use keryx_agent::store::{OutgoingRow, OutgoingState, Store};
 use keryx_core::client::Command;
-use keryx_core::protocol::TopicName;
 use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1271,112 +1270,103 @@ show(search.message_list("whale", chat="01JC0000000000000000000000"))
 }
 
 #[test]
-fn groups_are_made_and_run_from_scripts() {
+fn group_proposals_require_owner_acceptance_and_return_the_moderated_chat_to_the_agent() {
     let mut world = World::start_with(
-        scripted(some(&[
-            r#"
-made = keryx.create("group", "team_group", name="Team", bio="Our team")
-show(made)
-g = made[0]["chat"]
-keryx.add(g, ["owner"])
-show(keryx.send(g, "hello team"))
+        scripted(vec![
+            Some(
+                r#"
+show(keryx.create("group", "team_group", name="Team", bio="Our team", topics=True,
+    options={"reactions": False, "slow_mode": "10s"}))
+show(keryx.chat_list(type="group"))
+show(keryx.create("room", "Nope"))
+"#
+                .to_string(),
+            ),
+            None,
+            Some(
+                r#"
+g = keryx.chat_list(type="group")[0]["chat_list"][0]["id"]
+show(keryx.chat(g))
 show(keryx.member_list(g))
-show(keryx.role(g, "owner", "moderator"))
-show(keryx.topics(g, True))
+show(keryx.send(g, "hello team"))
 t = keryx.topic_create(g, "Plans")
 show(t)
-show(keryx.send(g, "the plan", topic=t[0]["topic"]))
-show(keryx.chat_options(g, reactions=False, slow_mode="10s"))
-show(keryx.role(g, "owner", "king"))
-show(keryx.create("room", "Nope"))
-"#,
-            r#"
-g = [c for c in keryx.chat_list(type="group")[0]["chat_list"]][0]["id"]
-show(keryx.chat(g))
-show(keryx.member_list(g, role="moderator"))
 show(keryx.history_list(g))
 show(keryx.message_list(g, topic="general"))
-"#,
-        ])),
+"#
+                .to_string(),
+            ),
+        ]),
         "",
         "",
         "group.create",
     );
-    let steps = world.steps("make a group", 2);
-    let step = &steps[0];
-    let group = step.value(0)["chat"].as_str().unwrap().to_string();
-    assert!(step.value(1)["seq"].as_u64().is_some());
-    let members = step.value(2);
-    let mut roles = Vec::new();
-    for member in members["member_list"].as_array().unwrap() {
-        roles.push(format!(
-            "{} {} {}",
-            member["username"].as_str().unwrap(),
-            member["role"].as_str().unwrap(),
-            member["agent"]
-        ));
-    }
-    roles.sort();
-    assert_eq!(roles, ["helper_agent owner true", "owner member false"]);
-    for n in [3, 4, 6, 7] {
-        step.value(n);
-    }
-    let topic = step.value(5)["topic"].as_str().unwrap().to_string();
-    assert_eq!(step.code(8), "bad_argument");
-    assert_eq!(step.code(9), "bad_argument");
-    assert!(
-        !step.actions_of("keryx.create").is_empty(),
-        "{:?}",
-        step.actions
-    );
+    let direct = world.chat.clone();
+    let steps = world.steps("propose a group", 1);
+    let proposed = steps[0].value(0);
+    assert_eq!(proposed["chat"], direct);
+    let seq = proposed["seq"].as_u64().unwrap();
+    assert_eq!(steps[0].value(1)["chat_list"], json!([]));
+    assert_eq!(steps[0].code(2), "bad_argument");
+    let received = world.owner.pump_until(&format!("msg {direct} {seq} "));
+    assert!(received.contains("kind=Some(Suggestion)"), "{received}");
 
-    let step = &steps[1];
+    world
+        .owner
+        .send(&format!("accept_suggestion {seq} restart_before_add"));
+    world.owner.expect("restarted_before_add");
+    let result = world.owner.expect("accepted ");
+    let group = result.trim_start_matches("accepted ").to_string();
+    let requests = world.llm.wait_for(4);
+    let wake = common::events_of(&requests[2]).unwrap();
+    let event = &wake["group_list"][0]["event_list"][0];
+    assert_eq!(event["event"], "ack", "{wake}");
+    assert_eq!(event["message"]["ack"]["chat"], group, "{wake}");
+    assert_eq!(event["message"]["ack"]["suggestion"], seq, "{wake}");
+    let step = step_of(&tool_output(&requests[3]));
     let chat = step.value(0);
     assert_eq!(chat["id"], group);
     assert_eq!(chat["type"], "group");
     assert_eq!(chat["name"], "Team");
     assert_eq!(chat["bio"], "Our team");
     assert_eq!(chat["topics_on"], true);
-    assert_eq!(chat["role"], "owner");
+    assert_eq!(chat["role"], "moderator");
     assert_eq!(chat["options"]["reactions"], false);
     assert_eq!(chat["slow_mode"], "10s");
-    assert!(
-        chat["topic_list"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["id"] == topic && item["name"] == "Plans"),
-        "{chat}"
+    let mut roles = step.value(1)["member_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| format!("{} {}", member["username"], member["role"]))
+        .collect::<Vec<_>>();
+    roles.sort();
+    assert_eq!(
+        roles,
+        [r#""helper_agent" "moderator""#, r#""owner" "owner""#]
     );
-    let moderators = step.value(1);
-    assert_eq!(moderators["member_list"].as_array().unwrap().len(), 1);
-    assert_eq!(moderators["member_list"][0]["username"], "owner");
+    assert!(step.value(2)["seq"].as_u64().is_some());
+    assert!(step.value(3)["topic"].as_str().is_some());
+    assert!(!step.value(4)["history_list"].as_array().unwrap().is_empty());
+    let general = texts(step.value(5));
     assert!(
-        !step.value(2)["history_list"].as_array().unwrap().is_empty(),
-        "{}",
-        step.text
+        general.iter().any(|text| text == "hello team"),
+        "{general:?}"
     );
-    let general = texts(step.value(3));
-    assert!(general.contains(&"hello team".to_string()), "{general:?}");
-    assert!(!general.contains(&"the plan".to_string()), "{general:?}");
-
-    // The owner was put straight in and reads the agent's messages there.
-    world.owner.pump_until(&format!("ready {group}"));
     world.owner.pump_until(&format!("msg {group} "));
 
-    // Recover a topic creation saved before core could ask for the server ID.
-    world.agent.wait_log("\"message\":\"a wake ended\"", 1);
+    // Recover a topic creation saved locally before core could publish it.
+    world.agent.wait_log(r#""message":"a wake ended""#, 1);
     world.agent.kill();
     let chat = Ulid::parse(&group).unwrap();
-    let draft = Ulid::new().unwrap();
-    let command = Command::Topics {
+    let topic = Ulid::new().unwrap();
+    let command = Command::CreateTopic {
         chat,
-        on: true,
-        topic_list: vec![TopicName {
-            id: draft,
-            name: "After restart".to_string(),
-            place: 1,
-        }],
+        topic,
+        name: "After restart".to_string(),
+        bio: None,
+        link_list: Vec::new(),
+        rules: None,
+        options: Default::default(),
     };
     {
         let store = Store::open(&world.agent.directory).unwrap();
@@ -1389,7 +1379,7 @@ show(keryx.message_list(g, topic="general"))
                     n: Some(0),
                     chat: Some(chat),
                     command: serde_json::to_value(command).unwrap(),
-                    new_ids: vec![draft],
+                    new_ids: Vec::new(),
                     client_at: Ulid::now(),
                     state: OutgoingState::Queued,
                     seq: None,

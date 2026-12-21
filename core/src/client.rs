@@ -43,20 +43,20 @@ use crate::protocol::{
     ChallengeBody, ChallengeReply, ChatAction, ChatDevice, ChatDeviceListReply, ChatEvent,
     ChatFolders, ChatItem, ChatOptions, ChatProfileBody, ChatProfileItem, ChatProfilePlain,
     ChatReply, ChatRole, ChatType, ClaimBody, ClientFrame, CommitAction, ContentKind, CountReply,
-    CreateAgentBody, CreateChatBody, CreateFileBody, CreateGroupBody, CreatedAgentReply,
-    DeviceProof, DeviceReply, DevicesReply, DraftBody, DraftItem, EmptyReply, FeaturesReply,
-    FileReply, FileStatusReply, FindableBody, FindableItem, FolderItem, FolderSuggestion,
-    FoundChat, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem, InvitationPlain,
-    InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply, KeyPackagesBody, Kind,
-    KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem, MemberItem,
-    MemberListReply, MessageFrame, NamesBody, OwnershipInvite, OwnershipOfferChat, PhotoReply,
-    PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink, ProfilePhoto,
-    ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody, RegisterDeviceBody,
-    RequestItem, RequestListReply, RequestState, ScriptClaim, ScriptClaimAction, SendFrame,
-    ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile, StickerListReply, StickerPack,
-    Suggestion, SyncPosition, TimesItem, TopicItem, TopicName, TopicOptionsBody, TopicProfileItem,
-    TopicProfilePlain, TopicsBody, UpdateAgentBody, VersionReply, WelcomeItem, WrapEntry, WrapItem,
-    WrapListReply, call_text_header,
+    CreateAgentBody, CreateChatBody, CreateChatSuggestion, CreateFileBody, CreateGroupBody,
+    CreateTopicBody, CreatedAgentReply, DeviceProof, DeviceReply, DevicesReply, DraftBody,
+    DraftItem, EmptyReply, FeaturesReply, FileReply, FileStatusReply, FindableBody, FindableItem,
+    FolderItem, FolderSuggestion, FoundChat, GENERAL_TOPIC, GroupInfoReply, Header, InvitationItem,
+    InvitationPlain, InvitationShown, InviteStatement, KeyPackageItem, KeyPackageListReply,
+    KeyPackagesBody, Kind, KvChange, KvItem, LineAction, LineBody, LoginBody, LoginReply, MarkItem,
+    MemberItem, MemberListReply, MessageFrame, NamesBody, OwnershipInvite, OwnershipOfferChat,
+    PhotoReply, PresenceItem, ProfileBody, ProfileKeyItem, ProfileKeyShare, ProfileLink,
+    ProfilePhoto, ProfileReply, PutProfileBody, Question, RefusedReply, RegisterBody,
+    RegisterDeviceBody, RequestItem, RequestListReply, RequestState, ScriptClaim,
+    ScriptClaimAction, SendFrame, ServerFrame, SetupBody, SetupReply, SignedBody, SignedProfile,
+    StickerListReply, StickerPack, Suggestion, SyncPosition, TimesItem, TopicItem, TopicName,
+    TopicOptionsBody, TopicProfileItem, TopicProfilePlain, TopicsBody, UpdateAgentBody,
+    VersionReply, WelcomeItem, WrapEntry, WrapItem, WrapListReply, call_text_header,
 };
 use crate::queue::{
     InboxPriority, InboxRecord, Level, OutboxPriority, OutboxRecord, Queue, Target,
@@ -1079,9 +1079,16 @@ pub enum Command {
         chat: Ulid,
         accept: bool,
     },
-    /// A new topic's id, answered as [`Event::TopicId`], to be named in [`Command::Topics`].
-    TopicId {
+    /// Creates a topic with its complete initial profile and settings.
+    CreateTopic {
         chat: Ulid,
+        topic: Ulid,
+        name: String,
+        bio: Option<String>,
+        link_list: Vec<ProfileLink>,
+        rules: Option<String>,
+        #[serde(default)]
+        options: TopicOptionsBody,
     },
     /// A group's or channel's members and their roles, answered as [`Event::Members`]. Asked when
     /// its members screen opens; the platform keeps it current from the chat's events.
@@ -1096,11 +1103,13 @@ pub enum Command {
         event_list: Vec<ChatEvent>,
     },
     /// Whether topics show, and the live topics with their names, in order. A topic left out is
-    /// removed with everything in it. Its names go into the chat's sealed profile.
+    /// removed with everything in it. Renames update the topics' sealed profiles.
     Topics {
         chat: Ulid,
         on: bool,
         topic_list: Vec<TopicName>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_topics: Option<Vec<Ulid>>,
     },
     /// A group's or channel's name, bio, links and rules, sealed under its key with its topics'
     /// names.
@@ -1116,7 +1125,7 @@ pub enum Command {
         rules: Option<String>,
     },
     /// A topic's bio, links and rules, General's under `GENERAL_TOPIC`, sealed under the chat's
-    /// profile key, keeping its photo. Its name stays in the chat's topic list.
+    /// profile key, keeping its name and photo.
     TopicProfile {
         chat: Ulid,
         topic: Ulid,
@@ -1469,7 +1478,7 @@ pub enum Input {
         command: Box<Command>,
         #[serde(default)]
         depends_on: Vec<Ulid>,
-        /// Folder or topic ids from the editor that still need a server id.
+        /// Folder ids from the editor that still need a server id.
         #[serde(default)]
         new_ids: Vec<Ulid>,
     },
@@ -2408,11 +2417,6 @@ pub enum Event {
         chat: Ulid,
         member_list: Vec<MemberItem>,
     },
-    /// The answer to [`Command::TopicId`].
-    TopicId {
-        chat: Ulid,
-        topic: Ulid,
-    },
     /// A group's or channel's topics changed, with their names as its profile has them.
     Topics {
         chat: Ulid,
@@ -2501,6 +2505,8 @@ pub struct ShownChatProfile {
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify), tsify(missing_as_null))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShownTopicProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub bio: Option<String>,
     pub link_list: Vec<ProfileLink>,
     pub rules: Option<String>,
@@ -3036,6 +3042,7 @@ struct Upload {
 #[derive(Serialize, Deserialize)]
 struct UpFile {
     handle: u64,
+    allocation: Ulid,
     info: FileInfo,
     /// The next chunk to read and put.
     next: u64,
@@ -3059,6 +3066,7 @@ pub struct AttachmentSource {
 #[derive(Clone, Serialize, Deserialize)]
 struct UploadFile {
     job: Ulid,
+    allocation: Ulid,
     info: FileInfo,
     staged: bool,
     digests: Vec<[u8; 32]>,
@@ -3222,7 +3230,6 @@ enum Waiting {
     /// A `kv_set` frame: the change in flight.
     KvSet,
     /// A new topic's id.
-    TopicId,
     OutboxId {
         draft: Ulid,
     },
@@ -3493,6 +3500,7 @@ fn durable_frame(frame: &ClientFrame) -> bool {
     matches!(
         frame,
         ClientFrame::CreateGroup { .. }
+            | ClientFrame::CreateTopic { .. }
             | ClientFrame::Seen { .. }
             | ClientFrame::Draft { .. }
             | ClientFrame::ChatFolders { .. }
@@ -3507,7 +3515,6 @@ fn durable_frame(frame: &ClientFrame) -> bool {
             | ClientFrame::JoinDecline { .. }
             | ClientFrame::Invite { .. }
             | ClientFrame::InviteAnswer { .. }
-            | ClientFrame::TopicId { .. }
             | ClientFrame::Topics { .. }
             | ClientFrame::ChatProfile { .. }
             | ClientFrame::ChatOptions { .. }
@@ -3535,6 +3542,7 @@ fn management_scope(command: &Command) -> Option<Option<Ulid>> {
         | Command::DeclineAsk { chat, .. }
         | Command::AnswerInvite { chat, .. }
         | Command::Topics { chat, .. }
+        | Command::CreateTopic { chat, .. }
         | Command::ChatProfile { chat, .. }
         | Command::TopicProfile { chat, .. }
         | Command::TopicPhoto { chat, .. }
@@ -3727,6 +3735,21 @@ impl ManagementAttempt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ChatSuggestionStep {
+    Create,
+    AddMember,
+    SetModerator,
+    Acknowledge,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ChatSuggestionProgress {
+    group: Ulid,
+    agent: Ulid,
+    step: ChatSuggestionStep,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct OutboxPayload {
     order: u64,
@@ -3741,6 +3764,8 @@ struct OutboxPayload {
     allocated: BTreeMap<Ulid, Ulid>,
     key_plan: Option<Plan>,
     after_folders: Option<(Ulid, Ack)>,
+    #[serde(default)]
+    chat_suggestion: Option<ChatSuggestionProgress>,
     retry: usize,
     reconcile_at: Option<i64>,
     #[serde(default)]
@@ -3762,6 +3787,20 @@ struct OutboxSaved {
 }
 
 impl OutboxEntry {
+    fn action_chat(&self) -> Option<Ulid> {
+        match self.payload.chat_suggestion {
+            Some(progress)
+                if matches!(
+                    progress.step,
+                    ChatSuggestionStep::AddMember | ChatSuggestionStep::SetModerator
+                ) =>
+            {
+                Some(progress.group)
+            }
+            _ => self.record.chat,
+        }
+    }
+
     fn open(device: &Device, hostname: &str, record: OutboxRecord) -> Option<Self> {
         let plain = device
             .outbox_payload(hostname, record.id, &record.sealed.0, true)
@@ -4374,6 +4413,12 @@ fn checked_chat_profile(mut profile: ChatProfilePlain) -> Result<ChatProfilePlai
 fn checked_topic_profile(
     mut profile: TopicProfilePlain,
 ) -> Result<TopicProfilePlain, &'static str> {
+    if let Some(name) = profile.name.as_mut() {
+        *name = name.trim().to_string();
+        if !(1..=TOPIC_NAME_CHARS).contains(&name.chars().count()) {
+            return Err("A topic's name is 1 to 32 characters");
+        }
+    }
     profile.bio = profile
         .bio
         .map(|bio| bio.trim().to_string())
@@ -6029,6 +6074,7 @@ impl Client {
                 };
                 uploads.push(UploadFile {
                     job,
+                    allocation: job,
                     info,
                     staged: false,
                     digests: Vec::new(),
@@ -6058,6 +6104,7 @@ impl Client {
                 allocated: resolved.allocated,
                 key_plan: None,
                 after_folders: None,
+                chat_suggestion: None,
                 retry: 0,
                 reconcile_at: None,
                 uploads,
@@ -7541,6 +7588,37 @@ impl Client {
                 if let Err(error) = suggestion.check() {
                     return self.error("bad_suggestion", &error.to_string());
                 }
+                if let Suggestion::CreateChat(request) = &suggestion {
+                    let owner = self
+                        .account
+                        .and_then(|me| self.accounts.get(&me))
+                        .and_then(|info| info.owner);
+                    let direct = owner.is_some_and(|owner| {
+                        self.chats.get(&chat).is_some_and(|state| {
+                            state.chat_type == Some(ChatType::Direct)
+                                && state.member_list.contains(&owner)
+                        })
+                    });
+                    if !direct || topic.is_some() || thread.is_some() {
+                        return self.error(
+                            "no_permission",
+                            "Send the creation suggestion to the agent's owner",
+                        );
+                    }
+                    let profile = ChatProfilePlain {
+                        name: request
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| request.username.clone()),
+                        bio: request.bio.clone(),
+                        rules: request.rules.clone(),
+                        link_list: request.link_list.clone(),
+                        ..ChatProfilePlain::default()
+                    };
+                    if let Err(message) = checked_chat_profile(profile) {
+                        return self.error("bad_profile", message);
+                    }
+                }
                 let fields = match serde_json::to_string(&suggestion) {
                     Ok(fields) => fields,
                     Err(_) => return self.error("internal", "Could not write the suggestion"),
@@ -7565,6 +7643,7 @@ impl Client {
                 suggestion,
             } => match suggestion {
                 Suggestion::Folder(folder) => self.accept(chat, seq, folder, None),
+                Suggestion::CreateChat(request) => self.accept_chat_suggestion(chat, seq, *request),
                 Suggestion::Unknown => {
                     self.error("bad_suggestion", "This suggestion needs a newer keryx")
                 }
@@ -7576,6 +7655,7 @@ impl Client {
                     accepted: false,
                     created: None,
                     left: None,
+                    chat: None,
                 },
             ),
             Command::Stickers => self.get("/api/v1/stickers".to_string(), Asked::Stickers),
@@ -7888,16 +7968,67 @@ impl Client {
                     }
                 }
             }
-            Command::TopicId { chat } => {
+            Command::CreateTopic {
+                chat,
+                topic,
+                name,
+                bio,
+                link_list,
+                rules,
+                options,
+            } => {
+                let profile = TopicProfilePlain {
+                    name: Some(name),
+                    bio,
+                    link_list,
+                    rules,
+                    photo: None,
+                };
+                let profile = match checked_topic_profile(profile) {
+                    Ok(profile) => profile,
+                    Err(message) => return self.error("bad_topic", message),
+                };
+                if topic == GENERAL_TOPIC {
+                    return self.error("bad_topic", "A new topic needs its own ID");
+                }
+                let Some(device) = self.device.as_ref() else {
+                    return self.error("no_device", "This client has no device");
+                };
+                let Ok(plain) = serde_json::to_vec(&profile) else {
+                    return self.error("bad_profile", "The topic could not be written");
+                };
+                let (sealed, signature) = match device.seal_chat_profile(chat, Some(topic), &plain)
+                {
+                    Ok(sealed) => sealed,
+                    Err(error) => return self.error("seal_failed", &error.to_string()),
+                };
                 let reference = reference();
-                let frame = ClientFrame::TopicId { reference, chat };
-                self.ask_done(frame, reference, Waiting::TopicId);
+                self.ask_done(
+                    ClientFrame::CreateTopic {
+                        reference,
+                        topic: Box::new(CreateTopicBody {
+                            chat,
+                            topic,
+                            options,
+                            profile: ChatProfileBody {
+                                sealed: Bytes(sealed),
+                                signature: Bytes(signature.to_vec()),
+                                photo: None,
+                            },
+                        }),
+                    },
+                    reference,
+                    Waiting::Done,
+                );
             }
             Command::Topics {
                 chat,
                 on,
                 topic_list,
-            } => self.set_topics(chat, on, topic_list),
+                expected_topics,
+            } => {
+                self.set_topics(chat, on, topic_list, expected_topics);
+            }
             Command::ChatProfile {
                 chat,
                 name,
@@ -7922,6 +8053,11 @@ impl Client {
                 rules,
             } => {
                 let mut profile = match checked_topic_profile(TopicProfilePlain {
+                    name: self
+                        .chats
+                        .get(&chat)
+                        .and_then(|state| state.topic_profiles.get(&topic))
+                        .and_then(|(profile, _)| profile.name.clone()),
                     bio,
                     link_list,
                     photo: None,
@@ -9103,6 +9239,7 @@ impl Client {
                             return self.pause_upload(local, "bad_files");
                         };
                         let body = CreateFileBody {
+                            file: file.allocation,
                             kind: file.info.kind,
                             size,
                             chunks: file.info.chunks,
@@ -9231,7 +9368,11 @@ impl Client {
                     let Ok(key) = file::new_key() else {
                         return self.pause_upload(local, "seal_failed");
                     };
+                    let Ok(allocation) = Ulid::new() else {
+                        return self.pause_upload(local, "internal");
+                    };
                     self.change_upload(local, |file| {
+                        file.allocation = allocation;
                         file.info.id = Ulid::ZERO;
                         file.info.key = Bytes(key.to_vec());
                         file.received = 0;
@@ -9321,7 +9462,10 @@ impl Client {
             401 => return self.session_gone(),
             _ if code == "device_ended" => return self.ended(),
             0 | 429 | 500..=599 => return self.upload_retry_later(local, &code),
-            404 if !matches!(request, UploadHttp::Create) && code == "no_such_file" => {
+            404 if code == "no_such_file" => {
+                if matches!(request, UploadHttp::Create) {
+                    self.change_upload(local, |file| file.info.id = file.allocation);
+                }
                 self.upload_phase(local, UploadPhase::VerifyExpired);
                 return;
             }
@@ -9338,7 +9482,7 @@ impl Client {
             else {
                 return self.pause_upload(local, "bad_reply");
             };
-            if id == Ulid::ZERO {
+            if id != file.allocation {
                 return self.pause_upload(local, "bad_reply");
             }
             self.change_upload(local, |file| {
@@ -9969,8 +10113,12 @@ impl Client {
                 Ok(info) => info,
                 Err(error) => return self.error("internal", &error.to_string()),
             };
+            let Ok(allocation) = Ulid::new() else {
+                return self.error("internal", "An upload ID could not be made");
+            };
             files.push(UpFile {
                 handle: spec.handle,
+                allocation,
                 info,
                 next: 0,
             });
@@ -10039,6 +10187,7 @@ impl Client {
             return self.get(path, Asked::UploadStatus { upload });
         }
         let body = CreateFileBody {
+            file: current.allocation,
             kind: current.info.kind,
             size: file::sealed_size(current.info.size),
             chunks: current.info.chunks,
@@ -10055,6 +10204,9 @@ impl Client {
         let Some(current) = going.files.get_mut(going.current) else {
             return;
         };
+        if id != current.allocation {
+            return self.upload_stopped(upload, "bad_reply");
+        }
         current.info.id = id;
         let (handle, total) = (current.handle, current.info.chunks);
         self.event(Event::Progress {
@@ -11318,7 +11470,7 @@ impl Client {
                         };
                         let local = self.queue.reserve_id();
                         if let Some(attempt) = &entry.payload.signed {
-                            if Some(attempt.frame.chat) != entry.record.chat
+                            if Some(attempt.frame.chat) != entry.action_chat()
                                 || (attempt.frame.kind == Kind::Commit) != attempt.plan.is_some()
                             {
                                 return self.storage_failed(StorageError::Corrupt);
@@ -12030,7 +12182,7 @@ impl Client {
         }
         if let Some(storage) = self.storage.as_ref() {
             for entry in storage.outbox.values() {
-                let Some(chat) = entry.record.chat else {
+                let Some(chat) = entry.action_chat() else {
                     continue;
                 };
                 let Some(plan) = entry.payload.key_plan.as_ref() else {
@@ -12491,6 +12643,20 @@ impl Client {
                     self.session_gone();
                 }
                 (_, "device_ended", _) => self.ended(),
+                (_, "no_key_packages", Asked::AddClaim { .. })
+                    if self
+                        .outbox(local)
+                        .is_some_and(|entry| entry.payload.chat_suggestion.is_some()) =>
+                {
+                    self.retry_management(local, code, None);
+                }
+                (_, "invite_needed", Asked::AddClaim { .. })
+                    if self
+                        .outbox(local)
+                        .is_some_and(|entry| entry.payload.chat_suggestion.is_some()) =>
+                {
+                    self.set_outbox_status(local, OutboxStatus::Failed { code });
+                }
                 (_, "invite_needed", Asked::AddClaim { chat, account, .. }) => {
                     if let Some(OutboxIntent::User { command, .. }) =
                         self.outbox(local).map(|entry| &entry.payload.intent)
@@ -12623,9 +12789,9 @@ impl Client {
         let current = self.frame_evidence(&frame);
         let decision = match &mut frame {
             ClientFrame::CreateGroup { .. }
+            | ClientFrame::CreateTopic { .. }
             | ClientFrame::Seen { .. }
-            | ClientFrame::FolderId { .. }
-            | ClientFrame::TopicId { .. } => Recovery::Retry,
+            | ClientFrame::FolderId { .. } => Recovery::Retry,
             ClientFrame::Draft { draft, .. } => {
                 let wanted = serde_json::to_value(draft).ok();
                 check_evidence(base, current, wanted)
@@ -12783,6 +12949,8 @@ impl Client {
             let previous = current.clone();
             if photo_only {
                 current.photo = wanted.photo;
+            } else if topics_only {
+                current.name = wanted.name;
             } else {
                 current.bio = wanted.bio;
                 current.link_list = wanted.link_list;
@@ -12808,8 +12976,6 @@ impl Client {
             let previous = current.clone();
             if photo_only {
                 current.photo = wanted.photo;
-            } else if topics_only {
-                current.topic_list = wanted.topic_list;
             } else {
                 current.name = wanted.name;
                 current.bio = wanted.bio;
@@ -13245,7 +13411,8 @@ impl Client {
                 OutboxStatus::Retrying { at, .. } => at <= self.now,
                 _ => false,
             })
-            .filter(|(_, entry)| entry.record.chat.is_none_or(|chat| {
+            .filter(|(_, entry)| {
+                entry.action_chat().is_none_or(|chat| {
                 !self.syncing(chat)
                 && !self.in_flight.values().any(|attempt| attempt.frame.chat == chat && attempt.plan.is_some())
                 && entry.payload.key_plan.as_ref().is_none_or(|plan| self.chats.get(&chat).is_some_and(|state| {
@@ -13255,11 +13422,12 @@ impl Client {
                 && (entry.record.priority == OutboxPriority::Keys || self.chats.get(&chat).is_none_or(|state| {
                     !state.joining && !state.rotating && !state.catching_up && !state.repairing && state.plan_list.is_empty()
                 }))
-            }))
+                })
+            })
             .filter(|(_, entry)| !matches!(&entry.payload.intent,
                 OutboxIntent::User { command, .. } if matches!(command.as_ref(), Command::Kv { .. }) && !self.kv_ready))
             .filter(|(_, entry)| !storage.outbox.values().any(|active| {
-                active.record.id != entry.record.id && active.record.chat == entry.record.chat
+                active.record.id != entry.record.id && active.action_chat() == entry.action_chat()
                     && active.payload.status == OutboxStatus::Attempting
                     && !active.payload.management.is_empty()
                     && !matches!(&entry.payload.intent, OutboxIntent::User { command, .. } if message_intent(command).is_some())
@@ -13274,7 +13442,8 @@ impl Client {
             return true;
         }
         self.building_outbox = Some(local);
-        if let (Some(chat), Some(plan)) = (chat, plan) {
+        let key_chat = self.outbox(local).and_then(OutboxEntry::action_chat);
+        if let (Some(chat), Some(plan)) = (key_chat, plan) {
             self.send_commit(local, chat, plan);
             self.building_outbox = None;
             return true;
@@ -13367,12 +13536,6 @@ impl Client {
                 {
                     ClientFrame::FolderId { reference }
                 }
-                Command::Topics {
-                    chat, topic_list, ..
-                } if topic_list.iter().any(|topic| topic.id == draft) => ClientFrame::TopicId {
-                    reference,
-                    chat: *chat,
-                },
                 _ => return self.error("bad_draft_id", "That local id is missing from the update"),
             };
             self.ask(frame, reference, Waiting::OutboxId { draft });
@@ -13418,32 +13581,6 @@ impl Client {
                 *default = mapped(*default);
                 for folder in folder_list {
                     folder.id = mapped(folder.id);
-                }
-            }
-            Command::Topics {
-                chat,
-                on,
-                topic_list,
-            } => {
-                if !new_ids.is_empty() {
-                    // A draft ID belongs to a topic creation. Use the synced list so creation
-                    // cannot remove or rename an existing topic from an older form.
-                    let additions: Vec<_> = topic_list
-                        .iter()
-                        .filter(|topic| new_ids.contains(&topic.id))
-                        .cloned()
-                        .collect();
-                    let Some(current) =
-                        self.chats.get(chat).and_then(|state| state.topics.as_ref())
-                    else {
-                        return self.error("not_joined", "This chat's topic list is not known yet");
-                    };
-                    *on = current.on;
-                    *topic_list = self.named_topics(*chat, &current.topic_list);
-                    topic_list.extend(additions);
-                }
-                for topic in topic_list {
-                    topic.id = mapped(topic.id);
                 }
             }
             Command::TopicProfile { topic, .. }
@@ -13890,7 +14027,13 @@ impl Client {
                 }
                 if adding.is_empty() {
                     self.queue.confirm(local, 0);
-                    self.set_outbox_status(local, OutboxStatus::Succeeded { seq: None });
+                    if !self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::AddMember,
+                        ChatSuggestionStep::SetModerator,
+                    ) {
+                        self.set_outbox_status(local, OutboxStatus::Succeeded { seq: None });
+                    }
                     return self.ready(chat);
                 }
                 Plan::Add {
@@ -14339,7 +14482,16 @@ impl Client {
     /// A group's or channel's photo, or one of its topics', goes up as one of its files, of one
     /// chunk.
     fn upload_chat_photo(&mut self, chat: Ulid, topic: Option<Ulid>, photo: PreparedPhoto) {
+        let allocation = self
+            .building_outbox
+            .and_then(|local| self.outbox(local))
+            .map(|entry| entry.record.id)
+            .or_else(|| Ulid::new().ok());
+        let Some(file) = allocation else {
+            return self.error("internal", "An upload ID could not be made");
+        };
         let body = CreateFileBody {
+            file,
             kind: ContentKind::Image,
             size: photo.sealed.len() as u64,
             chunks: 1,
@@ -15146,6 +15298,7 @@ impl Client {
             return self.error("bad_profile", "A topic's profile could not be read");
         };
         let shown = ShownTopicProfile {
+            name: profile.name.clone(),
             bio: profile.bio.clone(),
             link_list: profile.link_list.clone(),
             rules: profile.rules.clone(),
@@ -15273,8 +15426,14 @@ impl Client {
         }
     }
 
-    /// Topics on or off and the live ones in order, then the profile resealed with their names.
-    fn set_topics(&mut self, chat: Ulid, on: bool, topic_list: Vec<TopicName>) {
+    /// Saves the reviewed topic list before applying any requested names.
+    fn set_topics(
+        &mut self,
+        chat: Ulid,
+        on: bool,
+        topic_list: Vec<TopicName>,
+        expected_topics: Option<Vec<Ulid>>,
+    ) {
         let mut named = Vec::with_capacity(topic_list.len());
         for (place, topic) in topic_list.into_iter().enumerate() {
             let name = topic.name.trim().to_string();
@@ -15288,23 +15447,26 @@ impl Client {
                 place: place as u64,
             });
         }
-        let Some((mut profile, _)) = self.chat(chat).profile.clone() else {
-            return self.error("not_joined", "This chat's profile is not known yet");
-        };
         let topics = TopicsBody {
             on,
             topic_list: named.iter().map(|topic| topic.id).collect(),
         };
-        let removed = self.chat(chat).topics.as_ref().is_some_and(|old| {
-            old.topic_list
-                .iter()
-                .any(|topic| !topics.topic_list.contains(topic))
+        let expected_topics = expected_topics.unwrap_or_else(|| {
+            self.chat(chat)
+                .topics
+                .as_ref()
+                .map(|old| old.topic_list.clone())
+                .unwrap_or_default()
         });
+        let removed = expected_topics
+            .iter()
+            .any(|topic| !topics.topic_list.contains(topic));
         let reference = reference();
         let frame = ClientFrame::Topics {
             reference,
             chat,
-            topics: topics.clone(),
+            topics,
+            expected_topics,
         };
         self.ask_done(
             frame,
@@ -15312,26 +15474,50 @@ impl Client {
             Waiting::TopicsSaved {
                 chat,
                 on,
-                topic_list: named.clone(),
+                topic_list: named,
                 removed,
             },
         );
-        self.chat(chat).topics = Some(topics);
-        profile.topic_list = named;
-        self.send_chat_profile(chat, profile);
+    }
+
+    fn rename_topics(&mut self, chat: Ulid, named: &[TopicName]) {
+        let mut edits = Vec::new();
+        for topic in named {
+            if let Some((current, _)) = self
+                .chats
+                .get(&chat)
+                .and_then(|state| state.topic_profiles.get(&topic.id))
+                && current
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name != topic.name)
+            {
+                let mut updated = current.clone();
+                updated.name = Some(topic.name.clone());
+                edits.push((topic.id, updated));
+            }
+        }
+        for (topic, updated) in edits {
+            self.send_topic_profile(chat, topic, updated);
+        }
     }
 
     /// The live topics with the names the profile gives them.
     fn named_topics(&self, chat: Ulid, topic_list: &[Ulid]) -> Vec<TopicName> {
-        let profile = self
-            .chats
-            .get(&chat)
-            .and_then(|state| state.profile.as_ref());
+        let state = self.chats.get(&chat);
+        let profile = state.and_then(|state| state.profile.as_ref());
         let mut named = Vec::with_capacity(topic_list.len());
         for (place, id) in topic_list.iter().enumerate() {
-            let name = profile
-                .and_then(|(profile, _)| profile.topic_list.iter().find(|topic| topic.id == *id))
-                .map(|topic| topic.name.clone())
+            let name = state
+                .and_then(|state| state.topic_profiles.get(id))
+                .and_then(|(profile, _)| profile.name.clone())
+                .or_else(|| {
+                    profile
+                        .and_then(|(profile, _)| {
+                            profile.topic_list.iter().find(|topic| topic.id == *id)
+                        })
+                        .map(|topic| topic.name.clone())
+                })
                 .unwrap_or_default();
             named.push(TopicName {
                 id: *id,
@@ -15748,7 +15934,6 @@ impl Client {
                 | ServerFrame::Done { reference, .. }
                 | ServerFrame::Refused { reference, .. }
                 | ServerFrame::FolderId { reference, .. }
-                | ServerFrame::TopicId { reference, .. }
                 | ServerFrame::Kv {
                     reference: Some(reference),
                     ..
@@ -15890,6 +16075,15 @@ impl Client {
                     chat: *chat,
                     topic: Some(*topic),
                 }),
+                (
+                    Command::CreateTopic {
+                        rules: Some(rules), ..
+                    },
+                    ClientFrame::CreateTopic { topic, .. },
+                ) if !rules.trim().is_empty() => Some(RulesSeen {
+                    chat: topic.chat,
+                    topic: Some(topic.topic),
+                }),
                 _ => None,
             }
         } else {
@@ -15898,12 +16092,16 @@ impl Client {
         self.waiting.remove(&id);
         self.building_outbox = Some(local);
         match (&frame, &waiting) {
-            (ServerFrame::FolderId { folder, .. }, Waiting::OutboxId { draft })
-            | (ServerFrame::TopicId { topic: folder, .. }, Waiting::OutboxId { draft }) => {
+            (ServerFrame::FolderId { folder, .. }, Waiting::OutboxId { draft }) => {
                 entry.payload.allocated.insert(*draft, *folder);
                 self.set_outbox_status(local, OutboxStatus::Queued);
             }
             (ServerFrame::Refused { code, .. }, _) => {
+                if code == "topics_changed"
+                    && let ClientFrame::Topics { chat, .. } = sent.as_ref()
+                {
+                    self.start_sync(Some(*chat), self.since);
+                }
                 if matches!(waiting, Waiting::KvSet | Waiting::CreatedGroup { .. }) {
                     self.waiting.insert(id, waiting);
                     self.frame(frame.clone(), None);
@@ -15927,16 +16125,35 @@ impl Client {
                 self.waiting.insert(id, waiting);
                 self.frame(frame, None);
             }
-            (
-                ServerFrame::Done { .. }
-                | ServerFrame::FolderId { .. }
-                | ServerFrame::TopicId { .. },
-                _,
-            ) => {
+            (ServerFrame::Done { .. } | ServerFrame::FolderId { .. }, _) => {
                 self.waiting.insert(id, waiting);
                 self.frame(frame, None);
             }
             _ => self.set_outbox_status(local, OutboxStatus::OutcomeUnknown),
+        }
+        if (confirmed_attempt || matches!(sent.as_ref(), ClientFrame::ChatRole { .. }))
+            && let Some(progress) = self
+                .outbox(local)
+                .filter(|entry| entry.payload.status == OutboxStatus::Attempting)
+                .and_then(|entry| entry.payload.chat_suggestion)
+        {
+            match (progress.step, sent.as_ref()) {
+                (ChatSuggestionStep::Create, ClientFrame::CreateGroup { .. }) => {
+                    self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::Create,
+                        ChatSuggestionStep::AddMember,
+                    );
+                }
+                (ChatSuggestionStep::SetModerator, ClientFrame::ChatRole { .. }) => {
+                    self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::SetModerator,
+                        ChatSuggestionStep::Acknowledge,
+                    );
+                }
+                _ => {}
+            }
         }
         self.building_outbox = None;
         self.finish_management(local);
@@ -15988,15 +16205,6 @@ impl Client {
                 if self.waiting.remove(&reference).is_some() {
                     self.know(member_list.iter().map(|item| item.account));
                     self.event(Event::Members { chat, member_list });
-                }
-            }
-            ServerFrame::TopicId {
-                reference,
-                chat,
-                topic,
-            } => {
-                if self.waiting.remove(&reference).is_some() {
-                    self.event(Event::TopicId { chat, topic });
                 }
             }
             ServerFrame::Topics { chat, topics } => {
@@ -16528,7 +16736,13 @@ impl Client {
         self.in_flight.remove(&local);
         self.queue.confirm(local, seq);
         self.commit_busy = false;
-        self.set_outbox_status(local, OutboxStatus::Succeeded { seq: Some(seq) });
+        if !self.advance_chat_suggestion(
+            local,
+            ChatSuggestionStep::AddMember,
+            ChatSuggestionStep::SetModerator,
+        ) {
+            self.set_outbox_status(local, OutboxStatus::Succeeded { seq: Some(seq) });
+        }
         let now = self.now;
         let Some(device) = self.device.as_mut() else {
             return;
@@ -16629,6 +16843,11 @@ impl Client {
             } => {
                 let topics: Vec<Ulid> = topic_list.iter().map(|topic| topic.id).collect();
                 self.cache_topics(chat, on, &topics);
+                self.chat(chat).topics = Some(TopicsBody {
+                    on,
+                    topic_list: topics,
+                });
+                self.rename_topics(chat, &topic_list);
                 if removed {
                     let since = self.chat(chat).known_at.or(self.since);
                     self.refresh_topic_archive(chat, since);
@@ -16834,8 +17053,7 @@ impl Client {
                 self.position_done(chat, which, up_to);
             }
             Waiting::FolderId | Waiting::SuggestionFolder { .. } => self.error(code, message),
-            Waiting::TopicId
-            | Waiting::OutboxId { .. }
+            Waiting::OutboxId { .. }
             | Waiting::Members
             | Waiting::ScriptClaim { .. }
             | Waiting::Left { .. }
@@ -16859,8 +17077,13 @@ impl Client {
             }
             Waiting::Kv => self.error(code, message),
             Waiting::KvSet => self.kv_refused(code, message, None, None),
-            Waiting::TopicsSaved { .. }
-            | Waiting::OptionsSaved { .. }
+            Waiting::TopicsSaved { chat, .. } => {
+                self.error(code, message);
+                if code == "topics_changed" {
+                    self.start_sync(Some(chat), self.since);
+                }
+            }
+            Waiting::OptionsSaved { .. }
             | Waiting::FindableSaved { .. }
             | Waiting::Transient
             | Waiting::Done => self.error(code, message),
@@ -16903,15 +17126,32 @@ impl Client {
         }
         list.sort_by_key(|(local, _, _)| *local);
         for (local, frame, plan) in list {
-            if self.outbox(local).is_some() {
+            if let Some(entry) = self.outbox(local) {
                 if self
                     .storage
                     .as_ref()
-                    .is_some_and(|storage| storage.outbox_synced)
+                    .is_none_or(|store| !store.outbox_synced)
                 {
-                    self.set_outbox_status(local, OutboxStatus::OutcomeUnknown);
+                    continue;
                 }
-                continue;
+                // A proposal's add can reuse its saved commit when the completed sync proves
+                // that the server is still at the preceding epoch. The server checks that epoch
+                // again in its write transaction.
+                let saved_add = entry.payload.chat_suggestion.is_some_and(|progress| {
+                    progress.step == ChatSuggestionStep::AddMember && progress.group == chat
+                }) && matches!(plan, Some(Plan::Add { .. }));
+                let previous_epoch = frame.epoch.and_then(|epoch| epoch.checked_sub(1));
+                let synced_epoch = self
+                    .chat_cache
+                    .iter()
+                    .find(|item| item.chat == chat)
+                    .and_then(|item| item.epoch);
+                if !saved_add || previous_epoch.is_none() || previous_epoch != synced_epoch {
+                    self.set_outbox_status(local, OutboxStatus::OutcomeUnknown);
+                    continue;
+                }
+                self.commit_busy = true;
+                self.set_outbox_status(local, OutboxStatus::Attempting);
             }
             let reference = frame.reference;
             let waiting = match plan {
@@ -17299,6 +17539,7 @@ impl Client {
             accepted: true,
             created: Some(created),
             left: Some(left),
+            chat: None,
         };
         if !changed {
             return self.send_ack(chat, ack);
@@ -17315,6 +17556,130 @@ impl Client {
                 self.acks_waiting.push(WaitingAck { folders, chat, ack });
             }
         }
+    }
+
+    fn accept_chat_suggestion(&mut self, chat: Ulid, seq: u64, request: CreateChatSuggestion) {
+        let Some(local) = self.building_outbox else {
+            return self.error(
+                "not_durable",
+                "Save the accepted chat suggestion before creating it",
+            );
+        };
+        let Some(entry) = self.outbox(local) else {
+            return;
+        };
+        let group = entry.record.id;
+        let progress = entry.payload.chat_suggestion;
+        let progress = match progress {
+            Some(progress) => progress,
+            None => {
+                let Some(me) = self.account else {
+                    return self.error("not_logged_in", "Log in first");
+                };
+                let Some(agent) = self
+                    .chats
+                    .get(&chat)
+                    .filter(|state| state.chat_type == Some(ChatType::Direct))
+                    .and_then(|state| state.member_list.iter().copied().find(|peer| *peer != me))
+                else {
+                    return self
+                        .error("bad_suggestion", "This needs a direct chat with your agent");
+                };
+                if self
+                    .accounts
+                    .get(&agent)
+                    .is_none_or(|info| info.owner != Some(me))
+                {
+                    return self.error(
+                        "no_permission",
+                        "Only the agent's owner can accept this suggestion",
+                    );
+                }
+                let progress = ChatSuggestionProgress {
+                    group,
+                    agent,
+                    step: ChatSuggestionStep::Create,
+                };
+                if let Some(entry) = self
+                    .storage
+                    .as_mut()
+                    .and_then(|store| store.outbox.get_mut(&local))
+                {
+                    entry.payload.chat_suggestion = Some(progress);
+                }
+                progress
+            }
+        };
+        match progress.step {
+            ChatSuggestionStep::Create => self.command(Command::CreateChat {
+                chat_type: request.chat_type,
+                username: request.username,
+                name: request.name,
+                bio: request.bio,
+                link_list: request.link_list,
+                rules: request.rules,
+                topics: request.topics,
+                findable: request.findable,
+                options: request.options,
+            }),
+            ChatSuggestionStep::AddMember => {
+                if self
+                    .chats
+                    .get(&group)
+                    .is_some_and(|state| state.member_list.contains(&progress.agent))
+                {
+                    self.advance_chat_suggestion(
+                        local,
+                        ChatSuggestionStep::AddMember,
+                        ChatSuggestionStep::SetModerator,
+                    );
+                } else {
+                    self.add_members(group, vec![progress.agent], None);
+                }
+            }
+            ChatSuggestionStep::SetModerator => self.command(Command::SetRole {
+                chat: group,
+                account: progress.agent,
+                role: ChatRole::Moderator,
+            }),
+            ChatSuggestionStep::Acknowledge => self.send_ack(
+                chat,
+                Ack {
+                    suggestion: seq,
+                    accepted: true,
+                    created: None,
+                    left: None,
+                    chat: Some(group),
+                },
+            ),
+        }
+    }
+
+    fn advance_chat_suggestion(
+        &mut self,
+        local: u64,
+        from: ChatSuggestionStep,
+        to: ChatSuggestionStep,
+    ) -> bool {
+        let Some(storage) = self.storage.as_mut() else {
+            return false;
+        };
+        let Some(entry) = storage.outbox.get_mut(&local) else {
+            return false;
+        };
+        let Some(progress) = entry.payload.chat_suggestion.as_mut() else {
+            return false;
+        };
+        if progress.step != from {
+            return false;
+        }
+        progress.step = to;
+        entry.payload.signed = None;
+        entry.payload.key_plan = None;
+        entry.payload.status = OutboxStatus::Queued;
+        storage.outbox_changes.insert(local, false);
+        self.dirty = true;
+        true
     }
 
     fn send_ack(&mut self, chat: Ulid, ack: Ack) {
@@ -19926,6 +20291,10 @@ impl Client {
                 let Ok(key) = file::new_key() else {
                     return self.upload_stopped(upload, "seal_failed");
                 };
+                let Ok(allocation) = Ulid::new() else {
+                    return self.upload_stopped(upload, "internal");
+                };
+                current.allocation = allocation;
                 current.info.id = Ulid::from_bytes([0; 16]);
                 current.info.key.0.zeroize();
                 current.info.key = Bytes(key.to_vec());

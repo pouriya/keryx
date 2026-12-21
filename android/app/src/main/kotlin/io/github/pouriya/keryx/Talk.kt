@@ -91,6 +91,7 @@ internal data class AckMark(
     val accepted: Boolean,
     val mine: Boolean,
     val account: String?,
+    val chat: String? = null,
 )
 
 /** One chip under a message: an exact emoji, how many reactions carry it, and this account's newest of them. */
@@ -136,6 +137,7 @@ internal class Talk {
 
     /** Why accepting a suggestion was refused, by its sequence id: core's code, until Accept or Decline is tapped again. */
     val refusals = mutableStateMapOf<Long, String>()
+    val pendingChatSuggestions = mutableStateMapOf<Long, String>()
 
     /** Messages removed for everyone, so a reply to one can say so. */
     val gone = mutableStateMapOf<Long, Boolean>()
@@ -165,6 +167,7 @@ internal class Talk {
         acks.clear()
         accepting = null
         refusals.clear()
+        pendingChatSuggestions.clear()
         selected.clear()
         gone.clear()
         hasOlder = false
@@ -182,6 +185,7 @@ internal class Talk {
         acks.clear()
         accepting = null
         refusals.clear()
+        pendingChatSuggestions.clear()
         selected.clear()
         gone.clear()
         seeking = null
@@ -264,7 +268,7 @@ internal class Talk {
     private fun acked(shown: Shown) {
         val ack = shown.ack ?: return
         if (gone[shown.seq] == true || acks.any { it.seq == shown.seq }) return
-        acks.add(AckMark(shown.seq, null, ack.suggestion, ack.accepted, shown.mine, shown.account))
+        acks.add(AckMark(shown.seq, null, ack.suggestion, ack.accepted, shown.mine, shown.account, ack.chat))
     }
 
     private fun reactionKey(reaction: Reaction): String =
@@ -422,6 +426,24 @@ internal class Talk {
         if (event.chat != chat || chat == null) return
         val id = event.id
         val status = event.status
+        val command =
+            event.command?.let {
+                runCatching { wire.decodeFromJsonElement(Command.serializer(), it) }.getOrNull()
+            }
+        if (command is Command.AcceptSuggestion && command.suggestion.createChat != null) {
+            when (status.state) {
+                "queued", "attempting", "retrying" -> {
+                    pendingChatSuggestions[command.seq] = id
+                    refusals.remove(command.seq)
+                }
+                else -> {
+                    if (pendingChatSuggestions[command.seq] == id) pendingChatSuggestions.remove(command.seq)
+                    val code = event.failureCode() ?: "storage_io".takeIf { status.state == "unsaved" }
+                    if (code != null) refusals[command.seq] = code
+                }
+            }
+            return
+        }
         val at = bubbles.indexOfFirst { it.queued == id }
         if (status.state == "unsaved" || status.state == "discarded") {
             if (at >= 0) bubbles.removeAt(at)
@@ -439,10 +461,6 @@ internal class Talk {
                 if (reaction.onQueued == id) reactions[i] = reaction.copy(on = seq, onQueued = null)
             }
         }
-        val command =
-            event.command?.let {
-                runCatching { wire.decodeFromJsonElement(Command.serializer(), it) }.getOrNull()
-            }
         val failed = event.failureCode() != null
         if (command is Command.SendReaction) {
             reactions.removeAll { it.queued == id }
@@ -508,7 +526,7 @@ internal class Talk {
         if (event.kind != KIND_CONTENT) return
         val ack = event.ack
         if (ack != null) {
-            acks.add(AckMark(null, event.local, ack.suggestion, ack.accepted, true, null))
+            acks.add(AckMark(null, event.local, ack.suggestion, ack.accepted, true, null, ack.chat))
             refusals.remove(ack.suggestion)
             if (accepting == ack.suggestion) accepting = null
             return

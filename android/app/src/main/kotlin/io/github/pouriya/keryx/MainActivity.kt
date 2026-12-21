@@ -3106,8 +3106,14 @@ class MainActivity : ComponentActivity() {
                 val seq = bubble.seq
                 val suggestion = bubble.suggestion
                 if (seq != null && suggestion != null) {
-                    talk.answering(seq, accepting = true)
-                    engine.send(Command.AcceptSuggestion(chat, seq, suggestion))
+                    val command = Command.AcceptSuggestion(chat, seq, suggestion)
+                    if (suggestion.createChat == null) {
+                        talk.answering(seq, accepting = true)
+                        engine.send(command)
+                    } else if (ownsAgent && seq !in talk.pendingChatSuggestions) {
+                        talk.pendingChatSuggestions[seq] = engine.submit(command)
+                        talk.refusals.remove(seq)
+                    }
                 }
             },
             onDecline = { bubble ->
@@ -3123,6 +3129,7 @@ class MainActivity : ComponentActivity() {
                     talk.close()
                 }
             },
+            onSuggestedChat = ::openChat,
             onProfile = { profileOf.value = it },
             scriptAgent = agent,
             scriptOwner = ownsAgent,

@@ -142,10 +142,16 @@ and photo are yours to set, through the routes below, signed by your own device.
     POST /accounts/{id}/photos            profile.edit, yourself or your agent: the sealed photo's
                                           raw bytes, one chunk -> photo
     GET  /photos/{id}                     yourself, or sharing a chat -> the sealed bytes
-    POST /chats/{id}/files                kind, size, chunks -> file
+    POST /chats/{id}/files                file, kind, size, chunks -> file
     PUT  /files/{id}/chunks/{n}           the encrypted chunk's raw bytes -> size, chunks, received
     GET  /files/{id}                      -> size, chunks, received
     GET  /files/{id}/chunks/{n}           -> the encrypted chunk's raw bytes
+
+`POST /chats/{id}/files` takes the client-generated `file` ULID. Repeating the
+same allocation returns that ID or `no_such_file` if it expired or was deleted.
+Changing the request under the same ID returns `upload_id_conflict`. A repeated
+committed chunk must match byte for byte or returns `chunk_changed`.
+
     GET  /calls/{chat}/{seq}/moq          a WebSocket: the call's MoQ, while the call is open
     GET  /calls/{chat}/{seq}/recording    the ended call's encrypted relay file
     DELETE /calls/{chat}/{seq}/recording  remove only the recording
@@ -200,12 +206,12 @@ Every frame is JSON with a `type`. A request's `ref` is a ULID you make, which c
 You send: `send`, `seen`, `received`, `welcome_received`, `typing`, `sync`, `message_range`, `group_info`, `wraps`, `profile_keys`,
 `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `presence`, `presence_of`, `kv`,
 `kv_set`, `ping`, and for groups and channels `create_group`, `chat_remove`, `leave`, `chat_role`, `join_request`,
-`join_cancel`, `join_decline`, `invite`, `invite_answer`, `topic_id`, `topics`, `chat_profile`,
+`join_cancel`, `join_decline`, `invite`, `invite_answer`, `create_topic`, `topics`, `chat_profile`,
 `chat_options`, `topic_profile`, `topic_options`, `topic_role` and `findable`.
 
 The server sends: `features`, `sent`, `done`, `refused`, `message`, `chats`, `message_range`, `welcome`, `typing`,
 `marks`, `revoked`, `call_event`, `times`, `draft`, `folder_id`, `chat_folders`, `profile`,
-`profile_keys`, `presence`, `presence_of`, `kv`, `chat_event`, `topic_id`, `topics`, `chat_profile`,
+`profile_keys`, `presence`, `presence_of`, `kv`, `chat_event`, `topics`, `chat_profile`,
 `chat_options`, `topic`, `findable`, `join_request`, `invitation`.
 
 A `welcome` carries `id`, `chat` and `body`. After saving the MLS state, the device sends
@@ -320,8 +326,8 @@ beside them and are answered with `done` unless noted:
                                                 GET  /chats/{id}/requests   member.add -> request_list
     invite {ref, chat, account, sealed, signature}   POST /chats/{id}/invitations
     invite_answer {ref, chat, accept}           POST /chats/{id}/invitation            {accept}
-    topic_id {ref, chat} -> topic_id {ref, chat, topic}   POST /chats/{id}/topics/id -> topic
-    topics {ref, chat, on, topic_list}          PUT  /chats/{id}/topics                topic.manage
+    create_topic {ref, chat, topic, profile, options} -> done
+    topics {ref, chat, on, topic_list, expected_topics}          PUT  /chats/{id}/topics                topic.manage
     chat_profile {ref, chat, sealed, signature, photo?}   PUT /chats/{id}/profile   profile.edit
     chat_options {ref, chat, allow, deny, slow_mode?}   PUT /chats/{id}/options       owners
     findable {ref, chat, findable, name?, bio?} PUT  /chats/{id}/findable              owners
@@ -372,6 +378,12 @@ A group's or channel's profile is sealed under its own profile key, which never 
 sealed at an epoch: in `group_info` at epoch 0 as `chat_key`, beside the first `chat_profile` and
 `chat_options`, and in a commit's `chat_key` when it adds people or joins by invitation. The server
 keeps the newest, and the profile comes as `{sealed, signature, device, version, key_epoch, key}`.
+
+A new topic's client-generated ID, sealed profile, initial options and history are
+saved together by `create_topic`. A topic's name is sealed with that topic's
+profile. Set a photo with a separate profile edit. The topic list's
+`expected_topics` must match the order last reviewed. A stale list returns
+`topics_changed` before any change, including removal.
 
 Each topic, and General under the all-zero id, has its own settings: `write` `everyone` or
 `moderators` (who write in its main list; members still react and talk in threads), `closed` (only

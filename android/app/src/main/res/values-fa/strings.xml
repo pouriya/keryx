@@ -215,6 +215,12 @@
     <string name="question_answer">پاسخ</string>
     <string name="question_show_answer">نمایش پاسخ</string>
     <string name="suggestion_label">پوشهٔ پیشنهادی</string>
+    <string name="suggestion_create_group">گروه پیشنهادی</string>
+    <string name="suggestion_create_channel">کانال پیشنهادی</string>
+    <string name="suggestion_chat_owner">شما مالک این گفتگو می‌شوید. عامل به‌عنوان مدیر به آن می‌پیوندد.</string>
+    <string name="suggestion_chat_created">گفتگو ساخته شد</string>
+    <string name="suggestion_chat_failed">ساخت گفتگو کامل نشد.</string>
+    <string name="suggestion_chat_agent_invite">گفتگو ساخته شد. عامل برای پیوستن به دعوت نیاز دارد.</string>
     <string name="suggestion_unknown">پیشنهاد</string>
     <string name="suggestion_copy">کپی</string>
     <string name="suggestion_move">انتقال</string>
@@ -452,7 +458,6 @@
     <string name="group_delete">حذف گروه</string>
     <string name="channel_delete">حذف کانال</string>
     <string name="group_leave_ask">از %1$s بیرون بروید؟</string>
-    <string name="group_leave_last">با رفتن شما %1$s و همهٔ پیام‌هایش برای همه پاک می‌شود. برای ماندنش، اول کس دیگری را مالک کنید.</string>
     <string name="group_delete_ask">%1$s برای همه حذف شود؟</string>
     <string name="group_delete_button">حذف</string>
     <string name="group_delete_leave">حذف و خروج</string>
@@ -460,7 +465,6 @@
     <string name="group_cancel">لغو</string>
     <string name="group_view_profile">دیدن نمایه</string>
     <string name="group_make_moderator">ناظر کردن</string>
-    <string name="group_make_owner">مالک کردن</string>
     <string name="group_make_member">عضو کردن</string>
     <string name="channel_make_member">مشترک کردن</string>
     <string name="group_remove_member">بیرون کردن از گروه</string>
@@ -472,6 +476,7 @@
     <string name="group_no_history">هنوز چیزی نیست.</string>
     <string name="group_edit">ویرایش</string>
     <string name="group_save">ذخیره</string>
+    <string name="topics_changed">فهرست موضوع‌ها تغییر کرده است. آن را دوباره باز کنید و ترتیب فعلی را بازبینی کنید.</string>
     <string name="group_topics_title">موضوع‌ها</string>
     <string name="group_new_topic">موضوع جدید</string>
     <string name="group_topic_name">نام موضوع</string>

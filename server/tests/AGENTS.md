@@ -21,14 +21,14 @@ Lines measured by `cargo-llvm-cov`, per file and in total.
 <!-- coverage:start -->
 | File | Lines | Covered | Coverage |
 |------|------:|--------:|---------:|
-| `src/api.rs` | 6127 | 5436 | 88.72% |
+| `src/api.rs` | 6269 | 5556 | 88.63% |
 | `src/captcha.rs` | 150 | 143 | 95.33% |
 | `src/chat.rs` | 2130 | 1773 | 83.24% |
-| `src/file.rs` | 268 | 219 | 81.72% |
+| `src/file.rs` | 283 | 234 | 82.69% |
 | `src/main.rs` | 547 | 522 | 95.43% |
-| `src/moq.rs` | 479 | 292 | 60.96% |
-| `src/storage/sqlite.rs` | 5472 | 4895 | 89.46% |
-| **Total** | **15173** | **13280** | **87.52%** |
+| `src/moq.rs` | 479 | 287 | 59.92% |
+| `src/storage/sqlite.rs` | 5552 | 4970 | 89.52% |
+| **Total** | **15410** | **13485** | **87.51%** |
 <!-- coverage:end -->
 
 The tool is `cargo install cargo-llvm-cov`, plus

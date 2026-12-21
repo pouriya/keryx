@@ -823,6 +823,7 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 // Never reaches a chat's task, and an event has no answer to refuse with.
                 ClientFrame::Presence { .. } | ClientFrame::WelcomeReceived { .. } => None,
                 ClientFrame::CreateGroup { reference, .. }
+                | ClientFrame::CreateTopic { reference, .. }
                 | ClientFrame::Sync { reference, .. }
                 | ClientFrame::MessageRange { reference, .. }
                 | ClientFrame::ScriptClaim { reference, .. }
@@ -845,7 +846,6 @@ async fn handle(app: &Arc<App>, state: &mut ChatState, job: Job) {
                 | ClientFrame::JoinDecline { reference, .. }
                 | ClientFrame::Invite { reference, .. }
                 | ClientFrame::InviteAnswer { reference, .. }
-                | ClientFrame::TopicId { reference, .. }
                 | ClientFrame::Members { reference, .. }
                 | ClientFrame::Topics { reference, .. }
                 | ClientFrame::ChatProfile { reference, .. }

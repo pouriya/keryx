@@ -64,6 +64,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -358,6 +359,7 @@ internal fun ChatScreen(
     onAccept: (Bubble) -> Unit,
     onDecline: (Bubble) -> Unit,
     onFolder: (String) -> Unit,
+    onSuggestedChat: (String) -> Unit,
     onProfile: (String) -> Unit,
     group: GroupView? = null,
     scriptAgent: String? = null,
@@ -1053,6 +1055,8 @@ internal fun ChatScreen(
                                     },
                                     onDecline = { onDecline(bubble) },
                                     onFolder = onFolder,
+                                    onSuggestedChat = onSuggestedChat,
+                                    mayAcceptChatSuggestion = scriptOwner,
                                     name = name,
                                     onName = onName,
                                     mentioned = !activity && me != null && me in bubble.mentions,
@@ -1704,6 +1708,8 @@ private fun MessageRow(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onFolder: (String) -> Unit,
+    onSuggestedChat: (String) -> Unit,
+    mayAcceptChatSuggestion: Boolean,
     name: String? = null,
     onName: (() -> Unit)? = null,
     mentioned: Boolean = false,
@@ -1867,7 +1873,7 @@ private fun MessageRow(
                 if (suggestion != null && !bubble.locked) {
                     SuggestionBubble(
                         bubble, suggestion, talk, me, people, selecting, dark, ink, fill, onFill, quiet,
-                        {}, onSelect, onCopy, onJump, onAccept, onDecline, onFolder, stamp,
+                        {}, onSelect, onCopy, onJump, onAccept, onDecline, onFolder, onSuggestedChat, mayAcceptChatSuggestion, stamp,
                     )
                     return@ReactionFrame
                 }
@@ -3851,6 +3857,8 @@ private fun SuggestionBubble(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
     onFolder: (String) -> Unit,
+    onSuggestedChat: (String) -> Unit,
+    mayAcceptChatSuggestion: Boolean,
     stamp: @Composable () -> Unit,
 ) {
     val own = bubble.mine
@@ -3880,6 +3888,7 @@ private fun SuggestionBubble(
     val red = if (dark) Color(0xFFE26767) else RED
     val width = minOf(256f, LocalConfiguration.current.screenWidthDp * 0.84f).dp
     val folder = suggestion.folder
+    val createChat = suggestion.createChat
     val seq = bubble.seq
     Column(
         Modifier
@@ -3896,10 +3905,17 @@ private fun SuggestionBubble(
     ) {
         Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(28.dp).clip(CircleShape).background(badge), contentAlignment = Alignment.Center) {
-                Glyph(Glyphs.folder, onBadge, 16.dp)
+                Glyph(if (createChat == null) Glyphs.folder else Glyphs.chat, onBadge, 16.dp)
             }
             Text(
-                stringResource(if (folder != null) R.string.suggestion_label else R.string.suggestion_unknown),
+                stringResource(
+                    when {
+                        createChat?.chat_type == TYPE_CHANNEL -> R.string.suggestion_create_channel
+                        createChat != null -> R.string.suggestion_create_group
+                        folder != null -> R.string.suggestion_label
+                        else -> R.string.suggestion_unknown
+                    },
+                ),
                 Modifier.padding(start = 8.dp).weight(1f),
                 color = quiet,
                 fontSize = 12.5.sp,
@@ -3915,7 +3931,82 @@ private fun SuggestionBubble(
         if (!text.isNullOrBlank()) {
             Box(Modifier.padding(top = 8.dp)) { CopyText(text, emptyList(), onFill, selecting, onOpen, onSelect, onCopy) }
         }
-        if (folder == null) {
+        if (createChat != null) {
+            val ack = seq?.let { if (own) talk.theirAck(it) else talk.ackOf(it) }
+            Text(
+                createChat.name ?: createChat.username.substringBeforeLast('_'),
+                Modifier.padding(top = 8.dp),
+                color = onFill,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            BidiLabel(bidiName("@${createChat.username}"), color = quiet, fontSize = 13.sp)
+            createChat.bio?.let { Text(it, Modifier.padding(top = 6.dp), color = onFill, fontSize = 14.sp) }
+            createChat.rules?.let { Text(it, Modifier.padding(top = 6.dp), color = onFill, fontSize = 14.sp) }
+            createChat.link_list.forEach { link ->
+                Text("${link.name}\n${link.url}", Modifier.padding(top = 6.dp), color = onFill, fontSize = 13.sp)
+            }
+            if (createChat.findable) {
+                val label = if (createChat.chat_type == TYPE_CHANNEL) R.string.channel_findable_channel else R.string.group_findable_group
+                Text(stringResource(label), Modifier.padding(top = 6.dp), color = quiet, fontSize = 13.sp)
+            }
+            if (createChat.topics == true) Text(stringResource(R.string.group_topics_title), color = quiet, fontSize = 13.sp)
+            val prefix = prefixOf(createChat.chat_type)
+            val settings =
+                Switches.of(
+                    createChat.chat_type,
+                    createChat.options.copy(
+                        allow = createChat.options.allow.map { prefix + it },
+                        deny = createChat.options.deny.map { prefix + it },
+                    ),
+                )
+            val restrictions =
+                listOfNotNull(
+                    R.string.group_reactions.takeUnless { settings.reactions },
+                    R.string.group_stickers.takeUnless { settings.stickers },
+                    R.string.group_files.takeUnless { settings.files },
+                )
+            restrictions.forEach { label ->
+                Text(stringResource(label) + " · " + stringResource(R.string.group_off), color = quiet, fontSize = 13.sp)
+            }
+            if (settings.mayAdd) {
+                val label = if (createChat.chat_type == TYPE_CHANNEL) R.string.channel_may_add else R.string.group_may_add
+                Text(stringResource(label), color = quiet, fontSize = 13.sp)
+            }
+            settings.slow?.let { seconds ->
+                Text(
+                    stringResource(R.string.group_slow_mode) + " · " + slowLabel(seconds),
+                    color = quiet,
+                    fontSize = 13.sp,
+                )
+            }
+            when {
+                ack?.accepted == true -> {
+                    SuggestionState(Glyphs.check, stringResource(R.string.suggestion_chat_created), green, tint)
+                    ack.chat?.let { chat ->
+                        TextButton(onClick = { onSuggestedChat(chat) }, enabled = !selecting) {
+                            Text(stringResource(R.string.suggestion_open))
+                        }
+                    }
+                }
+                ack != null -> SuggestionState(Glyphs.cross, stringResource(R.string.suggestion_declined), quiet, tint)
+                seq != null && !own && mayAcceptChatSuggestion -> {
+                    Text(stringResource(R.string.suggestion_chat_owner), Modifier.padding(top = 8.dp), color = quiet, fontSize = 13.sp)
+                    SuggestionButtons(selecting, seq in talk.pendingChatSuggestions, ink.line, onFill, onAccept, onDecline)
+                    talk.refusals[seq]?.let { code ->
+                        val label =
+                            when (code) {
+                                "username_taken" -> R.string.agent_username_taken
+                                "invite_needed" -> R.string.suggestion_chat_agent_invite
+                                "storage_full" -> R.string.queue_storage_full
+                                "storage_io" -> R.string.queue_storage_io
+                                else -> R.string.suggestion_chat_failed
+                            }
+                        Text(stringResource(label), Modifier.padding(top = 8.dp), color = red, fontSize = 13.sp)
+                    }
+                }
+            }
+        } else if (folder == null) {
             SuggestionState(Glyphs.info, stringResource(R.string.suggestion_newer), quiet, tint)
         } else {
             val name = folder.name.trim()
@@ -4003,51 +4094,8 @@ private fun SuggestionBubble(
                 }
                 seq != null -> {
                     val saving = talk.accepting == seq
-                    Row(Modifier.padding(top = 10.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(38.dp)
-                                .alpha(if (saving) 0.5f else 1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.5.dp, if (own && dark) Color.White.copy(alpha = 0.35f) else ink.line, RoundedCornerShape(10.dp))
-                                .clickable(enabled = !selecting && !saving, role = Role.Button, onClick = onDecline),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                stringResource(R.string.suggestion_decline),
-                                color = onFill,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(38.dp)
-                                .alpha(if (saving) 0.5f else 1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(accent)
-                                .clickable(enabled = !selecting && !saving, role = Role.Button, onClick = onAccept),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (saving) {
-                                CircularProgressIndicator(
-                                    Modifier.size(16.dp),
-                                    color = onAccent,
-                                    strokeWidth = 2.dp,
-                                    strokeCap = StrokeCap.Round,
-                                )
-                            } else {
-                                Text(
-                                    stringResource(R.string.suggestion_accept),
-                                    color = onAccent,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
-                    }
+                    val edge = if (own && dark) Color.White.copy(alpha = 0.35f) else ink.line
+                    SuggestionButtons(selecting, saving, edge, onFill, onAccept, onDecline)
                     talk.refusals[seq]?.let { code ->
                         Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Glyph(Glyphs.alert, red, 15.dp)
@@ -4072,6 +4120,62 @@ private fun SuggestionBubble(
             }
         }
         Box(Modifier.align(AbsoluteAlignment.Right).absoluteOffset(x = 5.dp).padding(top = 2.dp)) { stamp() }
+    }
+}
+
+@Composable
+private fun SuggestionButtons(
+    selecting: Boolean,
+    saving: Boolean,
+    edge: Color,
+    onFill: Color,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+) {
+    Row(Modifier.padding(top = 10.dp).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(
+            Modifier
+                .weight(1f)
+                .height(38.dp)
+                .alpha(if (saving) 0.5f else 1f)
+                .clip(RoundedCornerShape(10.dp))
+                .border(1.5.dp, edge, RoundedCornerShape(10.dp))
+                .clickable(enabled = !selecting && !saving, role = Role.Button, onClick = onDecline),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                stringResource(R.string.suggestion_decline),
+                color = onFill,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Box(
+            Modifier
+                .weight(1f)
+                .height(38.dp)
+                .alpha(if (saving) 0.5f else 1f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(accent)
+                .clickable(enabled = !selecting && !saving, role = Role.Button, onClick = onAccept),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (saving) {
+                CircularProgressIndicator(
+                    Modifier.size(16.dp),
+                    color = onAccent,
+                    strokeWidth = 2.dp,
+                    strokeCap = StrokeCap.Round,
+                )
+            } else {
+                Text(
+                    stringResource(R.string.suggestion_accept),
+                    color = onAccent,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
     }
 }
 

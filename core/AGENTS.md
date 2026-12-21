@@ -400,13 +400,12 @@ core-generated MLS plans.
 Save the exact signed frame before sending. For a commit, save the pending MLS state in that
 transaction. An unknown MLS outcome holds key-dependent work only in its chat. Another verified
 commit for that next epoch proves it lost and lets core rebuild. A saved username intent asks for
-the current password at execution without persisting it. A new folder or topic starts with a
-local editor id. Ask for the server id when its job is ready and save the mapping. The creation
-action reports its allocated id on success and passes it to dependent writes for that chat,
-including those submitted after it completed. A new topic adds its allocated id to the current
-synced topic list. Cache the default settings for a topic added live so offline reopen keeps it
-visible. Prepare agent termination from the known device and token state and keep only the
-signed statement and target.
+the current password at execution without persisting it. A new folder starts with a local editor
+ID. Ask for its server ID when the job is ready and save that mapping for dependent writes. The
+author chose a saved client-generated ID for a topic. Save and send one WebSocket frame with its
+sealed name and profile, options and visibility. Recover a lost reply by sending the same frame.
+Topic-list edits carry the order the editor reviewed. Prepare agent termination from the known
+device and token state and keep only the signed statement and target.
 For revoke or disable, the request carries the expected issue time and live device. The server
 checks both in its token write transaction.
 

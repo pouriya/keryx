@@ -15,8 +15,9 @@ use keryx_core::mls::{AccountKey, Device, sign_revocation, stamp_account_key};
 use keryx_core::protocol::{
     AccountKeysBody, Bytes, CallBody, CallEvent, CallEventKind, CaptchaAnswer, ChatEvent, ChatItem,
     ChatOptions, ChatProfileItem, ChatProfilePlain, ChatType, ClientFrame, ContentKind,
-    CreateGroupBody, DraftItem, Kind, KvItem, MarkItem, MessageFrame, SendFrame, ServerFrame,
-    SyncPosition, TopicItem, TopicOptionsBody, TopicProfileItem, TopicsBody, WrapEntry,
+    CreateGroupBody, CreateTopicBody, DraftItem, Kind, KvItem, MarkItem, MessageFrame, SendFrame,
+    ServerFrame, SyncPosition, TopicItem, TopicOptionsBody, TopicProfileItem, TopicProfilePlain,
+    TopicsBody, WrapEntry,
 };
 use keryx_core::queue::{InboxPriority, InboxRecord, OutboxRecord};
 use keryx_core::seed::derive;
@@ -1550,6 +1551,7 @@ struct World {
     packages: Vec<(Ulid, Vec<u8>)>,
     chats: Vec<HubChat>,
     group_attempts: Vec<CreateGroupBody>,
+    topic_attempts: Vec<CreateTopicBody>,
     welcomes: Vec<(Ulid, Ulid, Ulid, Vec<u8>)>,
     max_devices: Option<usize>,
     /// Every Welcome is stored as garbage.
@@ -1597,6 +1599,7 @@ fn parse(text: &str) -> Ulid {
 fn kind_of(frame: &ClientFrame) -> &'static str {
     match frame {
         ClientFrame::CreateGroup { .. } => "create_group",
+        ClientFrame::CreateTopic { .. } => "create_topic",
         ClientFrame::Send(send) if send.kind == Kind::Commit => "commit",
         ClientFrame::Send(_) => "send",
         ClientFrame::WelcomeReceived { .. } => "welcome_received",
@@ -1631,7 +1634,6 @@ fn kind_of(frame: &ClientFrame) -> &'static str {
         ClientFrame::JoinDecline { .. } => "join_decline",
         ClientFrame::Invite { .. } => "invite",
         ClientFrame::InviteAnswer { .. } => "invite_answer",
-        ClientFrame::TopicId { .. } => "topic_id",
         ClientFrame::Members { .. } => "members",
         ClientFrame::Topics { .. } => "topics",
         ClientFrame::ChatProfile { .. } => "chat_profile",
@@ -1647,6 +1649,7 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
     match frame {
         ClientFrame::Send(send) => send.reference,
         ClientFrame::CreateGroup { reference, .. }
+        | ClientFrame::CreateTopic { reference, .. }
         | ClientFrame::Seen { reference, .. }
         | ClientFrame::Received { reference, .. }
         | ClientFrame::Sync { reference, .. }
@@ -1676,7 +1679,6 @@ fn reference_of(frame: &ClientFrame) -> Ulid {
         | ClientFrame::JoinDecline { reference, .. }
         | ClientFrame::Invite { reference, .. }
         | ClientFrame::InviteAnswer { reference, .. }
-        | ClientFrame::TopicId { reference, .. }
         | ClientFrame::Members { reference, .. }
         | ClientFrame::Topics { reference, .. }
         | ClientFrame::ChatProfile { reference, .. }
@@ -2090,6 +2092,7 @@ impl World {
             packages: Vec::new(),
             chats: Vec::new(),
             group_attempts: Vec::new(),
+            topic_attempts: Vec::new(),
             welcomes: Vec::new(),
             max_devices: None,
             garble_welcomes: false,
@@ -3128,7 +3131,10 @@ impl World {
         let parts: Vec<&str> = route.split('/').collect();
         match (method, parts.as_slice()) {
             ("POST", ["chats", chat, "files"]) => {
-                let file = id();
+                let file = parse(body["file"].as_str().unwrap());
+                if self.files.iter().any(|item| item.id == file) {
+                    return reply_ok(json!({ "file": file }));
+                }
                 self.files.push(HubFile {
                     id: file,
                     chat: parse(chat),
@@ -3446,6 +3452,10 @@ impl World {
                 self.group_attempts.push(*group);
                 Some(ServerFrame::Done { reference })
             }
+            ClientFrame::CreateTopic { reference, topic } => {
+                self.topic_attempts.push(*topic);
+                Some(ServerFrame::Done { reference })
+            }
             ClientFrame::Send(send) => Some(self.send(me, device, *send)),
             ClientFrame::Seen {
                 reference,
@@ -3745,7 +3755,6 @@ impl World {
             | ClientFrame::JoinDecline { .. }
             | ClientFrame::Invite { .. }
             | ClientFrame::InviteAnswer { .. }
-            | ClientFrame::TopicId { .. }
             | ClientFrame::Members { .. }
             | ClientFrame::Topics { .. }
             | ClientFrame::ChatOptions { .. }
@@ -6417,6 +6426,62 @@ fn group_for_rules(world: &mut World, owner: usize, chat: Ulid) -> Device {
 }
 
 #[test]
+fn a_topic_reuses_the_saved_profile_after_a_lost_reply_and_marks_its_rules_once() {
+    let (mut world, owner, _, chat) = pair();
+    let reader = group_for_rules(&mut world, owner, chat);
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    let job = id();
+    let topic = id();
+    let command = Command::CreateTopic {
+        chat,
+        topic,
+        name: "Planning".to_string(),
+        bio: None,
+        link_list: Vec::new(),
+        rules: Some("Keep drafts here".to_string()),
+        options: TopicOptionsBody {
+            hidden: true,
+            ..Default::default()
+        },
+    };
+    world.phones[owner]
+        .frame_faults
+        .push(("create_topic", Fault::Lose));
+    world.submit(owner, job, command, Vec::new());
+    world.settle();
+    assert_eq!(
+        world.outbox_status(owner, job),
+        Some(&OutboxStatus::Attempting)
+    );
+    assert!(world.phones[owner].rules_seen.is_empty());
+    let saved = world.topic_attempts[0].clone();
+    assert_eq!((saved.chat, saved.topic), (chat, topic));
+    assert!(saved.options.hidden);
+    let plain = reader
+        .open_chat_profile(chat, Some(topic), &saved.profile.sealed.0)
+        .unwrap();
+    let profile: TopicProfilePlain = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(profile.name.as_deref(), Some("Planning"));
+    assert_eq!(profile.rules.as_deref(), Some("Keep drafts here"));
+
+    let owner = world.reopen_with_event_store(owner, true);
+    world.settle();
+    assert_eq!(world.topic_attempts, [saved.clone(), saved]);
+    assert_eq!(
+        world.outbox_status(owner, job),
+        Some(&OutboxStatus::Succeeded { seq: None })
+    );
+    assert_eq!(
+        world.phones[owner].rules_seen,
+        [RulesSeen {
+            chat,
+            topic: Some(topic)
+        }]
+    );
+}
+
+#[test]
 fn confirmed_rules_are_saved_with_completion_and_refused_rules_leave_no_marker() {
     let (mut world, omid, _, chat) = pair();
     group_for_rules(&mut world, omid, chat);
@@ -8216,6 +8281,39 @@ fn a_durable_upload_stages_after_its_intent_and_before_its_reply_dependency() {
     world.input(omid, Input::RetryFile { job: staged });
     world.settle();
     assert_eq!(queued_chunks(&world, omid, attachment), [0]);
+}
+
+#[test]
+fn a_durable_upload_reuses_its_file_id_when_allocation_succeeds_before_a_restart() {
+    let (mut world, omid, mina, chat) = pair();
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    let picked = source(&mut world, omid, "picked", ContentKind::File, 17);
+    let action = id();
+    let route = format!("POST /api/v1/chats/{chat}/files");
+    world.fail_rest(omid, &route, RestFault::Lose);
+    world.submit(
+        omid,
+        action,
+        attachment_send(chat, vec![picked], None),
+        Vec::new(),
+    );
+    world.settle();
+    assert_eq!(world.files.len(), 1);
+    let allocated = world.files[0].id;
+    assert!(world.files[0].held.is_empty());
+    assert!(matches!(
+        world.outbox_status(omid, action),
+        Some(OutboxStatus::Retrying { .. })
+    ));
+
+    let omid = world.reopen_with_event_store(omid, true);
+    world.settle();
+    world.advance(120 * SECOND);
+    let seq = succeeded_seq(&world, omid, action);
+    assert_eq!(world.files.len(), 1);
+    assert_eq!(world.files[0].held.len(), 1);
+    assert_eq!(shown_files(&world, mina, chat)[&seq].1[0].id, allocated);
 }
 
 #[test]

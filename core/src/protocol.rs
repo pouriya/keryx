@@ -406,6 +406,13 @@ pub enum ClientFrame {
         #[serde(flatten)]
         group: Box<CreateGroupBody>,
     },
+    /// Publishes a topic and its initial sealed profile and settings in one transaction.
+    CreateTopic {
+        #[serde(rename = "ref")]
+        reference: Ulid,
+        #[serde(flatten)]
+        topic: Box<CreateTopicBody>,
+    },
     Send(Box<SendFrame>),
     WelcomeReceived {
         welcome: Ulid,
@@ -685,12 +692,6 @@ pub enum ClientFrame {
         chat: Ulid,
         accept: bool,
     },
-    /// Asks for a new topic's id, so its name can be sealed with it. Answered with `topic_id`.
-    TopicId {
-        #[serde(rename = "ref")]
-        reference: Ulid,
-        chat: Ulid,
-    },
     /// Asks for a group's or channel's members and their roles, by any member. Answered with
     /// `members`.
     Members {
@@ -706,6 +707,7 @@ pub enum ClientFrame {
         chat: Ulid,
         #[serde(flatten)]
         topics: TopicsBody,
+        expected_topics: Vec<Ulid>,
     },
     /// A group's or channel's sealed profile, with its topics' names. Answered with `done`.
     ChatProfile {
@@ -951,6 +953,8 @@ pub const FOLDER_NAME: usize = 32;
 pub enum Suggestion {
     /// Put the chat it was sent in into a folder.
     Folder(FolderSuggestion),
+    /// Asks the recipient to create a group or channel.
+    CreateChat(Box<CreateChatSuggestion>),
     /// An action this client does not know, from a newer keryx. Shown with no buttons.
     Unknown,
 }
@@ -962,6 +966,28 @@ pub enum Suggestion {
 pub struct FolderSuggestion {
     pub name: String,
     pub r#move: bool,
+}
+
+/// Initial group or channel settings for this agent's owner to review.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChatSuggestion {
+    pub chat_type: ChatType,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_list: Vec<ProfileLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub findable: bool,
+    #[serde(default)]
+    pub options: ChatOptions,
 }
 
 /// One account's accepting or declining a suggestion, inside its encryption. `suggestion` is its
@@ -977,6 +1003,9 @@ pub struct Ack {
     pub created: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<u32>,
+    /// The new group or channel, once its creation suggestion has completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Ulid>,
 }
 
 impl Suggestion {
@@ -1003,6 +1032,11 @@ impl Suggestion {
                 suggestion.check().ok()?;
                 Some(suggestion)
             }
+            "create_chat" => {
+                let suggestion = Suggestion::CreateChat(serde_json::from_value(value).ok()?);
+                suggestion.check().ok()?;
+                Some(suggestion)
+            }
             _ => Some(Suggestion::Unknown),
         }
     }
@@ -1018,6 +1052,12 @@ impl Suggestion {
                 }
                 Ok(())
             }
+            Suggestion::CreateChat(request)
+                if request.chat_type.username_base(&request.username).is_some() =>
+            {
+                Ok(())
+            }
+            Suggestion::CreateChat(_) => Err(FormError::Suggestion),
             Suggestion::Unknown => Err(FormError::Suggestion),
         }
     }
@@ -1026,10 +1066,10 @@ impl Suggestion {
 impl Ack {
     /// `created` and `left` are there exactly when it was accepted.
     pub fn check(&self) -> Result<(), FormError> {
-        if self.accepted == self.created.is_some() && self.accepted == self.left.is_some() {
-            Ok(())
-        } else {
-            Err(FormError::Ack)
+        match (self.accepted, self.created, self.left, self.chat) {
+            (false, None, None, None) | (true, Some(_), Some(_), None) => Ok(()),
+            (true, None, None, Some(chat)) if chat != Ulid::ZERO => Ok(()),
+            _ => Err(FormError::Ack),
         }
     }
 }
@@ -1931,6 +1971,14 @@ pub struct TopicsBody {
     pub topic_list: Vec<Ulid>,
 }
 
+/// The topic list a manager reviewed and the arrangement they want to save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicsChange {
+    #[serde(flatten)]
+    pub topics: TopicsBody,
+    pub expected_topics: Vec<Ulid>,
+}
+
 /// A group's or channel's sealed profile, as a device sends it. Also the body of `PUT
 /// /api/v1/chats/{id}/profile`. `photo` is the chat file it names, kept from now on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2053,10 +2101,11 @@ pub struct TopicProfileItem {
     pub version: u64,
 }
 
-/// What a topic's sealed profile holds, as JSON: its bio, links, photo and rules. Its name stays in
-/// the group's topic list.
+/// A topic's sealed name, bio, links, photo and rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicProfilePlain {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bio: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2345,13 +2394,6 @@ pub enum ServerFrame {
     CallEvent(Box<CallEvent>),
     /// Something happened in a group or channel, sent to the online devices of those it is for.
     ChatEvent(Box<ChatEvent>),
-    /// A new topic's id, answering `topic_id`.
-    TopicId {
-        #[serde(rename = "ref")]
-        reference: Ulid,
-        chat: Ulid,
-        topic: Ulid,
-    },
     /// A group's or channel's members and their roles, answering `members`.
     Members {
         #[serde(rename = "ref")]
@@ -2457,7 +2499,6 @@ impl ServerFrame {
             | Self::Chats { reference, .. }
             | Self::MessageRange { reference, .. }
             | Self::FolderId { reference, .. }
-            | Self::TopicId { reference, .. }
             | Self::Members { reference, .. }
             | Self::PresenceOf { reference, .. } => Some(*reference),
             Self::Kv { reference, .. }
@@ -2854,12 +2895,6 @@ pub struct MemberListReply {
     pub member_list: Vec<MemberItem>,
 }
 
-/// `POST /api/v1/chats/{id}/topics/id`: a new topic's id, kept for this account for 5 minutes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TopicReply {
-    pub topic: Ulid,
-}
-
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLogItem {
@@ -3009,6 +3044,16 @@ pub struct CreateGroupBody {
     pub wrap_list: Vec<WrapItem>,
 }
 
+/// The saved body of a new topic, including its client-generated ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTopicBody {
+    pub chat: Ulid,
+    pub topic: Ulid,
+    pub profile: ChatProfileBody,
+    #[serde(default)]
+    pub options: TopicOptionsBody,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatReply {
     pub chat: Ulid,
@@ -3019,6 +3064,8 @@ pub struct ChatReply {
 /// video, doc or file. `size` is the encrypted bytes, and `chunks` how many.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateFileBody {
+    /// The client-generated ID, saved before the allocation is sent.
+    pub file: Ulid,
     pub kind: ContentKind,
     pub size: u64,
     pub chunks: u64,

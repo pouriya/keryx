@@ -269,6 +269,12 @@
     <string name="question_answer">Answer</string>
     <string name="question_show_answer">Show answer</string>
     <string name="suggestion_label">Suggested folder</string>
+    <string name="suggestion_create_group">Suggested group</string>
+    <string name="suggestion_create_channel">Suggested channel</string>
+    <string name="suggestion_chat_owner">You’ll own this chat. The agent will join as a moderator.</string>
+    <string name="suggestion_chat_created">Chat created</string>
+    <string name="suggestion_chat_failed">Couldn’t finish creating the chat.</string>
+    <string name="suggestion_chat_agent_invite">The chat was created. The agent requires an invitation to join.</string>
     <string name="suggestion_unknown">Suggestion</string>
     <string name="suggestion_copy">Copy</string>
     <string name="suggestion_move">Move</string>
@@ -506,7 +512,6 @@
     <string name="group_delete">Delete group</string>
     <string name="channel_delete">Delete channel</string>
     <string name="group_leave_ask">Leave %1$s?</string>
-    <string name="group_leave_last">Leaving deletes %1$s and all its messages for everyone. To keep it, make someone else owner first.</string>
     <string name="group_delete_ask">Delete %1$s for everyone?</string>
     <string name="group_delete_button">Delete</string>
     <string name="group_delete_leave">Delete and leave</string>
@@ -514,7 +519,6 @@
     <string name="group_cancel">Cancel</string>
     <string name="group_view_profile">View profile</string>
     <string name="group_make_moderator">Make moderator</string>
-    <string name="group_make_owner">Make owner</string>
     <string name="group_make_member">Make member</string>
     <string name="channel_make_member">Make subscriber</string>
     <string name="group_remove_member">Remove from group</string>
@@ -526,6 +530,7 @@
     <string name="group_no_history">Nothing yet.</string>
     <string name="group_edit">Edit</string>
     <string name="group_save">Save</string>
+    <string name="topics_changed">The topic list changed. Reopen it and review the current order.</string>
     <string name="group_topics_title">Topics</string>
     <string name="group_new_topic">New topic</string>
     <string name="group_topic_name">Topic name</string>
