@@ -1431,7 +1431,7 @@ pub enum Input {
     Command {
         command: Command,
     },
-    /// The trusted host supplies this agent's device-local policy. None disables discovery support.
+    /// The trusted host supplies this agent's device-local policy. None restores the host default.
     #[cfg(feature = "script")]
     SetScriptPolicy {
         agent: Ulid,
@@ -1444,6 +1444,12 @@ pub enum Input {
     },
     #[cfg(feature = "script")]
     ReadScriptRuns,
+    /// A script uses the same local archive as the app, with its own search cursor.
+    #[cfg(feature = "script")]
+    ScriptSearch {
+        id: Ulid,
+        text: Secret,
+    },
     /// Submit a durable action using a client-generated id.
     Submit {
         id: Ulid,
@@ -1966,6 +1972,18 @@ pub enum Event {
         policy_list: HashMap<Ulid, crate::script::Policy>,
         completion_list: Vec<crate::script::Completion>,
         journal_list: Vec<Secret>,
+        default_policy: Option<Box<crate::script::Policy>>,
+    },
+    #[cfg(feature = "script")]
+    ScriptOffered {
+        chat: Ulid,
+        seq: u64,
+    },
+    #[cfg(feature = "script")]
+    ScriptSearchHits {
+        id: Ulid,
+        result: Option<crate::script::SearchPage>,
+        code: Option<String>,
     },
     ScriptClaimState {
         chat: Ulid,
@@ -3290,10 +3308,19 @@ enum StorageStatus {
 }
 
 enum EventStoreWait {
-    Load { resume: bool, token: Option<Secret> },
-    OutboxDependency { id: Ulid },
+    Load {
+        resume: bool,
+        token: Option<Secret>,
+    },
+    OutboxDependency {
+        id: Ulid,
+    },
     Read,
     Scan,
+    #[cfg(feature = "script")]
+    ScriptScan {
+        action: Ulid,
+    },
     Attachment(Attachment),
     Previews,
 }
@@ -4092,6 +4119,8 @@ pub struct Client {
     #[cfg(feature = "script")]
     script_policies: HashMap<(Ulid, Ulid), crate::script::Policy>,
     #[cfg(feature = "script")]
+    script_default_policy: Option<crate::script::Policy>,
+    #[cfg(feature = "script")]
     script_claims: HashSet<(Ulid, u64)>,
     #[cfg(feature = "script")]
     script_runs: BTreeMap<(Ulid, u64), (crate::script::Journal, u64)>,
@@ -4158,6 +4187,8 @@ pub struct Client {
     reading: HashMap<u64, Ulid>,
     /// The search through the archive, while one is under way or can go on.
     scan: Option<Scan>,
+    #[cfg(feature = "script")]
+    script_scans: HashMap<Ulid, (Scan, Vec<crate::script::SearchHit>)>,
     /// This account's devices, as handed to the platform.
     own_devices: Vec<Ulid>,
     profiles: HashMap<Ulid, ProfileState>,
@@ -4438,6 +4469,22 @@ struct Scan {
     /// Messages already judged, by a newer edit or a delete.
     edited: HashSet<(Ulid, u64)>,
     more: bool,
+}
+
+impl Scan {
+    fn new(text: Secret) -> Option<Self> {
+        let (needle, _) = fold(text.0.trim());
+        (!needle.is_empty()).then(|| Self {
+            text,
+            needle,
+            reading: None,
+            before: None,
+            scanned: 0,
+            found: 0,
+            edited: HashSet::new(),
+            more: true,
+        })
+    }
 }
 
 /// Text as a search compares it, chosen by the author: lower case, Arabic ي, ى and ك as Persian ی
@@ -4812,6 +4859,8 @@ impl Client {
             #[cfg(feature = "script")]
             script_policies: HashMap::new(),
             #[cfg(feature = "script")]
+            script_default_policy: None,
+            #[cfg(feature = "script")]
             script_claims: HashSet::new(),
             #[cfg(feature = "script")]
             script_runs: BTreeMap::new(),
@@ -4852,6 +4901,8 @@ impl Client {
             rows_saving: HashMap::new(),
             reading: HashMap::new(),
             scan: None,
+            #[cfg(feature = "script")]
+            script_scans: HashMap::new(),
             own_devices: Vec::new(),
             profiles: HashMap::new(),
             profile_asked: HashSet::new(),
@@ -4917,6 +4968,13 @@ impl Client {
             clear_files: false,
         });
         client
+    }
+
+    /// Supplies the host's built-in functions before the account's first sync.
+    #[cfg(feature = "script")]
+    pub fn with_script_policy(mut self, policy: crate::script::Policy) -> Self {
+        self.script_default_policy = Some(policy);
+        self
     }
 
     /// This device, once it has one. For tests and tools that need to sign by hand.
@@ -5046,6 +5104,7 @@ impl Client {
             }
             #[cfg(feature = "script")]
             Input::ReadScriptRuns => self.event(Event::ScriptRuns {
+                default_policy: self.script_default_policy.clone().map(Box::new),
                 completion_list: self.script_completions.values().cloned().collect(),
                 policy_list: self
                     .script_policies
@@ -5063,6 +5122,23 @@ impl Client {
                     })
                     .collect(),
             }),
+            #[cfg(feature = "script")]
+            Input::ScriptSearch { id, text } => {
+                if self.storage.is_some() && self.device.is_some() {
+                    if let Some(scan) = Scan::new(text) {
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            self.script_scans.entry(id)
+                        {
+                            entry.insert((scan, Vec::new()));
+                            self.script_scan_page(id);
+                        }
+                    } else {
+                        self.script_search_error(id, "bad_search");
+                    }
+                } else {
+                    self.script_search_error(id, "unavailable");
+                }
+            }
             Input::Submit {
                 id,
                 command,
@@ -6006,6 +6082,14 @@ impl Client {
                         total,
                     },
                 ) => self.rows_scanned(id, message_list, total),
+                #[cfg(feature = "script")]
+                (
+                    EventStoreWait::ScriptScan { action },
+                    EventStoreResult::Scanned { message_list, .. },
+                ) => {
+                    self.script_scanned(action, id, message_list);
+                }
+
                 (waiting, EventStoreResult::Failed { error }) => {
                     match waiting {
                         EventStoreWait::Load { .. } => storage.status = StorageStatus::Unloaded,
@@ -6036,6 +6120,11 @@ impl Client {
                             self.scan = None
                         }
                         EventStoreWait::Scan => {}
+                        #[cfg(feature = "script")]
+                        EventStoreWait::ScriptScan { action } => {
+                            self.script_search_error(action, error.code());
+                        }
+
                         EventStoreWait::Previews if storage.preview_list.is_none() => return,
                         EventStoreWait::Previews => {}
                     }
@@ -6681,19 +6770,8 @@ impl Client {
                 );
             }
             Command::SearchMessages { text } => {
-                let (needle, _) = fold(text.0.trim());
-                self.scan = None;
-                if !needle.is_empty() {
-                    self.scan = Some(Scan {
-                        text: text.clone(),
-                        needle,
-                        reading: None,
-                        before: None,
-                        scanned: 0,
-                        found: 0,
-                        edited: HashSet::new(),
-                        more: true,
-                    });
+                self.scan = Scan::new(text);
+                if self.scan.is_some() {
                     self.scan_rows();
                 }
             }
@@ -7205,9 +7283,21 @@ impl Client {
                         #[cfg(feature = "script")]
                         let functions = self.account.and_then(|account| {
                             (api_version == SCRIPT_API_VERSION)
-                                .then(|| self.script_policies.get(&(account, agent)))
+                                .then(|| {
+                                    let saved = self.script_policies.get(&(account, agent));
+                                    match (&self.script_default_policy, saved) {
+                                        (Some(default), Some(saved)) => {
+                                            let mut policy = saved.clone();
+                                            policy.available.clone_from(&default.available);
+                                            Some(policy.functions())
+                                        }
+                                        (Some(policy), None) | (None, Some(policy)) => {
+                                            Some(policy.functions())
+                                        }
+                                        (None, None) => None,
+                                    }
+                                })
                                 .flatten()
-                                .map(crate::script::Policy::functions)
                         });
                         #[cfg(not(feature = "script"))]
                         let functions = {
@@ -8346,27 +8436,7 @@ impl Client {
             return;
         }
         scan.reading = None;
-        let read = message_list.len();
-        let mut hit_list = Vec::new();
-        let mut looked: usize = 0;
-        for message in &message_list {
-            looked += 1;
-            scan.before = Some(ScanAt {
-                saved_at: message.server_saved_at.unwrap_or(0),
-                chat: message.chat,
-                seq: message.seq,
-            });
-            if let Some(hit) = self.scanned_one(&mut scan, message) {
-                hit_list.push(hit);
-                scan.found += 1;
-                if scan.found >= SEARCH_HITS {
-                    break;
-                }
-            }
-        }
-        scan.scanned += u64::try_from(looked).unwrap_or(u64::MAX);
-        scan.more = looked < read || u32::try_from(read).is_ok_and(|read| read >= SCAN_ROWS);
-        let done = scan.found >= SEARCH_HITS || !scan.more;
+        let (hit_list, done) = self.scan_page(&mut scan, &message_list);
         self.event(Event::MessageHits {
             text: scan.text.clone(),
             hit_list,
@@ -8379,6 +8449,86 @@ impl Client {
         if !done {
             self.scan_rows();
         }
+    }
+
+    #[cfg(feature = "script")]
+    fn script_scan_page(&mut self, action: Ulid) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let Some((scan, _)) = self.script_scans.get_mut(&action) else {
+            return;
+        };
+        scan.reading = Some(id);
+        let before = scan.before;
+        self.read_store(
+            id,
+            EventStoreRequest::ScanRows {
+                before,
+                limit: SCAN_ROWS,
+            },
+            EventStoreWait::ScriptScan { action },
+        );
+    }
+
+    #[cfg(feature = "script")]
+    fn script_scanned(&mut self, action: Ulid, id: u64, message_list: Vec<MessageFrame>) {
+        let Some((mut scan, mut hits)) = self.script_scans.remove(&action) else {
+            return;
+        };
+        if scan.reading != Some(id) {
+            self.script_scans.insert(action, (scan, hits));
+            return;
+        }
+        let (page, done) = self.scan_page(&mut scan, &message_list);
+        hits.extend(page.into_iter().map(crate::script::SearchHit::from));
+        if done {
+            self.event(Event::ScriptSearchHits {
+                id: action,
+                result: Some(crate::script::SearchPage {
+                    hit_list: hits,
+                    more: scan.more,
+                }),
+                code: None,
+            });
+        } else {
+            self.script_scans.insert(action, (scan, hits));
+            self.script_scan_page(action);
+        }
+    }
+
+    #[cfg(feature = "script")]
+    fn script_search_error(&mut self, id: Ulid, code: &str) {
+        self.script_scans.remove(&id);
+        self.event(Event::ScriptSearchHits {
+            id,
+            result: None,
+            code: Some(code.to_string()),
+        });
+    }
+
+    fn scan_page(&self, scan: &mut Scan, message_list: &[MessageFrame]) -> (Vec<Hit>, bool) {
+        let read = message_list.len();
+        let mut hit_list = Vec::new();
+        let mut looked: usize = 0;
+        for message in message_list {
+            looked += 1;
+            scan.before = Some(ScanAt {
+                saved_at: message.server_saved_at.unwrap_or(0),
+                chat: message.chat,
+                seq: message.seq,
+            });
+            if let Some(hit) = self.scanned_one(scan, message) {
+                hit_list.push(hit);
+                scan.found += 1;
+                if scan.found >= SEARCH_HITS {
+                    break;
+                }
+            }
+        }
+        scan.scanned += u64::try_from(looked).unwrap_or(u64::MAX);
+        scan.more = looked < read || u32::try_from(read).is_ok_and(|read| read >= SCAN_ROWS);
+        let done = scan.found >= SEARCH_HITS || !scan.more;
+        (hit_list, done)
     }
 
     /// One row of a search: a hit when its newest text, a caption or a file's name, description,
@@ -8410,6 +8560,7 @@ impl Client {
                     | ContentKind::File
                     | ContentKind::MediaBundle
                     | ContentKind::Graph
+                    | ContentKind::ScriptRequest
             )
         ) {
             return None;
@@ -8434,7 +8585,9 @@ impl Client {
             content_of(&body, message.content_kind)
         };
         let mut fields: Vec<&str> = Vec::new();
-        if let Some(text) = &opened.text {
+        if message.content_kind == Some(ContentKind::ScriptRequest) {
+            fields.push(&opened.script_request.as_ref()?.title.0);
+        } else if let Some(text) = &opened.text {
             fields.push(&text.0);
         }
         if let Some(graph) = &opened.graph
@@ -11896,7 +12049,8 @@ impl Client {
             if self.script_runs.get(&key).is_some_and(|(journal, _)| {
                 journal.key().result_id() == id
                     && journal.terminal_status() == Some(result.status.as_str())
-            }) {
+            }) && let Some(device) = self.device.as_ref().map(Device::record)
+            {
                 self.script_claims.remove(&key);
                 self.script_runs.remove(&key);
                 self.script_cleanup_pending = true;
@@ -11907,6 +12061,7 @@ impl Client {
                         request: result.request,
                         status: result.status.clone(),
                         result: seq,
+                        device: device.device,
                     },
                 );
             }
@@ -18070,7 +18225,7 @@ impl Client {
                 self.chat(chat).reopen_rows.remove(&message.seq);
                 #[cfg(feature = "script")]
                 if !message.hidden {
-                    self.script_claims.remove(&(chat, message.seq));
+                    self.forget_script_request(chat, message.seq);
                 }
                 self.event(Event::Removed {
                     chat,
@@ -18211,6 +18366,8 @@ impl Client {
             let mine = self.account == Some(known.account);
             let end = self.call_ends.get(&(chat, message.seq)).copied();
             let shown = shown(&message, Some(known.account), mine, content, end);
+            #[cfg(feature = "script")]
+            self.keep_script_receipt(&shown);
             if reply_to_capabilities
                 && kind == Kind::Content
                 && shown.encrypted
@@ -18259,6 +18416,13 @@ impl Client {
                     self.command(command);
                 }
             }
+            #[cfg(feature = "script")]
+            let offer_script = reply_to_capabilities
+                && kind == Kind::Content
+                && shown.encrypted
+                && !mine
+                && shown.script_request.is_some()
+                && self.agent_token.is_none();
             match (kind, message.pointer_seq) {
                 (Kind::Edit, Some(target_seq)) => {
                     if shown.problem.is_none()
@@ -18282,6 +18446,13 @@ impl Client {
                     });
                 }
                 _ => self.event(Event::Message { message: shown }),
+            }
+            #[cfg(feature = "script")]
+            if offer_script {
+                self.event(Event::ScriptOffered {
+                    chat,
+                    seq: message.seq,
+                });
             }
         }
         if need_devices && !self.chat(chat).fetching_devices {
@@ -18347,6 +18518,45 @@ impl Client {
         self.dirty = true;
     }
 
+    #[cfg(feature = "script")]
+    fn keep_script_receipt(&mut self, shown: &Shown) {
+        if self.storage.is_some()
+            && self.agent_token.is_none()
+            && shown.mine
+            && shown.encrypted
+            && shown.problem.is_none()
+            && let (Some(result), Some(device)) = (&shown.script_result, shown.device)
+            && result.request < shown.seq
+        {
+            let key = (shown.chat, result.request);
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.script_completions.entry(key)
+            {
+                entry.insert(crate::script::Completion {
+                    chat: shown.chat,
+                    request: result.request,
+                    status: result.status.clone(),
+                    result: shown.seq,
+                    device,
+                });
+                self.dirty = true;
+            }
+        }
+    }
+
+    #[cfg(feature = "script")]
+    fn forget_script_request(&mut self, chat: Ulid, seq: u64) {
+        let key = (chat, seq);
+        self.script_claims.remove(&key);
+        if self.script_runs.remove(&key).is_some() {
+            self.script_cleanup_pending = true;
+            self.dirty = true;
+        }
+        if self.script_completions.remove(&key).is_some() {
+            self.dirty = true;
+        }
+    }
+
     fn verified_delete(&mut self, message: &MessageFrame, target: u64) {
         if let Some(storage) = self.storage.as_mut()
             && storage
@@ -18355,6 +18565,8 @@ impl Client {
                 .any(|(_, rows)| rows.message_list.contains(message))
         {
             storage.verified_deletes.insert((message.chat, message.seq));
+            #[cfg(feature = "script")]
+            self.forget_script_request(message.chat, target);
             self.chat(message.chat).reopen_rows.remove(&target);
             self.clear_cached_preview(message.chat, target);
             self.cancel_downloads(|file| {

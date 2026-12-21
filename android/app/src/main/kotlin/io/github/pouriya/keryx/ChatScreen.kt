@@ -360,6 +360,10 @@ internal fun ChatScreen(
     onFolder: (String) -> Unit,
     onProfile: (String) -> Unit,
     group: GroupView? = null,
+    scriptAgent: String? = null,
+    scriptOwner: Boolean = false,
+    scriptChatName: (String) -> String? = { null },
+    onSeekFinished: (Long, Boolean) -> Unit = { _, _ -> },
 ) {
     val dark = isDark()
     val ink = ink()
@@ -370,6 +374,12 @@ internal fun ChatScreen(
     var modal by remember { mutableStateOf<Modal?>(null) }
     var graphViewer by remember(talk.chat) { mutableStateOf<GraphPicture?>(null) }
     var toast by remember { mutableStateOf<String?>(null) }
+    val scripts by attachments.scripts.ui.collectAsState()
+    val savedScriptMode = scripts.policies[scriptAgent]?.mode ?: ScriptMode.Restricted
+    val scriptMode = if (savedScriptMode == ScriptMode.Auto && !scriptOwner) ScriptMode.Restricted else savedScriptMode
+    var scriptSource by remember(talk.chat) { mutableStateOf<ScriptRequest?>(null) }
+    var scriptReview by remember(talk.chat) { mutableStateOf<ScriptKey?>(null) }
+    var scriptModes by remember(talk.chat) { mutableStateOf(false) }
     val reactionLimit = stringResource(R.string.chat_reaction_limit)
 
     fun react(
@@ -436,7 +446,7 @@ internal fun ChatScreen(
     var readingCaption by remember(attachmentPlace) { mutableStateOf<List<CaptionPart>?>(null) }
     val chatCovered =
         modal != null || form != null || attach || source != null || readingCaption != null ||
-            media != null || graphViewer != null
+            media != null || graphViewer != null || scriptSource != null || scriptReview != null || scriptModes
     val context = LocalContext.current
     val voice = remember(attachmentPlace) { VoiceRecorder(context.applicationContext) }
     val player = remember(attachmentPlace) { AttachmentPlayer() }
@@ -728,6 +738,7 @@ internal fun ChatScreen(
             matched.activities?.let { expandedActivities.addAll(it.map(Bubble::key)) }
         } else {
             state.animateScrollToItem(at)
+            key.removePrefix("s").toLongOrNull()?.let { onSeekFinished(it, true) }
         }
     }
     LaunchedEffect(talk.seeking, rows, talk.hasOlder, talk.pagesLoaded) {
@@ -748,6 +759,35 @@ internal fun ChatScreen(
             onOlder()
         } else {
             talk.seeking = null
+            onSeekFinished(seq, false)
+        }
+    }
+
+    scriptSource?.let { request -> ScriptSourceViewer(request) { scriptSource = null } }
+    scriptReview?.let { key ->
+        val card = scripts.cards[key]
+        val action = card?.action
+        if (card?.phase == ScriptPhase.Approval && action != null) {
+            ScriptActionSheet(
+                action,
+                title,
+                scriptChatName,
+                { account -> people[account]?.let { it.display_name ?: it.username } },
+                { scriptReview = null },
+                { decision -> attachments.scripts.decide(key, action, decision) },
+            )
+        } else if (card?.phase in listOf(ScriptPhase.Retry, ScriptPhase.Finished, ScriptPhase.OtherDevice, ScriptPhase.LinkedDevice)) {
+            LaunchedEffect(key, card) { scriptReview = null }
+        }
+    }
+    if (scriptModes && scriptAgent != null) {
+        ScriptModeSheet(
+            scriptMode,
+            scriptOwner,
+            { scriptModes = false },
+        ) { mode ->
+            attachments.scripts.mode(scriptAgent, mode)
+            scriptModes = false
         }
     }
 
@@ -833,6 +873,11 @@ internal fun ChatScreen(
                     presence?.state,
                     ink,
                     onBack,
+                    trailing = {
+                        if (scriptAgent != null) {
+                            ScriptModeChip(scriptMode) { scriptModes = true }
+                        }
+                    },
                 ) {
                     person?.let(onProfile)
                 }
@@ -904,8 +949,46 @@ internal fun ChatScreen(
                                     bubble.account?.takeIf { !(channel && bubble.thread == null) }?.let { account ->
                                         { onProfile(account) }
                                     }
+                                val request = bubble.script
+                                val scriptKey = bubble.seq?.takeIf { request != null }?.let { ScriptKey(attachmentPlace.chat, it) }
+                                val scriptControls =
+                                    scriptKey?.let { key ->
+                                        if (!bubble.mine) LaunchedEffect(key) { attachments.scripts.observe(key) }
+                                        ScriptCardControls(
+                                            state = scripts.cards[key],
+                                            onRead = { scriptSource = request },
+                                            onRun =
+                                                if (bubble.mine) {
+                                                    null
+                                                } else {
+                                                    (
+                                                        {
+                                                            scriptReview = key
+                                                            attachments.scripts.tap(key, ScriptClaimAction.Run)
+                                                        }
+                                                    )
+                                                },
+                                            onDeny =
+                                                if (bubble.mine) {
+                                                    null
+                                                } else {
+                                                    (
+                                                        {
+                                                            attachments.scripts.tap(
+                                                                key,
+                                                                ScriptClaimAction.Deny,
+                                                            )
+                                                        }
+                                                    )
+                                                },
+                                            onReview = { scriptReview = key },
+                                            onStop = { attachments.scripts.stop(key) },
+                                            onPrevious = ::jump,
+                                        )
+                                    }
                                 MessageRow(
                                     bubble = bubble,
+                                    scriptControls = scriptControls,
                                     type = type,
                                     me = me,
                                     people = people,
@@ -1463,6 +1546,7 @@ private fun TopBar(
     state: String?,
     ink: Ink,
     onBack: () -> Unit,
+    trailing: @Composable () -> Unit,
     onPerson: () -> Unit,
 ) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -1500,6 +1584,7 @@ private fun TopBar(
                 }
             }
         }
+        trailing()
     }
 }
 
@@ -1629,6 +1714,7 @@ private fun MessageRow(
     showDate: Boolean = false,
     onCallDetail: (() -> Unit)? = null,
     onPlayCall: (() -> Unit)? = null,
+    scriptControls: ScriptCardControls? = null,
 ) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val density = LocalDensity.current
@@ -1736,6 +1822,28 @@ private fun MessageRow(
                 !selecting,
                 onChip,
             ) {
+                val request = bubble.script
+                if (request != null && scriptControls != null) {
+                    ScriptCard(
+                        request,
+                        scriptControls,
+                        selecting,
+                        onSelect,
+                        stamp,
+                        quote =
+                            if (bubble.reply == null) {
+                                null
+                            } else {
+                                (
+                                    {
+                                        Quote(bubble, talk, me, people, bubble.mine && dark, ink, onJump)
+                                    }
+                                )
+                            },
+                        modifier = Modifier.widthIn(max = maxWidth).clip(shape).background(fill),
+                    )
+                    return@ReactionFrame
+                }
                 val sticker = bubble.sticker
                 if (sticker != null && !bubble.locked) {
                     StickerBubble(bubble, sticker, me, people, talk, selecting, stickers, ink, {}, onSelect, onJump, stamp)

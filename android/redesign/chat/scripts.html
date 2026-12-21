@@ -276,7 +276,7 @@ const copy = {
     readInfo: 'Allows reads, navigation and approved results. Blocks changes.',
     autoInfo: 'Linked follow-ups can start here. Undecided actions ask first.',
     ownerOnly: 'Only the agent owner can select Auto.',
-    fromAgent: 'Agent’s reason', yes: 'Yes', no: 'No', always: 'Always', never: 'Never',
+    fromAgent: 'Agent’s task', yes: 'Yes', no: 'No', always: 'Always', never: 'Never',
     scope: 'Always and Never apply to this action type for this agent on this device.',
     openTitle: 'Open a message in Ali’s chat', openReason: 'Show you the pickup confirmation.',
     openAt: 'Message', aliQuestion: 'What time works for pickup?', pickup: 'Friday at 14:30 works for pickup.', opened: 'Opened the pickup confirmation.', noOpen: 'Opening the pickup message was declined.',
@@ -306,7 +306,7 @@ const copy = {
     readInfo: 'خواندن، باز کردن گفت‌وگو و ارسال نتیجه با تأیید مجاز است. تغییرات مسدودند.',
     autoInfo: 'ادامهٔ اجرای قبلی می‌تواند خودکار شروع شود. اقدام‌های بدون تصمیم قبلی تأیید می‌خواهند.',
     ownerOnly: 'فقط مالک دستیار می‌تواند حالت خودکار را انتخاب کند.',
-    fromAgent: 'دلیل دستیار', yes: 'بله', no: 'خیر', always: 'همیشه', never: 'هرگز',
+    fromAgent: 'کار دستیار', yes: 'بله', no: 'خیر', always: 'همیشه', never: 'هرگز',
     scope: 'همیشه و هرگز برای همین نوع اقدام، از همین دستیار و روی همین دستگاه اعمال می‌شوند.',
     openTitle: 'باز کردن پیام در گفت‌وگوی علی', openReason: 'پیام تأیید تحویل را به شما نشان بدهم.',
     openAt: 'پیام', aliQuestion: 'چه ساعتی برای تحویل مناسبه؟', pickup: 'برای تحویل، جمعه ساعت ۱۴:۳۰ مناسبه.', opened: 'پیام تأیید تحویل باز شد.', noOpen: 'باز کردن پیام تحویل رد شد.',
@@ -482,27 +482,27 @@ function sheet(s, t, index) {
 }
 
 function sourceText(s, t) {
-  const reason = JSON.stringify(t.sendReason), message = JSON.stringify(t.sentText);
+  const task = JSON.stringify(t.sendReason), message = JSON.stringify(t.sentText);
   const query = JSON.stringify(t.verification);
   const lookup = JSON.stringify(t.searchReason);
   const ali = '01KCTG96Y46G4N2P12A7W21EZ4';
   if (s.follow) return [
     '# Open the saved pickup confirmation',
-    '_, error = keryx.open_message(',
-    `    "${ali}", 24816,`,
-    `    reason = ${JSON.stringify(t.openReason)},`,
+    '_, error = keryx.ui_goto(',
+    `    "message", ["${ali}", 24816],`,
+    `    task = ${JSON.stringify(t.openReason)},`,
     ')',
   ].join('\n');
   return [
     '# Confirm the pickup with Ali',
     `hits, error = keryx.search_messages(`,
-    `    ${query}, reason = ${lookup},`,
+    `    ${query}, task = ${lookup},`,
     ')',
     'if error == None and hits["hit_list"]:',
     '    sent, error = keryx.send(',
     `        chat = "${ali}",`,
     `        text = ${message},`,
-    `        reason = ${reason},`,
+    `        task = ${task},`,
     '    )',
     '    if error == None:',
     ...t.output.split('\n').map((line) => `        print(${JSON.stringify(line)})`),

@@ -205,6 +205,7 @@ class Engine internal constructor(
     private val boundAccount: (SavedAccount) -> Unit,
     private val delegateLogin: (String, String, Command.LogIn) -> Boolean,
     private val clearedAccount: (SavedAccount) -> Unit,
+    scriptChanged: (ScriptKey, String?) -> Unit,
 ) {
     private val thread = Executors.newSingleThreadScheduledExecutor()
     private val http = OkHttpClient()
@@ -241,6 +242,24 @@ class Engine internal constructor(
     private val attachmentLocations = ConcurrentHashMap<String, Attachment>()
     private val downloadedJobs = ConcurrentHashMap<String, Event.FileJob>()
     private val uploadProgress = HashMap<String, Event.FileJob>()
+    internal val scripts =
+        ScriptRuns(
+            thread,
+            ::feed,
+            { id, command -> enqueue(id, command) },
+            { storedAccount?.device },
+            { bound },
+            { key ->
+                try {
+                    val row = archive?.message(key.chat, key.seq)
+                    row?.content_kind == CONTENT_SCRIPT_REQUEST && row.kind == 0 && !row.hidden
+                } catch (_: android.database.SQLException) {
+                    false
+                }
+            },
+            scriptChanged,
+        )
+
     private val requestedDownloads = HashSet<String>()
     private val stickersAsked = HashMap<String, Long>()
     private var writingExport: Long? = null
@@ -289,6 +308,7 @@ class Engine internal constructor(
                 return@execute
             }
             feed(Input.RetryStorage)
+            scripts.storageRetried()
             if (account != null && !account.cleanup) {
                 try {
                     val token = vault.get(account.address, account.account, "token")?.toString(Charsets.UTF_8)
@@ -1374,6 +1394,7 @@ class Engine internal constructor(
             socket = null
             timer?.cancel(false)
             closeArchive()
+            scripts.reset()
             files.shutdown()
             preparing.shutdown()
             generation += 1
@@ -1408,6 +1429,7 @@ class Engine internal constructor(
         socket = null
         timer?.cancel(false)
         bound = null
+        scripts.reset()
         storedAccount = scope
         fileStore = null
         login = null
@@ -1828,7 +1850,9 @@ class Engine internal constructor(
                     else -> Unit
                 }
                 attachmentEvent(showing)
+                // Apply the archive event first so a card status can update its original preview.
                 show(showing)
+                scripts.event(showing)
             }
         }
     }
@@ -1960,6 +1984,7 @@ class Engine internal constructor(
         feed(Input.StoredEvent(output.id, result))
         if (result is EventStoreResult.Loaded && storageFault == null) {
             storageLoaded = true
+            scripts.load()
             loadAttachments(scope.address, scope.account)
             feed(Input.Run(Command.InApp(inApp)))
             waitingForStore?.let { command ->

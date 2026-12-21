@@ -378,7 +378,7 @@ const BUILTIN_LIST: &[Builtin] = &[
     ),
     write(
         "keryx.send_script(chat, source, title=None, preview=None, previous_request=None, reply=None)",
-        "{seq} or {queued}; title and preview are required. Send client Starlark in a direct chat. Use the device's discovered functions with a reason and read each (value, error) pair. Use print() to build the result text. Link a follow-up with previous_request after the earlier result arrives",
+        "{seq} or {queued}; title and preview are required. Send client Starlark in a direct chat. Supply a task description of at least three words for every client function and read each (value, error) pair. Use print() to build the result text. Link a follow-up with previous_request after the earlier result arrives",
     ),
     write(
         "keryx.sticker(chat, sticker, topic=None, thread=None, reply=None)",

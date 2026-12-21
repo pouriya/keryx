@@ -5942,6 +5942,143 @@ fn offline_previews_skip_script_results_and_capability_messages() {
         if message.seq == request && message.script_request.as_ref().is_some_and(|script| script.title.0 == "Find the invoice")));
 }
 
+#[cfg(feature = "script")]
+#[test]
+fn script_request_search_matches_only_the_title_in_the_offline_archive() {
+    use keryx_core::client::ScriptRequest;
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.command(
+        omid,
+        Command::SendScriptRequest {
+            chat,
+            request: Box::new(ScriptRequest {
+                api_version: 1,
+                title: Secret("Invoice ۱۰".to_string()),
+                preview: Secret("only_in_preview".to_string()),
+                source: Secret("print('only_in_source')".to_string()),
+                previous_request: None,
+            }),
+            reply: None,
+        },
+    );
+    world.settle();
+    let request = world.phones[mina]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Message { message } if message.script_request.is_some() => Some(message.seq),
+            _ => None,
+        })
+        .expect("script request saved");
+
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    for (query, expected) in [
+        ("invoice 10", true),
+        ("only_in_preview", false),
+        ("only_in_source", false),
+    ] {
+        world.phones[mina].events.clear();
+        world.command(
+            mina,
+            Command::SearchMessages {
+                text: Secret(query.to_string()),
+            },
+        );
+        world.settle();
+        let hits: Vec<_> = world.phones[mina]
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::MessageHits { hit_list, .. } => Some(hit_list.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if expected {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].seq, request);
+            assert_eq!(hits[0].matched.0, "Invoice ۱۰");
+        } else {
+            assert!(hits.is_empty(), "{query} matched a private script field");
+        }
+    }
+
+    world.command(mina, Command::OpenChat { chat });
+    world.settle();
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::Message { message } if message.seq == request && message.script_request.is_some()
+    )));
+    assert!(
+        !world.phones[mina]
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ScriptOffered { .. }))
+    );
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn an_offline_script_search_and_an_app_search_keep_separate_archive_reads() {
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    tell(&mut world, omid, chat, "Invoice 10");
+    let pickup = tell(&mut world, omid, chat, "Pickup confirmed");
+    world.settle();
+    let pickup = world.sent_seq(omid, pickup).unwrap();
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+
+    world.phones[mina].stall_event_store = true;
+    world.command(
+        mina,
+        Command::SearchMessages {
+            text: Secret("invoice".to_string()),
+        },
+    );
+    let action = Ulid::from_bytes([32; 16]);
+    world.input(
+        mina,
+        Input::ScriptSearch {
+            id: action,
+            text: Secret("pickup".to_string()),
+        },
+    );
+    let read = |world: &mut World| {
+        let Some(Output::EventStore { id, request }) = world.phones[mina].archive_work.pop_front()
+        else {
+            panic!("expected an archive read");
+        };
+        assert!(matches!(
+            *request,
+            EventStoreRequest::ScanRows { before: None, .. }
+        ));
+        let scanned = world.phones[mina].event_store_do(id, *request);
+        (id, scanned)
+    };
+    let (app_id, app_page) = read(&mut world);
+    let (script_id, script_page) = read(&mut world);
+    assert_ne!(app_id, script_id);
+
+    // Platform completion may arrive out of order. Neither read cancels or changes the other.
+    world.input(mina, script_page);
+    world.input(mina, app_page);
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::ScriptSearchHits { id, result: Some(page), code: None }
+            if *id == action && !page.more && page.hit_list.len() == 1
+                && page.hit_list[0].chat == chat && page.hit_list[0].seq == pickup
+                && page.hit_list[0].snippet.0 == "Pickup confirmed"
+    )));
+    assert!(world.phones[mina].events.iter().any(|event| matches!(
+        event, Event::MessageHits { text, hit_list, done: true, .. }
+            if text.0 == "invoice" && hit_list.len() == 1 && hit_list[0].matched.0 == "Invoice"
+    )));
+}
+
 #[test]
 fn offline_previews_keep_unreadable_content_and_calls_leave_the_sort_time() {
     let (mut world, omid, mina, chat) = pair();
@@ -9569,10 +9706,10 @@ fn client_scripts_resume_from_saved_actions_and_keep_one_durable_send() {
     );
     let source = format!(
         r#"
-sent, err = keryx.send("{chat}", "invoice reminder", "Remind Mina")
-hits, err = keryx.search_messages("invoice", "Find the reminder that was sent")
+sent, err = keryx.send("{chat}", "invoice reminder", task="Remind Mina today")
+hits, err = keryx.search_messages("invoice", task="Find the reminder that was sent")
 if hits["hit_list"]:
-    opened, err = keryx.open_message("{chat}", sent["seq"], "Open the saved reminder")
+    opened, err = keryx.ui_goto("message", ["{chat}", sent["seq"]], task="Open the saved reminder")
     print("Navigation", err["code"])
 print("Matches", len(hits["hit_list"]))
 "#
@@ -9591,7 +9728,7 @@ print("Matches", len(hits["hit_list"]))
         available: [
             Operation::SendText,
             Operation::SearchMessages,
-            Operation::OpenMessage,
+            Operation::UiGoto,
         ]
         .into_iter()
         .collect(),
@@ -9642,7 +9779,7 @@ print("Matches", len(hits["hit_list"]))
     let Progress::Approve(action) = runner.progress(&policy) else {
         panic!("expected send approval");
     };
-    assert_eq!(action.reason.0, "Remind Mina");
+    assert_eq!(action.task.0, "Remind Mina today");
     assert_eq!(action.arguments.description(), "Send a text message");
     assert!(runner.decide(&mut policy, Decision::Always));
     let executing = save(&mut world, omid, &mut runner, &policy);
@@ -9710,7 +9847,7 @@ print("Matches", len(hits["hit_list"]))
         panic!("expected navigation approval");
     };
     assert!(
-        matches!(action.arguments, Arguments::OpenMessage { chat: target, .. } if target == chat)
+        matches!(action.arguments, Arguments::UiGoto { destination: keryx_core::script::Destination::Message { chat: target, .. } } if target == chat)
     );
     assert!(runner.decide(&mut policy, Decision::No));
     save(&mut world, omid, &mut runner, &policy);
@@ -9718,7 +9855,7 @@ print("Matches", len(hits["hit_list"]))
     let Progress::Approve(action) = runner.progress(&policy) else {
         panic!("expected output approval");
     };
-    assert_eq!(action.reason.0, "Share the result of the reminder");
+    assert_eq!(action.task.0, "Share the result of the reminder");
     assert!(
         matches!(&action.arguments, Arguments::ShareResult { text } if text.0 == "Navigation denied\nMatches 1\n")
     );
@@ -9782,10 +9919,11 @@ fn script_discovery_reports_local_policy_and_deduplicates_a_reply_after_reconnec
         available: [
             Operation::SearchMessages,
             Operation::SendText,
-            Operation::OpenChat,
+            Operation::UiGoto,
         ]
         .into_iter()
         .collect(),
+        ..Policy::default()
     };
     world.input(
         mina,
@@ -9822,7 +9960,7 @@ fn script_discovery_reports_local_policy_and_deduplicates_a_reply_after_reconnec
         [
             ("keryx.search_messages", ScriptFunctionState::Allowed),
             ("keryx.send", ScriptFunctionState::Denied),
-            ("keryx.open_chat", ScriptFunctionState::Asks),
+            ("keryx.ui_goto", ScriptFunctionState::Asks),
         ]
     );
     assert!(response.1.iter().all(|entry| !entry.docs.is_empty()));
@@ -10078,6 +10216,192 @@ fn a_full_disk_delays_the_script_checkpoint_acknowledgement_until_retry() {
     assert!(world.phones[owner].events.iter().any(|event| matches!(
         event, Event::ScriptRuns { journal_list, .. } if journal_list.len() == 1 && journal_list[0].0 == checkpoint
     )));
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn first_sync_advertises_platform_functions_before_any_agent_chat_opens() {
+    use keryx_core::client::{ScriptCapability, ScriptCapabilityStatus, ScriptFunctionState};
+    use keryx_core::script::{Grant, Mode, Operation, Policy};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    let device = world.device_of(mina);
+    let account = world.account(mina);
+    let agent = world.account(omid);
+    world.offline(mina);
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+
+    let mina = world.reopen_phone(mina, Some(account), Some(device));
+    world.phones[mina].client = Client::with_storage(
+        Auth::Cookie,
+        platform(),
+        StorageScope {
+            hostname: "chat.example".to_string(),
+            account,
+        },
+    )
+    .with_script_policy(Policy {
+        available: [
+            Operation::SearchMessages,
+            Operation::SendText,
+            Operation::UiGoto,
+        ]
+        .into(),
+        ..Policy::default()
+    });
+    world.input(
+        mina,
+        Input::StartStorage {
+            resume: true,
+            token: None,
+        },
+    );
+    world.settle();
+    let response = |world: &World| {
+        world.phones[omid]
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Message { message } if message.device == Some(device) => {
+                    match message.script_capability.as_deref() {
+                        Some(ScriptCapability::Response {
+                            status: ScriptCapabilityStatus::Supported,
+                            function_list,
+                            ..
+                        }) => Some(
+                            function_list
+                                .iter()
+                                .map(|function| (function.name.clone(), function.state))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("capability reply from this device")
+    };
+    assert_eq!(
+        response(&world),
+        ["keryx.search_messages", "keryx.send", "keryx.ui_goto"]
+            .map(|name| (name.to_string(), ScriptFunctionState::Asks)),
+    );
+
+    world.input(
+        mina,
+        Input::SetScriptPolicy {
+            agent,
+            policy: Some(Box::new(Policy {
+                mode: Mode::ReadOnly,
+                grants: [(Operation::SearchMessages, Grant::Always)].into(),
+                navigation_disabled: true,
+                ..Policy::default()
+            })),
+        },
+    );
+    world.settle();
+    world.command(omid, Command::RequestScriptCapabilities { chat });
+    world.settle();
+    assert_eq!(
+        response(&world)
+            .into_iter()
+            .map(|(_, state)| state)
+            .collect::<Vec<_>>(),
+        [
+            ScriptFunctionState::Allowed,
+            ScriptFunctionState::Denied,
+            ScriptFunctionState::Denied,
+        ]
+    );
+}
+
+#[cfg(feature = "script")]
+#[test]
+fn deleting_a_claimed_request_removes_its_private_checkpoint_on_restart() {
+    use keryx_core::client::ScriptRequest;
+    use keryx_core::protocol::ScriptClaimAction;
+    use keryx_core::script::{Policy, Progress};
+
+    let (mut world, omid, mina, chat) = pair();
+    let mina = world.reopen_with_event_store(mina, true);
+    world.settle();
+    world.command(
+        omid,
+        Command::SendScriptRequest {
+            chat,
+            request: Box::new(ScriptRequest {
+                api_version: 1,
+                title: Secret("Find the invoice".to_string()),
+                preview: Secret("Search the local messages".to_string()),
+                source: Secret("print(1)".to_string()),
+                previous_request: None,
+            }),
+            reply: None,
+        },
+    );
+    world.settle();
+    let request = world.phones[mina]
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Message { message } if message.script_request.is_some() => Some(message.seq),
+            _ => None,
+        })
+        .expect("script request saved");
+    let device = world.device_of(mina);
+    show_script_claim(
+        &mut world,
+        mina,
+        chat,
+        request,
+        device,
+        ScriptClaimAction::Run,
+    );
+    let mut runner = script_test_runner(chat, request, device);
+    let Progress::Save { journal, .. } = runner.progress(&Policy::default()) else {
+        panic!("initial script checkpoint");
+    };
+    let encoded = serde_json::to_string(&journal).unwrap();
+    world.input(
+        mina,
+        Input::SaveScriptRun {
+            journal: Secret(encoded.clone()),
+        },
+    );
+    world.settle();
+    world.input(mina, Input::ReadScriptRuns);
+    assert!(
+        matches!(world.phones[mina].events.last(), Some(Event::ScriptRuns { journal_list, .. })
+        if journal_list.len() == 1)
+    );
+
+    world.command(
+        omid,
+        Command::Delete {
+            chat,
+            target: Pointer::Seq(request),
+            remove: vec![],
+        },
+    );
+    world.settle();
+    let mina = world.reopen_with_event_store(mina, false);
+    world.settle();
+    world.input(mina, Input::ReadScriptRuns);
+    assert!(
+        matches!(world.phones[mina].events.last(), Some(Event::ScriptRuns { journal_list, .. })
+        if journal_list.is_empty())
+    );
+    world.input(
+        mina,
+        Input::SaveScriptRun {
+            journal: Secret(encoded),
+        },
+    );
+    assert_eq!(error_count(&world, mina, "bad_script_journal"), 1);
 }
 
 #[cfg(feature = "script")]

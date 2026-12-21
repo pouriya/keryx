@@ -1054,9 +1054,33 @@ until Keryx is visible. The questions about registering Android's capability
 inventory at client creation and keeping script searches separate from
 ordinary user searches are still open.
 
-Continue by wiring the worker to the existing protected checkpoint and
-stable outbox paths, then connect it to the approved Compose views. Recheck
-both Android ABIs with Starlark enabled. Ask the author to attach the phone
-once a build can run, pause and produce a result end to end. The first phone
-pass should include restart between action approval and result confirmation,
-the folded result, the AI badge and exact-message navigation.
+### Android worker, cards and search checkpoint
+
+The account engine now coordinates claims, protected checkpoints and durable
+outbox receipts. The interpreter runs on a separate worker. Android folds
+result updates into the original request card and uses the existing bubble
+shape, timestamp and reaction frame around script cards. The source viewer,
+approval sheet and the mode control opposite the agent name are implemented.
+
+Core advertises the host inventory at first sync. The author chose title-only
+search for script requests and a separate archive search for running scripts.
+`keryx.ui_goto` covers chat, message and Search destinations. Its per-agent
+permission lives in the protected policy and starts enabled, with no switch
+in the Android UI. The author chose a required `task` description for every
+host call, with at least three words. Failing that check produces
+`bad_script_task` before an action is proposed. The original card explains the
+error, and the result preserves earlier action receipts without sharing
+partial prints.
+
+Core's full gate passed 240 integration tests and WASM compilation. New tests
+cover default first-sync capabilities, independent offline archive cursors,
+title-only matching, deleting a saved run, navigation validation and policy,
+and invalid tasks before and after a completed write. Agent lint and the
+HTML fixture's JavaScript syntax check passed.
+
+The phone was detected and authorized, then became unavailable during the
+author's meeting. This checkpoint has not installed an APK or changed the
+phone's data. The fresh local QA server uses port 5991 and disposable data.
+The [phone scenarios](../QA.md#client-scripts-in-agent-direct-chats) cover
+restart, the folded result, the AI badge, navigation, and the existing
+bubble and reaction layout in both languages and themes.

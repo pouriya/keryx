@@ -66,10 +66,10 @@ fonts/graph/      The graph renderer's two Noto families in regular and bold, an
 
 **The client runner is in `src/script.rs`, chosen by the author.** Its `script` Cargo feature
 uses the agent's pinned Starlark 0.14.2. The server uses the shared wire protocol without the
-interpreter. The host offers named operations, each with a required reason for the person, and
+interpreter. The host offers named operations, each with a required task description for the person, and
 returns a `(value, error)` pair. A function's definition supplies its name, signature and plain
 usage docs to the capability response. Use `print` to append lines to the result. The app
-asks to share the exact text with the agent, showing the request preview as the reason.
+asks to share the exact text with the agent, showing the request preview as the task description.
 The extended dialect allows top-level loops and conditions and disables imports. Evaluation allows
 64 KiB of source, 24 KiB of printed output, 100 host actions, and ten seconds per replay, excluding
 time waiting for action approval and results. The 32 MiB Starlark heap guard checks between
@@ -92,28 +92,44 @@ the author.
 **The first recovery checkpoint covers search, sending text, opening a chat or message, and
 returning results, chosen by the author.** The full account operation surface follows that
 checkpoint. A device's capability response lists operations when that device implements them. Matching operations reuse
-the agent tool's names and arguments with the client's additional approval reason. Core adds
+the agent tool's names and arguments with the client's required task description. Core adds
 `ai_generated: true` to an encrypted text message's body when a client script sends it. The
 recipient client reads that field to render the AI badge.
 
 For example, find a saved invoice and let the user open the matching message:
 
 ```python
-hits, err = keryx.search_messages("invoice", reason="Find the invoice you asked about")
+hits, err = keryx.search_messages("invoice", task="Find the invoice you asked about")
 if err != None:
     print("Search", err["code"])
 elif hits["hit_list"]:
     hit = hits["hit_list"][0]
-    _, err = keryx.open_message(hit["chat"], hit["seq"], reason="Open the matching message")
+    _, err = keryx.ui_goto("message", [hit["chat"], hit["seq"]], task="Open the matching message")
     print("Opened the match" if err == None else err["code"])
 else:
     print("No invoice found")
 ```
 
 A denied call returns `(None, {"code": "denied"})`. The script can choose what to do next.
-Use a short reason that tells the person why you are calling each operation. Capability replies
+Write a short task description for each call. Capability replies
 carry the device's signatures and current decisions. An `asks` operation can pause until the
 person returns to the request.
+
+Script requests are regular searchable content. Core matches the request's
+title only, as chosen by the author. A platform registers its built-in
+capability inventory when it creates the client so first sync can answer
+discovery. The archive search built-in uses the same core matcher and page
+size as user search, with a separate cursor and a structured page of
+matching snippets. UI navigation uses `keryx.ui_goto` and is delegated to the
+platform, as chosen by the author.
+
+The author chose a required `task` keyword of at least three words on every host function. It describes
+what the agent wants to do and is shown alongside the exact operation and
+arguments. A missing, non-text or short task ends the run with `bad_script_task` before the call proposes an action. `ui_goto("chat", [chat_id], task=…)`,
+`ui_goto("message", [chat_id, message_seq], task=…)` and
+`ui_goto("search", [query], task=…)` share one navigation permission. The
+search destination accepts an empty argument list. Navigation starts enabled,
+can be disabled per agent in saved policy, and uses the normal approval rules.
 
 ## The client
 

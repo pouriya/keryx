@@ -2,13 +2,14 @@
 
 use keryx_core::client::{ScriptFunctionState, ScriptRequest, ScriptResult, Secret};
 use keryx_core::script::{
-    Arguments, Decision, Grant, Journal, Mode, Operation, Policy, Progress, RunKey, Runner,
+    Arguments, Decision, Destination, Grant, Journal, Mode, Operation, Policy, Progress, RunKey,
+    Runner,
 };
 use keryx_core::ulid::Ulid;
 use serde_json::{Value, json};
 
 const CHAT: &str = "00000000000000000000000002";
-const SEARCH: &str = r#"keryx.search_messages("invoice", reason="Find the invoice")"#;
+const SEARCH: &str = r#"keryx.search_messages("invoice", task="Find the invoice")"#;
 
 fn runner(api_version: u32, source: impl Into<String>) -> Runner {
     Runner::new(
@@ -56,11 +57,11 @@ fn policy_reports_the_same_states_the_script_uses_at_execution() {
     let mut policy = policy(&[
         Operation::SearchMessages,
         Operation::SendText,
-        Operation::OpenChat,
+        Operation::UiGoto,
     ]);
     assert_eq!(policy.mode, Mode::Restricted);
     assert_eq!(
-        policy.state(Operation::OpenMessage),
+        Policy::default().state(Operation::UiGoto),
         ScriptFunctionState::Unavailable
     );
     policy
@@ -75,7 +76,7 @@ fn policy_reports_the_same_states_the_script_uses_at_execution() {
         assert!(
             entries
                 .iter()
-                .all(|entry| entry.signature.contains("reason") && !entry.docs.is_empty())
+                .all(|entry| entry.signature.contains("task") && !entry.docs.is_empty())
         );
         assert_eq!(entries[0].state, ScriptFunctionState::Denied);
         assert_eq!(
@@ -93,7 +94,7 @@ fn policy_reports_the_same_states_the_script_uses_at_execution() {
         1,
         format!(
             r#"
-value, err = keryx.send("{CHAT}", "Hello", reason="Reply to the sender")
+value, err = keryx.send("{CHAT}", "Hello", task="Reply to the sender")
 print(err["code"])
 "#
         ),
@@ -121,7 +122,7 @@ fn an_unavailable_operation_can_take_an_alternate_branch_without_running() {
         .insert(Operation::SearchMessages, Grant::Always);
     let source = format!(
         r#"
-_, nav_error = keryx.open_chat("{CHAT}", reason="Return to the conversation")
+_, nav_error = keryx.ui_goto("chat", ["{CHAT}"], task="Return to the conversation")
 if nav_error["code"] == "unavailable":
     hits, error = {SEARCH}
     print(hits["count"] if error == None else error["code"])
@@ -250,7 +251,7 @@ fn replay_aborts_if_the_saved_call_does_not_match() {
     assert!(run.completed(id, Ok(json!({"count": 2}))));
     let mut journal = serde_json::to_value(save(&mut run, &policy)).unwrap();
     journal["request"]["source"] =
-        json!(r#"keryx.search_messages("another query", reason="Find the invoice")"#);
+        json!(r#"keryx.search_messages("another query", task="Find the invoice")"#);
     let mut run = Runner::restored(serde_json::from_value(journal).unwrap());
     save(&mut run, &policy);
     let result = result(&mut run, &policy);
@@ -259,7 +260,7 @@ fn replay_aborts_if_the_saved_call_does_not_match() {
 }
 
 #[test]
-fn unsupported_versions_imports_invalid_source_and_blank_reasons_fail_closed() {
+fn unsupported_versions_imports_invalid_source_and_blank_tasks_fail_closed() {
     let policy = policy(&[Operation::SearchMessages]);
     for (api_version, source, status) in [
         (2, SEARCH, "unsupported"),
@@ -267,14 +268,14 @@ fn unsupported_versions_imports_invalid_source_and_blank_reasons_fail_closed() {
         (1, "if True", "bad_script"),
         (
             1,
-            r#"keryx.search_messages("invoice", reason="  ")"#,
-            "script_error",
+            r#"keryx.search_messages("invoice", task="  ")"#,
+            "bad_script_task",
         ),
-        (1, r#"keryx.search_messages("invoice")"#, "script_error"),
+        (1, r#"keryx.search_messages("invoice")"#, "bad_script_task"),
         (
             1,
-            r#"keryx.search_messages(" ", reason="Find it")"#,
-            "script_error",
+            r#"keryx.search_messages(" ", task="Find the message")"#,
+            "bad_argument",
         ),
     ] {
         let mut run = runner(api_version, source);
@@ -288,6 +289,161 @@ fn unsupported_versions_imports_invalid_source_and_blank_reasons_fail_closed() {
 }
 
 #[test]
+fn ui_goto_uses_one_grant_for_typed_chat_message_and_search_destinations() {
+    let chat = Ulid::parse(CHAT).unwrap();
+    let mut policy = policy(&[Operation::UiGoto]);
+    for (source, expected) in [
+        (
+            format!(r#"keryx.ui_goto("chat", ["{CHAT}"], task="Open this chat")"#),
+            Destination::Chat { chat },
+        ),
+        (
+            format!(r#"keryx.ui_goto("message", ["{CHAT}", 42], task="Find the message")"#),
+            Destination::Message { chat, seq: 42 },
+        ),
+        (
+            r#"keryx.ui_goto("search", task="Open the Search screen")"#.to_string(),
+            Destination::Search { query: None },
+        ),
+        (
+            r#"keryx.ui_goto("search", ["desk"], task="Show results for desk")"#.to_string(),
+            Destination::Search {
+                query: Some(Secret("desk".to_string())),
+            },
+        ),
+    ] {
+        let mut run = runner(1, source);
+        save(&mut run, &policy);
+        let packed = save(&mut run, &policy);
+        let mut run = Runner::restored(
+            serde_json::from_value(serde_json::to_value(packed).unwrap()).unwrap(),
+        );
+        let Progress::Approve(action) = run.progress(&policy) else {
+            panic!("expected navigation approval");
+        };
+        assert_eq!(
+            action.arguments,
+            Arguments::UiGoto {
+                destination: expected
+            }
+        );
+        assert!(!action.task.0.is_empty());
+    }
+    policy.grants.insert(Operation::UiGoto, Grant::Always);
+    assert_eq!(
+        policy.state(Operation::UiGoto),
+        ScriptFunctionState::Allowed
+    );
+    policy.navigation_disabled = true;
+    assert_eq!(policy.state(Operation::UiGoto), ScriptFunctionState::Denied);
+    let mut run = runner(
+        1,
+        r#"_, err = keryx.ui_goto("search", task="Open the Search screen")"#,
+    );
+    save(&mut run, &policy);
+    save(&mut run, &policy);
+    save(&mut run, &policy);
+    save(&mut run, &policy);
+    let finished = result(&mut run, &policy);
+    assert_eq!(finished.status, "done");
+    assert_eq!(
+        finished.action_list,
+        [json!({"operation": "keryx.ui_goto", "status": "denied"})]
+    );
+}
+
+#[test]
+fn ui_goto_rejects_invalid_destinations_without_proposing_an_action() {
+    let policy = policy(&[Operation::UiGoto, Operation::SendText]);
+    for source in [
+        r#"keryx.ui_goto("settings", task="Open the settings")"#.to_string(),
+        r#"keryx.ui_goto("chat", task="Open the chat")"#.to_string(),
+        r#"keryx.ui_goto("search", [1], task="Open the Search screen")"#.to_string(),
+        r#"keryx.ui_goto("search", ["one", "two"], task="Open the Search screen")"#.to_string(),
+        format!(r#"keryx.ui_goto("message", ["{CHAT}", 0], task="Open the message")"#),
+    ] {
+        let mut run = runner(1, source.clone());
+        save(&mut run, &policy);
+        save(&mut run, &policy);
+        let finished = result(&mut run, &policy);
+        assert_eq!(finished.status, "bad_argument", "{source}");
+        assert!(finished.action_list.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn every_host_call_needs_three_words_in_its_task_description() {
+    let policy = policy(&[
+        Operation::SearchMessages,
+        Operation::SendText,
+        Operation::UiGoto,
+    ]);
+    for call in [
+        r#"keryx.search_messages("invoice""#.to_string(),
+        format!(r#"keryx.send("{CHAT}", "hello""#),
+        r#"keryx.ui_goto("search""#.to_string(),
+    ] {
+        for suffix in [
+            ")",
+            r#", task=None)"#,
+            r#", task=3)"#,
+            r#", task="   ")"#,
+            r#", task="Find")"#,
+            r#", task="Find it")"#,
+            r#", task="Find — it")"#,
+        ] {
+            let script = format!("{call}{suffix}");
+            let mut run = runner(1, script.clone());
+            save(&mut run, &policy);
+            save(&mut run, &policy);
+            let finished = result(&mut run, &policy);
+            assert_eq!(finished.status, "bad_script_task", "{script}");
+            assert!(finished.action_list.is_empty(), "{script}");
+            assert_eq!(finished.output, None, "{script}");
+        }
+        let mut run = runner(1, format!(r#"{call}, task="  پیام‌ها را ببین  ")"#));
+        save(&mut run, &policy);
+        save(&mut run, &policy);
+        let Progress::Approve(action) = run.progress(&policy) else {
+            panic!("three Persian words should be accepted");
+        };
+        assert_eq!(action.task.0, "پیام‌ها را ببین");
+    }
+}
+
+#[test]
+fn a_bad_task_after_a_completed_write_keeps_its_receipt_and_withholds_printed_text() {
+    let source = format!(
+        r#"
+keryx.send("{CHAT}", "Approved reminder", task="Send the approved reminder")
+print("Do not share this partial output")
+keryx.ui_goto("search", task="Too short")
+"#
+    );
+    let mut run = runner(1, source);
+    let mut policy = policy(&[Operation::SendText, Operation::UiGoto]);
+    policy.grants.insert(Operation::SendText, Grant::Always);
+
+    save(&mut run, &policy);
+    save(&mut run, &policy);
+    save(&mut run, &policy);
+    let Progress::Run { id, .. } = run.progress(&policy) else {
+        panic!("the valid send should be dispatched");
+    };
+    assert!(run.completed(id, Ok(json!({"seq": 25}))));
+    let checkpoint = save(&mut run, &policy);
+    let mut restored = Runner::restored(checkpoint);
+    save(&mut restored, &policy);
+    let finished = result(&mut restored, &policy);
+    assert_eq!(finished.status, "bad_script_task");
+    assert_eq!(finished.output, None);
+    assert_eq!(
+        finished.action_list,
+        [json!({"operation": "keryx.send", "status": "done"})]
+    );
+}
+
+#[test]
 fn source_and_print_limits_account_for_utf8_and_the_final_newline() {
     let mut policy = Policy::default();
     let prefix = "print(\"é\" * 12287 + \"x\")\n#";
@@ -298,7 +454,7 @@ fn source_and_print_limits_account_for_utf8_and_the_final_newline() {
     let Progress::Approve(action) = run.progress(&policy) else {
         panic!("text within the limit must be shown for approval");
     };
-    assert_eq!(action.reason.0, "Report what the search found");
+    assert_eq!(action.task.0, "Report what the search found");
     let Arguments::ShareResult { text } = action.arguments else {
         panic!("expected printed output");
     };

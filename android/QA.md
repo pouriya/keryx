@@ -427,3 +427,59 @@ Checked on the author's Galaxy A54 with an isolated Keryx instance and a separat
 Android build and lint passed. Chromium passed 76 prototype layout checks across the two
 languages and themes, along with the attachment and graph export flows. A full screenshot
 comparison for every Android state remains open.
+
+### Client scripts in agent direct chats
+
+Use a disposable person, their agent and a second device of the person's account
+when checking claim routing. The agent can use the existing Starlark tool to send
+`keryx.request_script_capabilities(chat)` and `keryx.send_script(chat, source,
+title=…, preview=…)`. The agent's normal observation loop receives the results.
+The agent integration tests provide examples of these calls with a local fake
+model. Check the first capability exchange before opening the agent chat.
+
+1. In English and Persian, in light and dark, open the agent chat. The script mode
+   is at the far end of the header. Check normal message corners, the timestamp,
+   reaction placement, swipe to reply, and the composer around a script card.
+2. Send a request with distinct words in its title, preview and code. Check the
+   Conversations row and its unread count. Search for each word in the app.
+   Only the title matches. Open its hit and read the syntax-highlighted source.
+3. Run a script that searches the archive, sends a text message and prints its
+   result. Dismiss the first action sheet, restart Keryx and reopen the same
+   request. Check the saved action's task description and exact arguments.
+   Approve the send once, check its AI badge and verify the peer gets one
+   message across another restart. Approve sharing and compare the agent's
+   received text to the exact text shown in the sheet.
+4. Deny a fresh request and check that its card and Conversations status change
+   in place. The agent gets one declined result. While a different run waits,
+   send a normal message and check it takes over the Conversations preview.
+5. Check Yes, No, Always and Never, including a script branching on a denial.
+   Check that Read-only blocks sends while permitting approved reads, navigation
+   and result sharing. Check a fresh device starts in Restricted.
+6. After a successful run, use `previous_request` to link a follow-up. In
+   Restricted, tap Run again on the same device. In owner Auto, the linked
+   request can start there by itself. A link to an unfinished request is a
+   fresh independent request. Try offline Run and Deny, then reconnect and
+   verify they need a new tap when the server never received the claim.
+7. Test `keryx.ui_goto` with a chat, a saved message and a Search query. An
+   approved navigation waits if the app leaves the foreground. In a separate
+   run, `keryx.search_messages` returns hits without changing the open Search
+   screen.
+8. Send requests with a missing task, a two-word task and invalid navigation
+   arguments. The original card explains the error, and the agent gets one
+   terminal result. A malformed call never performs an action.
+
+Example script for the first run. Replace the chat ID with the disposable
+recipient's chat and use a word present in that account's archive.
+
+```python
+hits, err = keryx.search_messages("pickup", task="Find the pickup messages")
+if err != None:
+    print("Search", err["code"])
+else:
+    sent, err = keryx.send("RECIPIENT_CHAT_ID", "Pickup confirmed.", task="Send the pickup confirmation")
+    if err == None:
+        print("Sent confirmation", sent["seq"])
+        print("Matching messages", len(hits["hit_list"]))
+    else:
+        print("Send", err["code"])
+```

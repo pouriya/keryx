@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
 
     /** The message part of the list's search. */
     private val messageSearch = MessageSearch()
+    private var scriptSearchPage by mutableStateOf<ScriptNavigation?>(null)
     private val chosen = mutableStateOf<String?>(null)
     private val messages = mutableStateListOf<Shown>()
     private val talk = Talk()
@@ -384,6 +385,7 @@ class MainActivity : ComponentActivity() {
                     key(accountScreen.value) {
                         CompositionLocalProvider(LocalProfiles provides profiles, LocalGroups provides groupHost) {
                             Box(Modifier.fillMaxSize()) {
+                                ScriptNavigationEffect(joined == null && callPreview.value == null)
                                 val detail = callDetail.value?.takeIf { it.first == talk.chat }
                                 val bubble =
                                     detail?.let { talk.bySeq(it.second) }
@@ -577,6 +579,11 @@ class MainActivity : ComponentActivity() {
                                         foundFor = foundFor.value,
                                         folders = folders,
                                         search = messageSearch,
+                                        scriptedSearch = scriptSearchPage,
+                                        onScriptedSearchOpened = { id ->
+                                            if (scriptSearchPage?.id == id) scriptSearchPage = null
+                                            engine.scripts.navigated(id, null)
+                                        },
                                         onSearch = ::searchPeople,
                                         onAccountSearch = ::searchDirectory,
                                         onOlder = {
@@ -1163,11 +1170,13 @@ class MainActivity : ComponentActivity() {
                         if (worker === engine) addAccount() else worker.close()
                     }
                 },
+                { key, status -> runOnUiThread { if (worker === engine) list.scriptStatus(key.chat, key.seq, status) } },
             )
         return worker
     }
 
     private fun selectEngine(next: Engine) {
+        scriptSearchPage = null
         if (::engine.isInitialized) {
             val prior = engine
             if (prior === next) return
@@ -2046,6 +2055,9 @@ class MainActivity : ComponentActivity() {
                             PreviewContent.Unreadable -> getString(R.string.preview_unreadable)
                         }
                     list.preview(preview, label)
+                    engine.scripts.ui.value.cards[ScriptKey(preview.chat, preview.seq)]?.let {
+                        list.scriptStatus(preview.chat, preview.seq, it.previewStatus())
+                    }
                 }
             }
             is Event.Message -> {
@@ -2704,6 +2716,8 @@ class MainActivity : ComponentActivity() {
                 engine.send(Command.LoadOlder(chat))
             } else if (!talk.hasOlder) {
                 talk.seeking = null
+                val request = engine.scripts.navigation.value
+                if (request?.chat == chat && request.seq == seeking) engine.scripts.navigated(request.id, "no_message")
             }
         }
         Column(
@@ -2755,6 +2769,48 @@ class MainActivity : ComponentActivity() {
 
     /** The open chat's main list, or one of its threads. */
     @Composable
+    private fun ScriptNavigationEffect(mayNavigate: Boolean) {
+        val worker = engine
+        val navigation by worker.scripts.navigation.collectAsState()
+        val visible = foreground.value && mayNavigate && place.value == Place.Chats
+        androidx.compose.runtime.DisposableEffect(worker, visible) {
+            worker.scripts.visible(visible)
+            onDispose { worker.scripts.visible(false) }
+        }
+        androidx.compose.runtime.LaunchedEffect(worker, navigation?.id, visible) {
+            val target = navigation ?: return@LaunchedEffect
+            if (!visible) return@LaunchedEffect
+            profileOf.value = null
+            ownerProfileOf.value = null
+            if (target.place == "search") {
+                talk.close()
+                scriptSearchPage = target
+                return@LaunchedEffect
+            }
+            val chat = target.chat
+            if (chat == null || list.rows.none { it.id == chat }) {
+                worker.scripts.navigated(target.id, "no_chat")
+                return@LaunchedEffect
+            }
+            openChat(chat)
+            if (target.seq == null) {
+                worker.scripts.navigated(target.id, null)
+            } else {
+                talk.seeking = target.seq
+            }
+        }
+        val target = navigation
+        val found = target?.seq?.let(talk::bySeq)
+        androidx.compose.runtime.LaunchedEffect(worker, target?.id, talk.chat, found?.thread) {
+            if (target?.chat != talk.chat || !visible) return@LaunchedEffect
+            if (found?.thread != null && threadOpen.value != found.thread) {
+                threadOpen.value = found.thread
+                talk.seeking = target?.seq
+            }
+        }
+    }
+
+    @Composable
     private fun ChatView(
         chat: String,
         thread: Long?,
@@ -2762,6 +2818,11 @@ class MainActivity : ComponentActivity() {
         val row = list.rows.firstOrNull { it.id == chat }
         val saved = getString(R.string.saved_messages)
         val info = groups.info(chat)
+        val agent =
+            row?.takeIf { it.type == 1 }?.marks?.firstOrNull { it.account != me.value }?.account
+                ?.takeIf { profiles.isAgent(it) }
+        val ownsAgent = agent != null && me.value != null && profiles.shown[agent]?.owner == me.value
+        androidx.compose.runtime.LaunchedEffect(agent) { agent?.let(profiles::open) }
         ChatScreen(
             talk = talk,
             title = row?.let { label(it, people, saved) }.orEmpty(),
@@ -2898,6 +2959,24 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onProfile = { profileOf.value = it },
+            scriptAgent = agent,
+            scriptOwner = ownsAgent,
+            scriptChatName = { target ->
+                list.rows.firstOrNull { it.id == target }?.let { destination ->
+                    val name = label(destination, people, saved)
+                    val account = destination.takeIf { it.type == 1 }?.marks?.firstOrNull { it.account != me.value }
+                    val username = account?.let { people[it.account]?.username }
+                    if (username.isNullOrEmpty() || name == username) name else "$name · ${"@$username".isolateName()}"
+                }
+            },
+            onSeekFinished = { seq, found ->
+                val request = engine.scripts.navigation.value
+                if (request?.chat == chat && request.seq == seq &&
+                    (found || talk.bySeq(seq)?.thread == null || thread != null)
+                ) {
+                    engine.scripts.navigated(request.id, if (found) null else "no_message")
+                }
+            },
             group =
                 info?.let {
                     GroupView(

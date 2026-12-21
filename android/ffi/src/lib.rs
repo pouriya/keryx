@@ -29,7 +29,7 @@ use keryx_core::client::{
 use keryx_core::file;
 use keryx_core::graph::{Graph, Theme};
 use keryx_core::protocol::Bytes;
-use keryx_core::script::{Decision, Progress, RunKey, Runner};
+use keryx_core::script::{Decision, Operation, Policy, Progress, RunKey, Runner};
 use keryx_core::ulid::Ulid;
 use keryx_moq::{Call, Event};
 use serde_json::Value;
@@ -129,6 +129,15 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_create<'caller>(
                 )?;
                 return Ok(-1);
             };
+            let client = client.with_script_policy(Policy {
+                available: [
+                    Operation::SearchMessages,
+                    Operation::SendText,
+                    Operation::UiGoto,
+                ]
+                .into(),
+                ..Policy::default()
+            });
             let mut clients = clients();
             let entry = Entry {
                 client,
@@ -375,12 +384,14 @@ pub extern "system" fn Java_io_github_pouriya_keryx_Core_scriptStep<'caller>(
     input: JString<'caller>,
 ) -> JString<'caller> {
     unowned
-        .with_env(|env: &mut Env<'caller>| -> jni::errors::Result<JString<'caller>> {
-            let answer = serde_json::from_str(&input.to_string())
-                .ok()
-                .and_then(script_step);
-            JString::from_str(env, answer.unwrap_or(Value::Null).to_string())
-        })
+        .with_env(
+            |env: &mut Env<'caller>| -> jni::errors::Result<JString<'caller>> {
+                let answer = serde_json::from_str(&input.to_string())
+                    .ok()
+                    .and_then(script_step);
+                JString::from_str(env, answer.unwrap_or(Value::Null).to_string())
+            },
+        )
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
@@ -441,7 +452,9 @@ fn script_step(mut input: Value) -> Option<Value> {
         Progress::Run { id, action } => serde_json::json!({
             "type": "run", "id": id, "command": action.arguments.command(), "action": action,
         }),
-        Progress::Finish { id, result } => serde_json::json!({"type": "finish", "id": id, "result": result}),
+        Progress::Finish { id, result } => {
+            serde_json::json!({"type": "finish", "id": id, "result": result})
+        }
     })
 }
 

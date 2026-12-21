@@ -17,6 +17,7 @@ use starlark::eval::Evaluator;
 use starlark::starlark_module;
 use starlark::syntax::{AstModule, Dialect};
 use starlark::values::Value;
+use starlark::values::list::ListRef;
 use web_time::{Duration, Instant};
 
 use crate::client::{
@@ -38,8 +39,7 @@ const EVALUATION_TIME: Duration = Duration::from_secs(10);
 pub enum Operation {
     SearchMessages,
     SendText,
-    OpenChat,
-    OpenMessage,
+    UiGoto,
     ShareResult,
 }
 
@@ -48,8 +48,7 @@ impl Operation {
         match self {
             Self::SearchMessages => "keryx.search_messages",
             Self::SendText => "keryx.send",
-            Self::OpenChat => "keryx.open_chat",
-            Self::OpenMessage => "keryx.open_message",
+            Self::UiGoto => "keryx.ui_goto",
             Self::ShareResult => "share_result",
         }
     }
@@ -81,11 +80,14 @@ pub struct Policy {
     pub mode: Mode,
     pub grants: BTreeMap<Operation, Grant>,
     pub available: BTreeSet<Operation>,
+    #[serde(default)]
+    pub navigation_disabled: bool,
 }
 
 impl Policy {
     pub fn state(&self, operation: Operation) -> ScriptFunctionState {
         if self.mode == Mode::ReadOnly && operation == Operation::SendText
+            || self.navigation_disabled && operation == Operation::UiGoto
             || self.grants.get(&operation) == Some(&Grant::Never)
         {
             return ScriptFunctionState::Denied;
@@ -104,23 +106,18 @@ impl Policy {
         [
             (
                 Operation::SearchMessages,
-                "keryx.search_messages(query, reason)",
+                "keryx.search_messages(query, *, task)",
                 "Search the device's local message archive. Use a nonblank search query. Returns hit_list with chat, seq and the matching snippet, and more when older results exist.",
             ),
             (
                 Operation::SendText,
-                "keryx.send(chat, text, reason, topic=None, thread=None, reply=None, mention_list=[])",
+                "keryx.send(chat, text, *, task, topic=None, thread=None, reply=None, mention_list=[])",
                 "Send text to the given chat ID. Use a topic ID or \"general\" for topic, a message sequence for thread or reply, and account IDs for mentions. Returns {seq} after the server saves the message. Offline sends can wait for reconnect. The message carries an AI badge.",
             ),
             (
-                Operation::OpenChat,
-                "keryx.open_chat(chat, reason)",
-                "Open a conversation with the given chat ID on this device. Returns None after navigation succeeds.",
-            ),
-            (
-                Operation::OpenMessage,
-                "keryx.open_message(chat, seq, reason)",
-                "Open the given chat and scroll to the saved message with sequence seq. Returns None after navigation succeeds.",
+                Operation::UiGoto,
+                "keryx.ui_goto(place, args=[], *, task)",
+                "Open part of the app on this device. Use place \"chat\" with [chat_id], \"message\" with [chat_id, message_seq], or \"search\" with [] or [query]. Search here opens the screen. Use keryx.search_messages to get archive hits. Returns None after navigation succeeds.",
             ),
         ]
         .into_iter()
@@ -135,10 +132,43 @@ impl Policy {
     }
 }
 
-/// A script's explanation is shown beside the operation and its actual arguments.
+/// A page from the local archive, independent of the app's current search.
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub hit_list: Vec<SearchHit>,
+    pub more: bool,
+}
+
+#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub chat: Ulid,
+    pub seq: u64,
+    pub snippet: Secret,
+}
+
+impl From<crate::client::Hit> for SearchHit {
+    fn from(hit: crate::client::Hit) -> Self {
+        let mut before: Vec<_> = hit.before.0.chars().rev().take(96).collect();
+        before.reverse();
+        let snippet = before
+            .into_iter()
+            .chain(hit.matched.0.chars().take(192))
+            .chain(hit.after.0.chars().take(96))
+            .collect();
+        Self {
+            chat: hit.chat,
+            seq: hit.seq,
+            snippet: Secret(snippet),
+        }
+    }
+}
+
+/// A script's description is shown beside the operation and its actual arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
-    pub reason: Secret,
+    pub task: Secret,
     pub arguments: Arguments,
 }
 
@@ -156,16 +186,21 @@ pub enum Arguments {
         thread: Option<u64>,
         mentions: Vec<Ulid>,
     },
-    OpenChat {
-        chat: Ulid,
-    },
-    OpenMessage {
-        chat: Ulid,
-        seq: u64,
+    UiGoto {
+        #[serde(flatten)]
+        destination: Destination,
     },
     ShareResult {
         text: Secret,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "place", rename_all = "snake_case")]
+pub enum Destination {
+    Chat { chat: Ulid },
+    Message { chat: Ulid, seq: u64 },
+    Search { query: Option<Secret> },
 }
 
 impl Arguments {
@@ -173,8 +208,7 @@ impl Arguments {
         match self {
             Self::SearchMessages { .. } => Operation::SearchMessages,
             Self::SendText { .. } => Operation::SendText,
-            Self::OpenChat { .. } => Operation::OpenChat,
-            Self::OpenMessage { .. } => Operation::OpenMessage,
+            Self::UiGoto { .. } => Operation::UiGoto,
             Self::ShareResult { .. } => Operation::ShareResult,
         }
     }
@@ -184,8 +218,11 @@ impl Arguments {
         match self {
             Self::SearchMessages { .. } => "Search messages on this device",
             Self::SendText { .. } => "Send a text message",
-            Self::OpenChat { .. } => "Open a conversation",
-            Self::OpenMessage { .. } => "Open a message in its conversation",
+            Self::UiGoto { destination } => match destination {
+                Destination::Chat { .. } => "Open a conversation",
+                Destination::Message { .. } => "Open a message in its conversation",
+                Destination::Search { .. } => "Open the app's Search screen",
+            },
             Self::ShareResult { .. } => "Send the printed text to the agent",
         }
     }
@@ -306,6 +343,7 @@ pub struct Completion {
     pub request: u64,
     pub status: String,
     pub result: u64,
+    pub device: Ulid,
 }
 
 impl Journal {
@@ -368,7 +406,7 @@ impl Runner {
                     let phase = match evaluate(&self.journal) {
                         Ok(Evaluation::Call(action)) => Phase::Approval(action),
                         Ok(Evaluation::Done(text)) if !text.0.is_empty() => Phase::Approval(Action {
-                            reason: self.journal.request.preview.clone(),
+                            task: self.journal.request.preview.clone(),
                             arguments: Arguments::ShareResult { text },
                         }),
                         Ok(Evaluation::Done(_)) => Phase::Done { status: "done".to_string(), output: None },
@@ -495,7 +533,7 @@ impl Runner {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, thiserror::Error)]
 enum EvaluationError {
     #[error("unsupported")]
     Version,
@@ -515,6 +553,8 @@ enum EvaluationError {
     Output,
     #[error("bad_argument")]
     Argument,
+    #[error("bad_script_task")]
+    Task,
     #[error("waiting_for_operation")]
     Paused,
 }
@@ -578,7 +618,16 @@ fn evaluate(journal: &Journal) -> Result<Evaluation, EvaluationError> {
         eval.set_check_cancelled(Box::new(move || Instant::now() >= deadline));
         eval.set_max_heap_size(HEAP_BYTES)
             .map_err(|_| EvaluationError::Memory)?;
-        let ran = eval.eval_module(ast, &globals).is_ok();
+        let ran = eval
+            .eval_module(ast, &globals)
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                starlark::ErrorKind::Other(error) | starlark::ErrorKind::Native(error) => error
+                    .downcast_ref::<EvaluationError>()
+                    .copied()
+                    .unwrap_or(EvaluationError::Script),
+                _ => EvaluationError::Script,
+            });
         // Check the final allocation too, before returning a proposed operation or printed text.
         if eval.heap().peak_allocated_bytes() + eval.frozen_heap().allocated_bytes() > HEAP_BYTES {
             return Err(EvaluationError::Memory);
@@ -597,9 +646,7 @@ fn evaluate(journal: &Journal) -> Result<Evaluation, EvaluationError> {
     if Instant::now() >= deadline {
         return Err(EvaluationError::Timeout);
     }
-    if !ran {
-        return Err(EvaluationError::Script);
-    }
+    ran?;
     Ok(Evaluation::Done(context.output.into_inner()))
 }
 
@@ -607,15 +654,16 @@ fn evaluate(journal: &Journal) -> Result<Evaluation, EvaluationError> {
 fn operations(builder: &mut GlobalsBuilder) {
     fn search_messages<'v>(
         query: String,
-        reason: String,
+        #[starlark(require = named)] task: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let task = task_description(eval, task)?;
         if query.trim().is_empty() {
             return Err(starlark::Error::new_other(EvaluationError::Argument));
         }
         call(
             eval,
-            reason,
+            task,
             Arguments::SearchMessages {
                 query: Secret(query),
             },
@@ -625,10 +673,11 @@ fn operations(builder: &mut GlobalsBuilder) {
     fn send<'v>(
         chat: &str,
         text: String,
-        reason: String,
+        #[starlark(require = named)] task: Option<Value<'v>>,
         #[starlark(kwargs)] options: SmallMap<String, Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let task = task_description(eval, task)?;
         let invalid = || starlark::Error::new_other(EvaluationError::Argument);
         if text.trim().is_empty() {
             return Err(invalid());
@@ -664,7 +713,7 @@ fn operations(builder: &mut GlobalsBuilder) {
         }
         call(
             eval,
-            reason,
+            task,
             Arguments::SendText {
                 chat: chat_id(chat)?,
                 text: Secret(text),
@@ -676,34 +725,29 @@ fn operations(builder: &mut GlobalsBuilder) {
         )
     }
 
-    fn open_chat<'v>(
-        chat: &str,
-        reason: String,
+    fn ui_goto<'v>(
+        place: &str,
+        args: Option<&ListRef<'v>>,
+        #[starlark(require = named)] task: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        call(
-            eval,
-            reason,
-            Arguments::OpenChat {
-                chat: chat_id(chat)?,
+        let task = task_description(eval, task)?;
+        let invalid = || starlark::Error::new_other(EvaluationError::Argument);
+        let destination = match (place, args.map_or(&[][..], ListRef::content)) {
+            ("chat", [chat]) => Destination::Chat {
+                chat: chat_id(chat.unpack_str().ok_or_else(invalid)?)?,
             },
-        )
-    }
-
-    fn open_message<'v>(
-        chat: &str,
-        seq: Value<'v>,
-        reason: String,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        call(
-            eval,
-            reason,
-            Arguments::OpenMessage {
-                chat: chat_id(chat)?,
-                seq: sequence(seq)?,
+            ("message", [chat, seq]) => Destination::Message {
+                chat: chat_id(chat.unpack_str().ok_or_else(invalid)?)?,
+                seq: sequence(*seq)?,
             },
-        )
+            ("search", []) => Destination::Search { query: None },
+            ("search", [query]) => Destination::Search {
+                query: Some(Secret(query.unpack_str().ok_or_else(invalid)?.to_string())),
+            },
+            _ => return Err(invalid()),
+        };
+        call(eval, task, Arguments::UiGoto { destination })
     }
 }
 
@@ -723,23 +767,38 @@ fn sequence(value: Value<'_>) -> starlark::Result<u64> {
         .ok_or_else(|| starlark::Error::new_other(EvaluationError::Argument))
 }
 
+fn task_description(
+    eval: &Evaluator<'_, '_, '_>,
+    value: Option<Value<'_>>,
+) -> starlark::Result<Secret> {
+    let task = value.and_then(|value| value.unpack_str()).map(str::trim);
+    if let Some(task) = task
+        && task
+            .split_whitespace()
+            .filter(|word| word.chars().any(char::is_alphanumeric))
+            .take(3)
+            .count()
+            == 3
+    {
+        return Ok(Secret(task.to_string()));
+    }
+    if let Some(context) = eval.extra.and_then(|extra| extra.downcast_ref::<Context>()) {
+        context.failure.set(Some(EvaluationError::Task));
+    }
+    Err(starlark::Error::new_other(EvaluationError::Task))
+}
+
 fn call<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
-    reason: String,
+    task: Secret,
     arguments: Arguments,
 ) -> starlark::Result<Value<'v>> {
     let context = eval
         .extra
         .and_then(|extra| extra.downcast_ref::<Context>())
         .ok_or_else(|| starlark::Error::new_other(EvaluationError::Script))?;
-    if reason.trim().is_empty() {
-        return Err(starlark::Error::new_other(EvaluationError::Argument));
-    }
     let cursor = context.cursor.get();
-    let action = Action {
-        reason: Secret(reason),
-        arguments,
-    };
+    let action = Action { task, arguments };
     if let Some(saved) = context.completed.get(cursor) {
         if saved.action != action {
             context.failure.set(Some(EvaluationError::Replay));

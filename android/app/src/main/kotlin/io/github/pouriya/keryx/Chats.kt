@@ -421,7 +421,9 @@ internal class ChatRows {
             return
         }
         // These messages update existing content without taking over the conversation preview.
-        message.script_result?.let { result -> scriptStatus(message.chat, result.request, result.status) }
+        if (message.mine && message.encrypted) {
+            message.script_result?.let { result -> scriptStatus(message.chat, result.request, result.status) }
+        }
         if (kind == CONTENT_ACK || kind == CONTENT_SCRIPT_RESULT || kind == CONTENT_SCRIPT_CAPABILITY) return
         val suggests = kind == CONTENT_SUGGESTION && message.text.isNullOrBlank()
         val index = rows.indexOfFirst { it.id == message.chat }
@@ -714,6 +716,8 @@ internal fun Chats(
     onInvitation: (String) -> Unit = {},
     onAsked: (String) -> Unit = {},
     onFound: (FoundChat) -> Unit = {},
+    scriptedSearch: ScriptNavigation? = null,
+    onScriptedSearchOpened: (String) -> Unit = {},
 ) {
     val dark = isDark()
     val ink = ink()
@@ -734,6 +738,15 @@ internal fun Chats(
     var part by remember { mutableStateOf(SearchPart.All) }
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
+    LaunchedEffect(scriptedSearch?.id) {
+        if (scriptedSearch != null) {
+            destination = ConversationTab.Chats
+            query = scriptedSearch.query.orEmpty()
+            part = SearchPart.All
+            open = true
+            onScriptedSearchOpened(scriptedSearch.id)
+        }
+    }
     LaunchedEffect(searchTerm, open, peopleTab) {
         val send = if (peopleTab) onAccountSearch else onSearch
         if ((!open && !peopleTab) || searchTerm.isEmpty()) {
@@ -2550,6 +2563,7 @@ private fun previewText(row: ChatRow): String {
             when (row.scriptStatus) {
                 null -> R.string.script_request
                 "approval" -> R.string.script_approval
+                "running" -> R.string.script_working
                 "done" -> R.string.script_completed
                 "declined" -> R.string.script_declined
                 "stopped" -> R.string.script_stopped

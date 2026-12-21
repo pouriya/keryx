@@ -1242,6 +1242,10 @@ sealed interface Input {
     data object ReadScriptRuns : Input
 
     @Serializable
+    @SerialName("script_search")
+    data class ScriptSearch(val id: String, val text: String) : Input
+
+    @Serializable
     @SerialName("retry_storage")
     data object RetryStorage : Input
 
@@ -1738,10 +1742,11 @@ data class ScriptPolicy(
     val mode: ScriptMode = ScriptMode.Restricted,
     val grants: Map<String, String> = emptyMap(),
     val available: Set<String> = emptySet(),
+    val navigation_disabled: Boolean = false,
 )
 
 @Serializable
-data class ScriptCompletion(val chat: String, val request: Long, val status: String, val result: Long)
+data class ScriptCompletion(val chat: String, val request: Long, val status: String, val result: Long, val device: String)
 
 @Serializable
 data class Shown(
@@ -1896,7 +1901,16 @@ sealed interface Event {
         val policy_list: Map<String, ScriptPolicy>,
         val completion_list: List<ScriptCompletion>,
         val journal_list: List<String>,
+        val default_policy: ScriptPolicy? = null,
     ) : Event
+
+    @Serializable
+    @SerialName("script_offered")
+    data class ScriptOffered(val chat: String, val seq: Long) : Event
+
+    @Serializable
+    @SerialName("script_search_hits")
+    data class ScriptSearchHits(val id: String, val result: JsonElement? = null, val code: String? = null) : Event
 
     @Serializable
     @SerialName("script_claim_state")

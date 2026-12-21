@@ -340,13 +340,15 @@ shared state picker. It follows the chat redesign's fixed message sides,
 compact bubbles, time footer and bundled Vazir font.
 
 The author chose a persistent **Review action** button on the original
-request. A bottom sheet shows the agent's reason, the operation performed by
+request. A bottom sheet shows the agent's required task description, the operation performed by
 Keryx, and its exact arguments or the exact result text. Dismissing it keeps
 the action pending so the user can keep chatting and return later. The source
 viewer opens full screen, is read-only and shows highlighted Starlark in the
 chat's theme. Back returns to the request in its place in the chat. Capability
 requests and responses run in the background without chat bubbles, chosen by
-the author. The review also covers an Auto follow-up, a completed run on
+the author. Android registers its available script functions when the client
+opens, so a first-sync request receives the same capabilities as a request
+made after opening the chat. The review also covers an Auto follow-up, a completed run on
 another device and a declined run. The author chose to show a run's result
 inside the original request card. Declining a request updates the card to
 Declined in place. The result remains a separate protocol message for the
@@ -367,7 +369,18 @@ UI and `ScriptRuns.kt` for the account worker. The existing JNI layer carries
 JSON. Evaluation runs off the UI and chat socket threads. A Run or Deny that
 could not reach the server shows a retry message and needs a fresh tap.
 An already claimed run can continue its local steps offline. Automatic
-navigation waits for Keryx to be visible so a script does not launch the app.
+navigation waits for Keryx to be visible so a script does not launch the app. The
+author chose title-only search for script requests. They remain normal unread
+content and appear by their title in message-search results. Script source,
+preview text and folded results are outside the search index for requests.
+Script archive search runs in the background and returns hits to Starlark
+without changing the app’s current search. The author chose one core
+navigation function, `keryx.ui_goto`, with platform handlers and a saved
+setting per agent. Navigation starts enabled and goes through the usual
+approval decisions. Android has no controls for that setting yet. The core
+function handles chat, message and Search destinations. The approval sheet shows
+the required `task` separately from the actual destination and arguments.
+
 
 ## Agents
 
