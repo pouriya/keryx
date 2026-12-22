@@ -224,6 +224,28 @@ the WASM build, because there is one `Cargo.lock`. Make targets stay inside
   Android lint compares `targetSdk` with the highest stable platform in its SDK directory. Linking
   the approved toolchain into a job-local SDK directory keeps lint tied to the same API as local builds.
 
+## Release workflow
+
+- **A stable `vMAJOR.MINOR.PATCH` Git tag starts the release workflow, chosen by the author.** It
+  publishes the server and agent for `linux/amd64` and `linux/arm64` to the public
+  `ghcr.io/pouriya/keryx` and `ghcr.io/pouriya/keryx-agent` packages. Each image takes its version
+  tag from its own crate, and `latest` follows that image's highest published stable version so an
+  older release cannot move it back. The author bumps component versions and creates Git tags by hand.
+  One GitHub Release uses the Git tag and links to both packages. The workflow is
+  [`.github/workflows/release.yml`](.github/workflows/release.yml). After the first publish, set both
+  packages to public in GitHub's package settings, since GHCR creates them as private.
+- **Each release builds one universal Android debug APK with `arm64-v8a` and `x86_64`, chosen by
+  the author.** Both server image variants carry that same APK under
+  `/usr/share/keryx/tools/client/android/`, and the GitHub Release attaches it as a downloadable
+  asset. A local server Docker build may omit the APK so it can build independently of Android.
+  An explicit `ANDROID_APK=/path/to/app-debug.apk` bundles a previously built APK. Rerunning the
+  tagged workflow replaces the rebuilt component image tags and the release APK, chosen by the
+  author so the same tag can be rebuilt.
+- **The server release image uses minimal Alpine with SQLite bundled into the binary, chosen by
+  the author.** GHCR delivers the agent images directly so Docker can pick the user's architecture.
+- **The agent release image uses Alpine with Bash, Git and curl, chosen by the author.** Speech
+  stays available for local builds that explicitly supply a digest-pinned `VOICE_IMAGE`.
+
 ## What has been decided
 
 | Part | Decision |
@@ -3229,7 +3251,7 @@ first, as everywhere.
 - The web client's open questions are in [web/AGENTS.md](web/AGENTS.md), and Android's in
   [android/AGENTS.md](android/AGENTS.md)
 - The speech tools' open questions are in [voice/AGENTS.md](voice/AGENTS.md)
-- Release targets and installers
+- Installers
 - Docker: how the web build reaches the image, once the web client is off hold; a health check and a
   compose file
 

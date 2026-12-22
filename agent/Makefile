@@ -84,7 +84,7 @@ coverage: helpers
 
 
 docker:
-	@case "$${VOICE_IMAGE}" in *@sha256:*) ;; *) echo "give VOICE_IMAGE=repository@sha256:digest" >&2; exit 1 ;; esac
+	@case "$${VOICE_IMAGE}" in ''|*@sha256:*) ;; *) echo "give VOICE_IMAGE=repository@sha256:digest" >&2; exit 1 ;; esac
 	docker build --file Dockerfile \
 		--build-arg DOCKER_REGISTRY="$(DOCKER_REGISTRY)" \
 		--build-arg DOCKER_ALPINE_VERSION="$(DOCKER_ALPINE_VERSION)" \

@@ -24,11 +24,14 @@ COPY agent/src agent/src
 RUN touch core/src/lib.rs agent/src/main.rs agent/src/lib.rs \
     && cargo build -p keryx-agent --release --locked
 
-FROM ${VOICE_IMAGE}
+FROM ${DOCKER_REGISTRY}alpine:${DOCKER_ALPINE_VERSION} AS alpine
+
+FROM ${VOICE_IMAGE:-alpine}
 ARG VOICE_IMAGE
-RUN case "$VOICE_IMAGE" in *@sha256:*) ;; *) echo "VOICE_IMAGE must be pinned by digest" >&2; exit 1 ;; esac
+RUN case "$VOICE_IMAGE" in ''|*@sha256:*) ;; *) echo "VOICE_IMAGE must be pinned by digest" >&2; exit 1 ;; esac \
+    && apk add --no-cache bash git curl \
+    && mkdir -p /var/lib/keryx-agent
 COPY --from=builder /keryx/target/release/keryx-agent /usr/local/bin/keryx-agent
-RUN mkdir -p /var/lib/keryx-agent
 VOLUME /var/lib/keryx-agent
 ENTRYPOINT ["keryx-agent", "--config", "/var/lib/keryx-agent/agent.toml"]
 CMD ["run"]

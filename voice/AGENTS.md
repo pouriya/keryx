@@ -13,7 +13,7 @@ in their own Cargo workspace and lockfile. The source imports are at `/p/test/st
   `voice/Makefile`.
 - Host builds use local model files at runtime. The author chose Alpine for the prebuilt voice
   image. `voice/Dockerfile` builds both executables and copies both model directories as local files.
-  The agent image inherits a digest-pinned `VOICE_IMAGE` so agent rebuilds can reuse the speech layer.
+  A local agent build can inherit a digest-pinned `VOICE_IMAGE` so rebuilds can reuse the speech layer.
 - Include Cilla in the current non-commercial distribution, as the author chose. The local
   source checkout records CC BY-NC 4.0 for Cilla and its assets, and carries its license,
   attribution and third-party notices. Taraneh-WBase is MIT. Preserve both projects' provenance

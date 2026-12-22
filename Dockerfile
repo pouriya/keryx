@@ -1,5 +1,5 @@
 ARG DOCKER_REGISTRY
-ARG DOCKER_ALPINE_VERSION=latest
+ARG DOCKER_ALPINE_VERSION=3.23
 
 # A static musl binary, the server only: the web client is on hold. The dependencies are built
 # first against empty sources, from the manifests alone, so that a change in the sources reuses
@@ -30,7 +30,7 @@ RUN touch server/src/main.rs server/src/lib.rs core/src/lib.rs \
     && make -C server release && mv server/build/keryx-* server/build/keryx
 
 
-FROM ${DOCKER_REGISTRY}alpine:${DOCKER_ALPINE_VERSION}
+FROM ${DOCKER_REGISTRY}alpine:${DOCKER_ALPINE_VERSION} AS server
 ARG KERYX_VERSION
 LABEL "org.opencontainers.image.authors"="pouriya.jahanbakhsh@gmail.com"
 LABEL "org.opencontainers.image.title"="keryx"
@@ -43,7 +43,8 @@ COPY --from=builder /keryx/server/build/keryx /usr/local/bin/keryx
 # does not carry, the database, files/ and an empty www/ for [www]. Start from server/server.toml,
 # with `listen` on 0.0.0.0 and every path under /var/lib/keryx. Without it the container stops
 # with an error naming the missing file.
-RUN mkdir -p /var/lib/keryx/files /var/lib/keryx/www
+RUN mkdir -p /var/lib/keryx/files /var/lib/keryx/www \
+    /usr/share/keryx/tools/agent
 VOLUME /var/lib/keryx
 EXPOSE 7777
 
@@ -51,3 +52,12 @@ EXPOSE 7777
 # `docker exec <container> keryx --config /var/lib/keryx/server.toml user add <username>`.
 ENTRYPOINT ["keryx", "--config", "/var/lib/keryx/server.toml"]
 CMD ["serve"]
+
+# The bundled target needs a named context containing app-debug.apk.
+FROM scratch AS android-apk
+
+FROM server AS server-with-android
+COPY --from=android-apk /app-debug.apk /usr/share/keryx/tools/client/android/
+
+# A build without an explicit target uses the plain server image.
+FROM server

@@ -880,10 +880,10 @@ flow. Calls are a later integration.
 - **Speech failure logs, chosen by the author.** STT and TTS startup and call failures log the
   operation, failure stage and any recognized diagnostic. The agent drains subprocess stderr and
   keeps a bounded tail for matching known error lines. Only fixed diagnostic text reaches the log.
-- **Packaging and runtime.** The author chose Alpine. `agent/Dockerfile` inherits the prebuilt
-  voice image supplied by digest through `VOICE_IMAGE` for both executables and their local
-  model files. Updating the agent can reuse that layer. The same executable and model path
-  configuration works for host installs.
+- **Packaging and runtime.** The author chose Alpine with Bash, Git and curl for the release image.
+  A local Docker build that supplies a digest-pinned `VOICE_IMAGE` inherits that image's speech
+  executables and model files, so an agent update can reuse the speech layer. The same executable
+  and model path configuration works for host installs.
 
 ## Future: agent usage
 

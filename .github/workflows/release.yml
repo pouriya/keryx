@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SERVER_IMAGE: ghcr.io/pouriya/keryx
+  AGENT_IMAGE: ghcr.io/pouriya/keryx-agent
+  STABLE_VERSION: '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+
+jobs:
+  android:
+    name: Universal Android debug APK
+    runs-on: ubuntu-24.04
+    outputs:
+      server: ${{ steps.versions.outputs.server }}
+      agent: ${{ steps.versions.outputs.agent }}
+      commit: ${{ steps.versions.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read release versions
+        id: versions
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v${STABLE_VERSION}$ ]]
+          server=$(make -sC server version)
+          agent=$(make -sC agent version)
+          [[ "$server" =~ ^${STABLE_VERSION}$ && "$agent" =~ ^${STABLE_VERSION}$ ]] || {
+            printf 'Expected stable crate versions, got server %s and agent %s.\n' "$server" "$agent" >&2
+            exit 1
+          }
+          commit=$(git rev-parse HEAD)
+          printf 'server=%s\nagent=%s\ncommit=%s\n' "$server" "$agent" "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify the APK
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo install --locked cargo-ndk@4.1.2
+          make -C android build
+          unzip -Z1 android/app/build/outputs/apk/debug/app-debug.apk > "$RUNNER_TEMP/apk-files"
+          grep -Fx lib/arm64-v8a/libkeryx_ffi.so "$RUNNER_TEMP/apk-files"
+          grep -Fx lib/x86_64/libkeryx_ffi.so "$RUNNER_TEMP/apk-files"
+
+      - name: Store the APK for the release jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-debug.apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  images:
+    name: Container images (${{ matrix.arch }})
+    needs: android
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: linux/${{ matrix.arch }}
+      SERVER_VERSION: ${{ needs.android.outputs.server }}
+      AGENT_VERSION: ${{ needs.android.outputs.agent }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.android.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-debug.apk
+          path: ${{ runner.temp }}/android
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and verify native images
+        run: |
+          docker buildx create --use --driver docker-container
+          mkdir -p "$RUNNER_TEMP/digests"
+
+          build_image() {
+            local image=$1 version=$2 name=${1##*/}
+            shift 2
+            docker buildx build --platform "$PLATFORM" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --metadata-file "$RUNNER_TEMP/$name.json" \
+              --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true" \
+              "$@" .
+            reference="$image@$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/$name.json")"
+            printf '%s\n' "$reference" > "$RUNNER_TEMP/digests/$name"
+            docker pull --platform "$PLATFORM" "$reference"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$reference")" = "$PLATFORM"
+            docker run --rm "$reference" --version
+          }
+
+          build_image "$SERVER_IMAGE" "$SERVER_VERSION" \
+            --build-arg "KERYX_VERSION=$SERVER_VERSION" \
+            --target server-with-android \
+            --build-context "android-apk=$RUNNER_TEMP/android"
+          docker run --rm --entrypoint cat "$reference" /usr/share/keryx/tools/client/android/app-debug.apk |
+            cmp "$RUNNER_TEMP/android/app-debug.apk" -
+
+          build_image "$AGENT_IMAGE" "$AGENT_VERSION" --file agent/Dockerfile
+          docker run --rm --entrypoint sh "$reference" -ec 'bash --version && git --version && curl --version'
+
+      - name: Store image digests
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GHCR images and GitHub Release
+    needs: [android, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    concurrency:
+      group: publish-release
+      queue: max
+    env:
+      SOURCE_COMMIT: ${{ needs.android.outputs.commit }}
+      SERVER_VERSION: ${{ needs.android.outputs.server }}
+      AGENT_VERSION: ${{ needs.android.outputs.agent }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-debug.apk
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-digests-*
+          path: digests
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$SOURCE_COMMIT" || {
+            printf 'Git tag %s moved after the APK was built.\n' "$tag" >&2
+            exit 1
+          }
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -sc --arg tag "$tag" 'add[] | select(.tag_name == $tag)')
+          if [[ -n "$release" && $(jq -r '.immutable' <<< "$release") == true ]]; then
+            printf 'The GitHub Release %s is immutable. Use a new tag.\n' "$tag" >&2
+            exit 1
+          fi
+
+          publish_version() {
+            local image=$1 version=$2 name=${1##*/}
+            local amd64 arm64
+            amd64=$(<"digests/image-digests-amd64/$name")
+            arm64=$(<"digests/image-digests-arm64/$name")
+            docker buildx imagetools create --tag "$image:$version" \
+              --annotation "index:org.opencontainers.image.version=$version" \
+              "$amd64" "$arm64"
+          }
+
+          promote_latest() {
+            local image=$1 version=$2 current manifest
+            if manifest=$(docker buildx imagetools inspect --raw "$image:latest" 2> "$RUNNER_TEMP/latest-error"); then
+              current=$(jq -er '.annotations["org.opencontainers.image.version"]' <<< "$manifest")
+              [[ "$current" =~ ^${STABLE_VERSION}$ ]]
+              if [[ $(printf '%s\n' "$version" "$current" | sort -V | tail -n 1) != "$version" ]]; then
+                return 0
+              fi
+            elif ! grep -Eq 'not found|manifest unknown' "$RUNNER_TEMP/latest-error"; then
+              cat "$RUNNER_TEMP/latest-error" >&2
+              return 1
+            fi
+            docker buildx imagetools create --tag "$image:latest" "$image:$version"
+          }
+
+          publish_version "$SERVER_IMAGE" "$SERVER_VERSION"
+          publish_version "$AGENT_IMAGE" "$AGENT_VERSION"
+
+          if [[ -n "$release" ]]; then
+            gh release upload "$tag" app-debug.apk --clobber
+            if [[ $(jq -r '.draft' <<< "$release") == true ]]; then
+              gh release edit "$tag" --draft=false
+            fi
+          else
+            cat > release-notes.md <<EOF
+          ## Container images
+
+          - \`$SERVER_IMAGE:$SERVER_VERSION\` · [Server package](https://github.com/users/pouriya/packages/container/package/keryx)
+          - \`$AGENT_IMAGE:$AGENT_VERSION\` · [Agent package](https://github.com/users/pouriya/packages/container/package/keryx-agent)
+          EOF
+            gh release create "$tag" app-debug.apk --verify-tag --title "$tag" --notes-file release-notes.md
+          fi
+
+          promote_latest "$SERVER_IMAGE" "$SERVER_VERSION"
+          promote_latest "$AGENT_IMAGE" "$AGENT_VERSION"

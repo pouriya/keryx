@@ -8,6 +8,7 @@ COVERAGE_TABLE=tests/AGENTS.md
 DOCKER_REGISTRY ?=
 DOCKER_ALPINE_VERSION ?= 3.23
 DOCKER_IMAGE_VERSION ?= ${VERSION}
+export ANDROID_APK
 
 
 # No `dev`, chosen by the author: the tests build and run the coverage build's binary, and
@@ -92,12 +93,21 @@ coverage:
 
 
 # The image, tagged with the version and `latest`, built from the repository's root Dockerfile, so
-# the host needs no Rust.
+# the host needs no Rust. ANDROID_APK points to an already built universal APK when one is included.
 docker:
-	docker build --build-arg DOCKER_REGISTRY=${DOCKER_REGISTRY} \
-		--build-arg DOCKER_ALPINE_VERSION=${DOCKER_ALPINE_VERSION} \
-		--build-arg KERYX_VERSION=${VERSION} \
-		--force-rm -t keryx:${DOCKER_IMAGE_VERSION} -t keryx:latest ..
+	@set -e; \
+	set --; \
+	if [ -n "$${ANDROID_APK}" ]; then \
+		test -f "$${ANDROID_APK}" || { echo "APK not found: $${ANDROID_APK}" >&2; exit 1; }; \
+		apk_context=$$(mktemp -d); \
+		trap 'rm -f -- "$$apk_context/app-debug.apk"; rmdir -- "$$apk_context"' EXIT; \
+		cp -- "$${ANDROID_APK}" "$$apk_context/app-debug.apk"; \
+		set -- --target server-with-android --build-context "android-apk=$$apk_context"; \
+	fi; \
+	docker build "$$@" --build-arg DOCKER_REGISTRY="$(DOCKER_REGISTRY)" \
+		--build-arg DOCKER_ALPINE_VERSION="$(DOCKER_ALPINE_VERSION)" \
+		--build-arg KERYX_VERSION="$(VERSION)" \
+		--force-rm -t "keryx:$(DOCKER_IMAGE_VERSION)" -t keryx:latest ..
 
 
 clean:
